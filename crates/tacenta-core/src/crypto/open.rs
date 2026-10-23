@@ -523,6 +523,17 @@ impl CryptoProvider for OpenParty {
                 let (session, plaintext) =
                     establish_responder(&self.identity, prekeys, framed, &mut RngBridge(csprng))
                         .map_err(|_| OpenError::Message)?;
+                // A new session may replace the one held for `peer` only if it
+                // was established under the same identity key. `peer` is the
+                // transport's label, not something the message proves, so a
+                // session under any other key is refused and the held session
+                // is left exactly as it was. With no session held, this is
+                // first contact and the key is taken as it arrives.
+                if let Some(held) = self.sessions.get(peer)
+                    && held.peer_identity() != session.peer_identity()
+                {
+                    return Err(OpenError::Message);
+                }
                 self.sessions.insert(peer.clone(), session);
                 Ok(plaintext)
             }
@@ -952,6 +963,202 @@ mod tests {
             "a v1 store lacks the replay evidence required for safe import"
         );
         assert_eq!(fresh.export_prekeys().expect("unchanged export"), before);
+    }
+
+    /// Alice and bob with an established conversation in both directions:
+    /// alice initiated from bob's bundle, and has read a ratchet message
+    /// from him.
+    fn established(rng: &mut impl rand::CryptoRng) -> (OpenParty, OpenParty) {
+        let mut alice = OpenParty::generate("alice", 1, rng).expect("generate");
+        let mut bob = OpenParty::generate("bob", 1, rng).expect("generate");
+        let (alice_addr, bob_addr) = (alice.address(), bob.address());
+        let bundle = now(bob.publish_bundle(rng)).unwrap();
+        now(alice.establish_session(&bob_addr, &bundle, rng)).unwrap();
+        let m1 = now(alice.encrypt(&bob_addr, b"hi bob", rng)).unwrap();
+        assert_eq!(now(bob.decrypt(&alice_addr, &m1, rng)).unwrap(), b"hi bob");
+        let r1 = now(bob.encrypt(&alice_addr, b"hi alice", rng)).unwrap();
+        assert_eq!(
+            serialization::message_type(&r1),
+            Some(serialization::MessageType::Ratchet)
+        );
+        assert_eq!(
+            now(alice.decrypt(&bob_addr, &r1, rng)).unwrap(),
+            b"hi alice"
+        );
+        (alice, bob)
+    }
+
+    /// An initial message under another identity key, delivered under the
+    /// address of a peer alice already holds a session with, from a party
+    /// that took alice's published bundle as anyone can.
+    fn initial_under_another_key(
+        alice: &mut OpenParty,
+        rng: &mut impl rand::CryptoRng,
+    ) -> (OpenParty, Vec<u8>) {
+        let mut other = OpenParty::generate("other", 1, rng).expect("generate");
+        let bundle = now(alice.publish_bundle(rng)).unwrap();
+        now(other.establish_session(&alice.address(), &bundle, rng)).unwrap();
+        let framed = now(other.encrypt(&alice.address(), b"new device, same me", rng)).unwrap();
+        assert_eq!(
+            serialization::message_type(&framed),
+            Some(serialization::MessageType::Initial)
+        );
+        (other, framed)
+    }
+
+    /// **An initial message under a different identity key does not replace
+    /// a live session.** The relay's sender label is all that ties it to
+    /// `bob`, so it is refused, nothing is delivered, and bob's session is
+    /// the one that stays: same peer key, same exported state, and the
+    /// conversation continues both ways afterwards.
+    #[test]
+    fn an_initial_message_under_another_key_does_not_replace_a_live_session() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let (mut alice, mut bob) = established(&mut rng);
+        let (alice_addr, bob_addr) = (alice.address(), bob.address());
+        let bob_key = bob.identity_key();
+        let (mut other, framed) = initial_under_another_key(&mut alice, &mut rng);
+        assert_ne!(other.identity_key(), bob_key);
+
+        let before = alice.sessions[&bob_addr].export();
+        assert!(
+            now(alice.decrypt(&bob_addr, &framed, &mut rng)).is_err(),
+            "an initial message under another key was accepted under bob's address"
+        );
+        assert_eq!(alice.known_peers(), vec![bob_addr.clone()]);
+        assert_eq!(
+            alice.sessions[&bob_addr]
+                .peer_identity()
+                .as_bytes()
+                .to_vec(),
+            bob_key
+        );
+        assert_eq!(
+            alice.sessions[&bob_addr].export().as_slice(),
+            before.as_slice(),
+            "the refused message changed bob's session"
+        );
+
+        // A repeat of the same message is refused too, here by the core's
+        // last-resort replay record rather than by the identity check.
+        assert!(now(alice.decrypt(&bob_addr, &framed, &mut rng)).is_err());
+
+        // The conversation with bob is intact in both directions, and the
+        // other party cannot read what alice sends to bob.
+        let to_bob = now(alice.encrypt(&bob_addr, b"the secret", &mut rng)).unwrap();
+        assert!(now(other.decrypt(&alice_addr, &to_bob, &mut rng)).is_err());
+        assert_eq!(
+            now(bob.decrypt(&alice_addr, &to_bob, &mut rng)).unwrap(),
+            b"the secret"
+        );
+        let from_bob = now(bob.encrypt(&alice_addr, b"still me", &mut rng)).unwrap();
+        assert_eq!(
+            now(alice.decrypt(&bob_addr, &from_bob, &mut rng)).unwrap(),
+            b"still me"
+        );
+    }
+
+    /// The same holds before bob has ever answered: alice's session is her
+    /// own initiator session, and an initial message under another key
+    /// labelled `bob` still does not replace it.
+    #[test]
+    fn an_initial_message_under_another_key_does_not_replace_an_unanswered_session() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let bob_addr = bob.address();
+        let bundle = now(bob.publish_bundle(&mut rng)).unwrap();
+        now(alice.establish_session(&bob_addr, &bundle, &mut rng)).unwrap();
+
+        let (_other, framed) = initial_under_another_key(&mut alice, &mut rng);
+        assert!(now(alice.decrypt(&bob_addr, &framed, &mut rng)).is_err());
+        assert_eq!(
+            alice.sessions[&bob_addr]
+                .peer_identity()
+                .as_bytes()
+                .to_vec(),
+            bob.identity_key()
+        );
+        let m = now(alice.encrypt(&bob_addr, b"hello", &mut rng)).unwrap();
+        assert_eq!(
+            now(bob.decrypt(&alice.address(), &m, &mut rng)).unwrap(),
+            b"hello"
+        );
+    }
+
+    /// The outcome form, which the group receive path uses, refuses the same
+    /// message and says so truthfully: no plaintext, the peer identity of the
+    /// session still held (bob's), and no session effect for a durable
+    /// receiver to commit.
+    #[test]
+    fn a_decrypt_outcome_for_an_initial_message_under_another_key_keeps_the_held_peer() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let (mut alice, bob) = established(&mut rng);
+        let bob_addr = bob.address();
+        let bob_key = bob.identity_key();
+        let (_other, framed) = initial_under_another_key(&mut alice, &mut rng);
+
+        let before = alice.sessions[&bob_addr].export();
+        let outcome = now(alice.decrypt_with_outcome(&bob_addr, &framed, &mut rng));
+        assert!(
+            outcome.result.is_err(),
+            "an initial message under another key was accepted under bob's address"
+        );
+        assert_eq!(outcome.authenticated_peer, Some(bob_key));
+        assert_eq!(outcome.state_effect, CryptoStateEffect::Unchanged);
+        assert_eq!(
+            alice.sessions[&bob_addr].export().as_slice(),
+            before.as_slice(),
+            "the refused message changed bob's session"
+        );
+    }
+
+    /// **The same identity re-establishing still replaces.** A peer that
+    /// lost its sessions but kept its identity (restored from the identity
+    /// alone, or after a rollback discarded its sessions) opens a new
+    /// session under the same key, and that must keep working: it is the
+    /// only way such a peer reaches alice again.
+    #[test]
+    fn the_same_identity_re_establishing_replaces_the_session() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let (mut alice, bob) = established(&mut rng);
+        let bob_addr = bob.address();
+        let identity = bob.export_identity();
+        let mut bob2 = OpenParty::from_identity("bob", 1, &identity).unwrap();
+        let bundle = now(alice.publish_bundle(&mut rng)).unwrap();
+        now(bob2.establish_session(&alice.address(), &bundle, &mut rng)).unwrap();
+        let framed = now(bob2.encrypt(&alice.address(), b"back again", &mut rng)).unwrap();
+        assert_eq!(
+            now(alice.decrypt(&bob_addr, &framed, &mut rng)).unwrap(),
+            b"back again"
+        );
+        let reply = now(alice.encrypt(&bob_addr, b"welcome back", &mut rng)).unwrap();
+        assert_eq!(
+            now(bob2.decrypt(&alice.address(), &reply, &mut rng)).unwrap(),
+            b"welcome back"
+        );
+    }
+
+    /// First contact is unchanged: with no session for `bob`, an initial
+    /// message under any key opens one (trust on first use, the documented
+    /// limit).
+    #[test]
+    fn first_contact_takes_the_key_that_arrives() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+        let (other, framed) = initial_under_another_key(&mut alice, &mut rng);
+        let bob_addr = Address::new("bob", 1);
+        assert_eq!(
+            now(alice.decrypt(&bob_addr, &framed, &mut rng)).unwrap(),
+            b"new device, same me"
+        );
+        assert_eq!(
+            alice.sessions[&bob_addr]
+                .peer_identity()
+                .as_bytes()
+                .to_vec(),
+            other.identity_key()
+        );
     }
 
     #[test]

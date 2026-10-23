@@ -196,6 +196,7 @@ Which of them a later release carries is not recorded here.
     username; `handle` used to echo the spelling it was given.
   - CI compile-checks and lints the `postgres` feature. The database tests
     still do not run in CI.
+- Hardens session handling.
 
 ## v1.12.1 (2026-09-11)
 
