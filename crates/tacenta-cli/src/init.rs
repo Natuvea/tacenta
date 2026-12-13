@@ -88,22 +88,25 @@ fn typescript(api_key: &str) -> Vec<File> {
             format!(
                 r#"// The Tacenta TypeScript head, from Node. `npm install` the package built
 // from the repository first (see README.md), then `node index.mjs`.
-import {{ Tacenta }} from "@tacenta/sdk";
+import {{ Tenant }} from "@tacenta/sdk";
 
-const tenant = await Tacenta.connect("{api_key}");
-await tenant.signUp("alice", "correct horse");
-await tenant.signUp("bob", "correct horse");
+const password = "correct-horse-battery-staple";
+const tenant = await Tenant.connect("{api_key}");
+await tenant.signUp("alice", password);
+await tenant.signUp("bob", password);
 
-const alice = await tenant.signIn("alice", "correct horse");
-const bob = await tenant.signIn("bob", "correct horse");
+const alice = await tenant.signIn("alice", password);
+const bob = await tenant.signIn("bob", password);
 
 const toBob = await alice.find("bob");
 if (toBob) await alice.send(toBob, "hello from node");
 
-for await (const m of bob.inbound()) {{
-  console.log(m.from, m.text());
+for await (const item of bob.messages()) {{
+  if (item.kind === "message") console.log(item.message.from, item.message.content);
   break;
 }}
+await alice.shutdown();
+await bob.shutdown();
 "#
             ),
         ),
@@ -173,11 +176,13 @@ do {{
     let bob = try await tenant.signIn(username: "bob", password: password)
 
     if let toBob = try await alice.find(username: "bob") {{
-        try await alice.send(to: toBob.address, message: Data("hello from swift".utf8))
+        try await alice.send(to: toBob, content: .text(text: "hello from swift"))
     }}
 
-    for try await message in bob.inbound() {{
-        print(message.from.user, String(decoding: message.plaintext, as: UTF8.self))
+    for try await item in bob.messages() {{
+        if case let .message(from, .text(text), _) = item {{
+            print(from.user, text)
+        }}
         break
     }}
 }} catch {{
@@ -204,6 +209,8 @@ fn kotlin(api_key: &str) -> Vec<File> {
 // carries, bound to the library built for this machine (see README.md).
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import uniffi.tacenta_ffi.Content
+import uniffi.tacenta_ffi.Incoming
 import uniffi.tacenta_ffi.Tenant
 import uniffi.tacenta_ffi.asFlow
 
@@ -219,11 +226,13 @@ fun main() = runBlocking {{
     val bob = tenant.signIn("bob", password)
 
     alice.find("bob")?.let {{ toBob ->
-        alice.send(toBob.address, "hello from kotlin".toByteArray())
+        alice.send(toBob, Content.Text("hello from kotlin"))
     }}
 
-    val message = bob.inbound().asFlow().first()
-    println("${{message.from.user}} ${{message.plaintext.decodeToString()}}")
+    val item = bob.messages().asFlow().first()
+    if (item is Incoming.Message) {{
+        println("${{item.from.user}} ${{item.content}}")
+    }}
 }}
 "#
             ),
@@ -292,22 +301,26 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
         file(
             "src/main.rs",
             format!(
-                r#"use tacenta_client::Tacenta;
+                r#"use tacenta_client::{{Incoming, Tenant}};
 
 #[tokio::main]
 async fn main() -> Result<(), tacenta_client::Error> {{
-    let tenant = Tacenta::connect("{api_key}").await?;
-    tenant.sign_up("alice", "correct horse").await?;
-    tenant.sign_up("bob", "correct horse").await?;
+    let password = "correct-horse-battery-staple";
+    let tenant = Tenant::connect("{api_key}").await?;
+    tenant.sign_up("alice", password).await?;
+    tenant.sign_up("bob", password).await?;
 
-    let mut alice = tenant.sign_in("alice", "correct horse").await?;
-    let mut bob = tenant.sign_in("bob", "correct horse").await?;
+    let alice = tenant.sign_in("alice", password, None).await?;
+    let bob = tenant.sign_in("bob", password, None).await?;
 
-    let to_bob = alice.find("bob").await?.expect("bob signed up");
-    alice.send(&to_bob.address, b"hello from rust").await?;
+    if let Some(to_bob) = alice.find("bob").await? {{
+        alice.send(&to_bob, "hello from rust").await?;
+    }}
 
-    for message in bob.receive().await? {{
-        println!("{{}}: {{:?}}", message.from.user, message.plaintext);
+    if let Some(item) = bob.messages().next().await {{
+        if let Incoming::Message(m) = item? {{
+            println!("{{}}: {{:?}}", m.from, m.content);
+        }}
     }}
     Ok(())
 }}

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use tacenta_accounts::{AccountResponse, AccountStore, Accounts};
-use tacenta_client::{ClientTls, ServiceDocument, Tacenta, Tls};
+use tacenta_client::{ClientTls, ServiceDocument, TenantHandle, Tls};
 use tacenta_gateway::{GatewayState, app};
 use tacenta_server::{Config as ServerConfig, Server};
 use tacenta_transport::AccountConnection;
@@ -26,6 +26,7 @@ async fn server() -> ([u16; 4], String) {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -68,7 +69,7 @@ async fn gateway(ports: [u16; 4]) -> ServiceDocument {
 async fn two_users_message_through_the_carriage() {
     let (ports, api_key) = server().await;
     let doc = gateway(ports).await;
-    let tenant = Tacenta::from_document(&api_key, &doc, &ClientTls::web_pki())
+    let tenant = TenantHandle::from_document(&api_key, &doc, &ClientTls::web_pki())
         .await
         .unwrap()
         .websocket()

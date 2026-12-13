@@ -6,10 +6,9 @@ publish.workspace = true
 license.workspace = true
 
 # The `tacenta` command-line tool. Its first job is the quickstart: `tacenta
-# try <api-key>` signs up two throwaway users in your tenant, sends an
-# end-to-end encrypted message from one to the other, and echoes it back — the
-# fastest path from signing up to a first message, with the crypto on your
-# machine.
+# try <api-key>` signs up a throwaway user with your key, sends an end-to-end
+# encrypted message to the hosted echo bot, and prints the reply — the fastest
+# path from signing up to a first message, with the crypto on your machine.
 
 [[bin]]
 name = "tacenta"

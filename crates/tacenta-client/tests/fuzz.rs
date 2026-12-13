@@ -2,8 +2,8 @@
 //! string makes `Contacts::from_bytes` panic, and any value that decodes
 //! re-encodes to bytes that decode again. Exhaustive over short inputs, random
 //! over longer ones, deterministic. (The session-state split parser is covered
-//! by a unit test in the crate, and the provider's `import_sessions` by
-//! tacenta-core's fuzz suite.)
+//! by a unit test in the crate, and `Party::import_sessions` by tacenta-core's
+//! fuzz suite.)
 
 use tacenta_client::Contacts;
 

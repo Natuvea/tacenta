@@ -41,10 +41,9 @@ iOS and the iOS simulator, generates the Swift, assembles
    signing key is in the environment, `TacentaFFI.xcframework.zip.asc`.
 
 Measured on 2026-09-05, after all three: a slice is 9.8 MB against 49 MB
-before, the xcframework 28 MB against 140 MB, and its zip 10 MB. The release
-pipeline builds all of this and keeps `dist/` as a workflow artifact, so the
-zip and its checksum exist for every commit; publishing them is the gated step
-below.
+before, the xcframework 28 MB against 140 MB, and its zip 10 MB. The project's CI builds all of this and keeps `dist/` as a
+workflow artifact, so the zip and its checksum exist for every commit;
+publishing them is the gated step below.
 
 Once hosted, `Package.swift` switches its `binaryTarget` from `path:` to
 
@@ -64,8 +63,8 @@ and SwiftPM refuses a download whose checksum differs.
 (stripped by the profile), generates the Kotlin (which carries the one
 hand-written source, the inbound Flow, from `bindings/android/sugar`), and
 assembles `dist/tacenta.aar`, then writes
-`SHA256SUMS` and, with the key, `tacenta.aar.asc`. The release pipeline
-keeps `dist/` as a workflow artifact.
+`SHA256SUMS` and, with the key, `tacenta.aar.asc`. The CI `android-package`
+job keeps `dist/` as a workflow artifact.
 
 ## Signing
 
@@ -89,16 +88,19 @@ Creating the key, once, by a person, is a manual release step.
 
 Publishing the `.aar` there needs, beyond the signature, a Central Portal
 account, a verified namespace, a user token, and a POM carrying the licence
-Central requires. The step-by-step is the
-release procedure in `docs/releasing.md`; the Gradle side (the `maven-publish`
-and signing plugins on `lib`) is a small change made once those exist.
+Central requires — none of which is engineering, and all of which wait on the
+licensing decision. The step-by-step is kept in an internal release runbook; the Gradle side
+(the `maven-publish` and signing plugins on `lib`) is a small change made only
+once those exist, so that nothing here suggests a package that cannot yet be
+published.
 
 ## What stays gated
 
-Everything above is built by the release pipeline. Hosting the zip and the
-`.aar`, and pushing to Maven Central, are publications and are not yet done
-(decision 0090). When they are, the release workflow gains an upload of
-`dist/` beside the CLI binaries, `Package.swift` takes the URL and checksum,
-and the Gradle publication is added. The human-gated steps that open it — the
-Maven Central account and namespace, and the GPG key — are manual release
+Everything above is built by the project's CI. Hosting the zip and the `.aar`, and
+pushing to Maven Central, are publications and wait on the licensing
+decision (decision 0090). The day it opens, the release
+workflow gains an upload of `dist/` beside the CLI binaries, `Package.swift`
+takes the URL and checksum, and the Gradle publication is added. The
+human-gated steps that open it — the licensing decision, the Maven Central
+account and namespace, and the GPG key — are handled as manual release
 steps.

@@ -52,4 +52,4 @@ still echoes across a restart.
   instance.
 - **Reconnection and backlog drain land.** `serve` returns on a dropped
   connection today; once the client grows reconnect-and-resume, the bot's loop
-  survives a disconnect instead of exiting.
+  survives a disconnect instead of exiting (backlog).

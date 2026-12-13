@@ -57,8 +57,9 @@ async fn run() -> std::io::Result<()> {
     // Two participants generate identities.
     let mut alice = DefaultProvider::generate("+alice", 1, &mut rng).unwrap();
     let mut bob = DefaultProvider::generate("+bob", 1, &mut rng).unwrap();
-    // The trait method, so the demo names the seam's `Address` and not a
-    // provider type.
+    // The trait method, disambiguated: `Party` also has an inherent
+    // `address()` returning libsignal's `ProtocolAddress`, and taking that one
+    // is how the demo came to name a libsignal type at all.
     let alice_c = CryptoProvider::address(&alice);
     let bob_c = CryptoProvider::address(&bob);
     let alice_r = DeviceAddr::new("+alice", 1);
@@ -81,6 +82,7 @@ async fn run() -> std::io::Result<()> {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: false,
         max_connections: None,
     })
     .await?;
@@ -116,8 +118,9 @@ async fn run() -> std::io::Result<()> {
     let DirResponse::Found { bundle, .. } = alice_dir.lookup(&bob_r).await? else {
         panic!("bob is registered");
     };
-    // The trait takes the published bytes directly, so the demo never
-    // deserializes a bundle just to hand it straight back.
+    // The trait takes the published bytes directly, so the demo no longer
+    // deserializes into libsignal's `PreKeyBundle` just to hand it straight
+    // back. One fewer libsignal type named by a consumer.
     now(CryptoProvider::establish_session(
         &mut alice, &bob_c, &bundle, &mut rng,
     ))

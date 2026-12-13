@@ -41,8 +41,8 @@ impl<T> User<T> {
     /// unknown device has nothing pending (spec: `devicePending` via
     /// `cursorOf`).
     pub fn device_pending(&self, d: usize) -> &[T] {
-        // Indexing rather than `get`: matching on `Option<&usize>` is
-        // outside what the translation handles.
+        // Indexing rather than `get`: matching on `Option<&usize>`
+        // currently trips an internal error in the translation.
         let cursor = if d < self.cursors.len() {
             self.cursors[d]
         } else {
@@ -88,7 +88,8 @@ impl<T> User<T> {
     pub fn ack(&mut self, d: usize, n: usize) -> bool {
         // Indexed read + indexed write rather than `get_mut`: the
         // `Vec::index`/`index_mut` paths have refinement specs upstream
-        // while the `get_mut` write-back does not. The `&&` short-circuit makes
+        // while the `get_mut` write-back does not (see
+        // docs/aeneas-findings.md, F5). The `&&` short-circuit makes
         // both indexings provably in-bounds.
         if d < self.cursors.len() && self.cursors[d] < n && n <= self.log.len() {
             self.cursors[d] = n;

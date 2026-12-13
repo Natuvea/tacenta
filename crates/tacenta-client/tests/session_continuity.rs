@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tacenta_client::{Client, Config, DefaultClient};
+use tacenta_client::{Config, DefaultClient, Engine as Client};
 use tacenta_relay::{
     DeviceAddr, Request, Response, decode_request, decode_response, encode_request, encode_response,
 };
@@ -41,6 +41,7 @@ async fn start_server() -> (SocketAddr, SocketAddr) {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -205,6 +206,10 @@ async fn a_relabelled_initial_message_does_not_take_over_a_conversation() {
         "alice received something other than bob's genuine message"
     );
     assert!(alice.has_open_session(&bob_addr));
+    // The refused message was reported, as from bob, which is all alice's
+    // client can know.
+    let reported: Vec<_> = alice.undecryptable().into_iter().map(|u| u.from).collect();
+    assert_eq!(reported, vec![bob_addr.clone()]);
 
     // Alice's next message to bob is for bob's session: bob reads it.
     alice.send(&bob_addr, b"for bob").await.unwrap();
@@ -279,6 +284,18 @@ async fn a_peer_that_rekeys_mid_conversation_is_not_taken_on_its_new_key() {
         vec![(carol.address().clone(), b"marker".to_vec())],
     );
     assert!(alice.has_open_session(&bob_addr));
+    // Not in silence: the app is told once that a message from bob could
+    // not be read (the facade's `Incoming::Unreadable`).
+    let reported: Vec<_> = alice.undecryptable().into_iter().map(|u| u.from).collect();
+    assert_eq!(reported, vec![bob_addr.clone()]);
+    // A second refused message from bob is not reported again until one of
+    // his messages reads.
+    bob.send(&alice_addr, b"again, new key").await.unwrap();
+    carol.send(&alice_addr, b"marker 2").await.unwrap();
+    let got = receive_within(&mut alice, "carol's second marker").await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].plaintext, b"marker 2");
+    assert!(alice.undecryptable().is_empty());
 }
 
 /// The other side of the rule: a peer that kept its identity but lost its

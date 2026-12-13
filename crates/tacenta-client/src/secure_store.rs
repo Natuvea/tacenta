@@ -2,8 +2,8 @@
 //! anchor B.
 //!
 //! **Why a seam and not a concrete store.** Anchor B authenticates the
-//! persisted-state generation so that a file-rewriter cannot forge it. The
-//! authenticator needs a key, and the whole construction rests
+//! persisted-state generation so that a file-rewriter cannot forge it (internal
+//! audit). The authenticator needs a key, and the whole construction rests
 //! on that key living somewhere the file-rewriter *cannot reach*: an attacker
 //! who can rewrite the state file and the key has defeated it. That "somewhere"
 //! is platform-specific — iOS/macOS Keychain, Android Keystore, an OS keyring on
@@ -29,7 +29,7 @@
 //! them is a key they can trust and a counter that only moves forward.
 
 /// Platform secure storage backing rollback-resistant persisted state
-/// ([`export_state_sealed`](crate::Client::export_state_sealed) and its restore
+/// ([`export_state_sealed`](crate::Engine::export_state_sealed) and its restore
 /// siblings): a wrapping **key** and a monotonic **counter**, both held where an
 /// attacker who can rewrite the state file cannot reach them.
 ///
@@ -58,8 +58,9 @@ pub trait SecureStore {
 
     /// Atomically increment the rollback counter, persist it, and return the new
     /// value. **Never decreases.** Called on **every send and every
-    /// ratchet-advancing receive** (the client commits one advance each), *not*
-    /// on export — [`export_state_sealed`](crate::Client::export_state_sealed)
+    /// ratchet-advancing receive** (the client commits one advance each; a
+    /// receive's with the next poll or send, decision 0151), *not*
+    /// on export — [`export_state_sealed`](crate::Engine::export_state_sealed)
     /// binds the *current* value read via [`rollback_counter`](Self::rollback_counter).
     /// Because the counter tracks ratchet advances rather than export cadence, a
     /// later restore of any state older than the latest send presents a lower

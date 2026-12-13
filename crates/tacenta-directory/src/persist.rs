@@ -15,10 +15,11 @@ use tacenta_relay::DeviceAddr;
 /// The current snapshot format version: entries, recovery keys, and the
 /// witnessed persisted-state generations (decision 0078).
 ///
-/// v2 carries the one-time-bundle pool. v3 adds the generations section. Both
-/// are read: a v2 `directory.snapshot` must still load, or restart would be
-/// fatal (a corrupt snapshot stops startup). A v2 snapshot restores with no
-/// witnessed generations, which is correct — the anchor simply starts fresh.
+/// v2 (2026-08-04) added the one-time-bundle pool. v3 (2026-08-14) adds the
+/// generations section. Both are read: a running server's `directory.snapshot`
+/// is in v2 and must still load, or restart would be fatal (a corrupt snapshot
+/// stops startup). A v2 snapshot restores with no witnessed generations, which
+/// is correct — the anchor simply starts fresh.
 const SNAPSHOT_VERSION: u8 = 0x03;
 
 /// The previous version, still accepted on restore.
@@ -44,8 +45,8 @@ impl Directory {
             put_bytes(&mut out, &entry.bundle);
             // The pool must survive a restart. A directory that forgets which
             // one-time bundles it has already dispensed serves them again,
-            // which is exactly what decision 0074 rules out -- arriving by a
-            // process restart rather than by a concurrent lookup.
+            // which is exactly the defect decision 0074 closes -- reintroduced
+            // by a process restart rather than by a concurrent lookup.
             put_u32(
                 &mut out,
                 u32::try_from(entry.pool.len()).expect("pool depth fits u32"),
@@ -200,11 +201,11 @@ mod tests {
 
     /// A restart must not re-serve what was already dispensed.
     ///
-    /// Without the pool in the snapshot, a process restart would reset the
-    /// pool to whatever `register` replayed -- empty -- or to the full batch.
-    /// Either way the directory would forget which one-time bundles are spent,
-    /// which is what decision 0074 rules out, arriving by restart instead of
-    /// by concurrency.
+    /// Without the pool in the snapshot, a process restart resets the pool to
+    /// whatever `register` replayed -- empty -- or, worse in an earlier draft,
+    /// to the full batch. Either way the directory forgets which one-time
+    /// bundles are spent, which is decision 0074's defect arriving by restart
+    /// instead of by concurrency.
     #[test]
     fn the_undispensed_pool_survives_a_restart() {
         let bob = DeviceAddr::new("+bob", 1);

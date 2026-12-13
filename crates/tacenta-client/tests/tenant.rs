@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use tacenta_accounts::AccountResponse;
-use tacenta_client::{ClientTls, Endpoints, Tacenta};
+use tacenta_client::{ClientTls, Endpoints, TenantHandle};
 use tacenta_server::{Config as ServerConfig, Server};
 use tacenta_transport::AccountConnection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +25,7 @@ async fn server() -> (Endpoints, String) {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -83,7 +84,7 @@ async fn a_handle_discovers_the_endpoints_and_signs_users_in() {
     );
     let url = publish(doc).await;
 
-    let tenant = Tacenta::connect_via(&api_key, &url, &ClientTls::web_pki())
+    let tenant = TenantHandle::connect_via(&api_key, &url, &ClientTls::web_pki())
         .await
         .unwrap();
     assert_eq!(tenant.endpoints(), &endpoints);
@@ -108,7 +109,7 @@ async fn a_handle_discovers_the_endpoints_and_signs_users_in() {
 #[tokio::test]
 async fn a_handle_resumes_persisted_state() {
     let (endpoints, api_key) = server().await;
-    let tenant = Tacenta::from_endpoints(&api_key, endpoints, None);
+    let tenant = TenantHandle::from_endpoints(&api_key, endpoints, None);
     tenant.sign_up("carol", "hunter2!!").await.unwrap();
     tenant.sign_up("dave", "hunter2!!").await.unwrap();
     let mut carol = tenant.sign_in("carol", "hunter2!!").await.unwrap();
@@ -143,7 +144,7 @@ async fn a_server_without_a_document_is_a_discovery_error() {
             .await
             .unwrap();
     });
-    let err = Tacenta::connect_via(
+    let err = TenantHandle::connect_via(
         "tct_x",
         &format!("http://{addr}/.well-known/tacenta"),
         &ClientTls::web_pki(),

@@ -4,8 +4,9 @@
 
 The Rust-to-Lean verification pipeline uses the prebuilt nightly
 binaries published by the AeneasVerif releases — Charon (Rust → LLBC)
-and Aeneas (LLBC → Lean) — installed machine-locally (a local install directory, overridable via
-`AENEAS_TOOLS`), not built from source and not vendored into the repo.
+and Aeneas (LLBC → Lean) — installed machine-locally (default
+`~/tools/aeneas-nightly`, overridable via `AENEAS_TOOLS`), not built
+from source and not vendored into the repo.
 
 Current pin, which moves as ONE unit:
 
@@ -23,15 +24,15 @@ Current pin, which moves as ONE unit:
 ## Considered
 
 - **Building Charon + Aeneas from source.** Needs an OCaml/opam (or
-  nix) toolchain, for no gain while the project tracks upstream
-  nightlies anyway.
+  nix) toolchain this machine does not have, for no gain while the
+  project tracks upstream nightlies anyway.
 - **Vendoring the binaries into the repo.** 100 MB+ of binaries in git
   for tools that update daily; the pin in this record plus the download
   command is strictly better.
 - **Generating the Lean in CI instead of committing it.** Would need
   Charon's exact rustc nightly plus the tools on every runner; and an
-  uncommitted translation cannot be read in a diff. Committing the
-  generated file makes translation drift visible in the diff, like the
+  uncommitted translation cannot be reviewed in a diff. Committing the
+  generated file makes translation drift visible in review, like the
   conformance vectors.
 
 ## Why

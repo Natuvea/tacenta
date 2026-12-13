@@ -1,7 +1,12 @@
-# CI for the Tacenta repository: format, lint, tests, the hygiene guards, and
-# the Lean specification build, all on GitHub-hosted runners. The Aeneas T1
-# verification, the Swift, Android and WebAssembly packaging, the conformance
-# run against hosted Tacenta, and deployment run in the release pipeline.
+# Public CI for the open Tacenta repository.
+#
+# This is the subset a public contributor can run on GitHub-hosted runners
+# without secrets or self-hosted infrastructure: format, lint, tests, the
+# hygiene guards that do not depend on the (private) deploy/infra, and the Lean
+# specification build. The full pipeline (the Aeneas T1 verification, the
+# Swift/Android/WebAssembly packaging, conformance against hosted Tacenta, and
+# deployment) runs in Natuvea's private repository, which holds the runners and
+# secrets. Verify and expand this on the first public push.
 name: ci
 on:
   push:
@@ -30,22 +35,17 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      # The Postgres store is behind a feature none of the commands here turn
-      # on (decision 0039). This keeps it compiling and lint-clean; its
-      # database tests are not run here.
-      - run: cargo clippy --locked -p tacenta-accounts -p tacenta-server --features tacenta-server/postgres --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      # The bounded group-chat demonstration, step by step: each step must run
-      # exactly the tests tooling/group-chat-demo-tests.txt lists for it, by
-      # binary and name, and all of them must pass. It fails a step that runs
-      # zero tests, ignores one, or runs a different set. It does not read test
-      # bodies; docs/reproduce.md says what it does and does not establish.
-      - name: Group demo, the listed tests ran and passed
-        run: sh tooling/run-group-chat-demo.sh
+      # The documentation builds with every rustdoc warning an error, so a
+      # broken or stale doc link fails here rather than surviving unnoticed.
+      - run: cargo doc --locked --no-deps --workspace
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo clippy --locked --manifest-path crates/tacenta-core/Cargo.toml --features open-provider --all-targets -- -D warnings
+      - run: "cargo test --locked --manifest-path crates/tacenta-core/Cargo.toml --features open-provider crypto::"
 
-  # The lifecycle carve-out is a product dependency change.  Keep a native
-  # Windows workspace test in the pull-request matrix so Phase 0 does not rely
-  # on Linux-only facade and dependency evidence.
+  # The workspace tests on native Windows, so the atomic-write and file-mode
+  # code is not checked on Linux and macOS alone.
   windows:
     runs-on: windows-latest
     steps:
@@ -65,10 +65,6 @@ jobs:
       - run: bash tooling/check-versions.sh
       - run: bash tooling/check-conformance-lines.sh
       - run: bash tooling/check-surface.sh
-      # The group wire vectors are written by a Rust test (the rust job diffs the
-      # committed file) and replayed here by a second program that agrees with them
-      # (decision 0149; it is not an independent implementation of the page).
-      - run: bash tooling/check-group-wire-vectors.sh
       - run: bash tooling/check-tree-clean.sh
       # The core pin is a commit on tacenta-core main, not a pull request head
       # or a fork commit. It asks GitHub, read-only; if GitHub cannot be
@@ -85,7 +81,8 @@ jobs:
       # floors.
       - run: python3 tooling/check-vectors.py
       - run: bash tooling/tests/run-check-vectors-cases.sh
-      # Every gate script in tooling/ is run by a step in this workflow.
+      # Every gate script in tooling/ is run by a step in this workflow, or is
+      # listed with the reason in tooling/gates-excused.txt.
       - run: bash tooling/check-gates-wired.sh
       - run: bash tooling/tests/run-check-gates-wired-cases.sh
       - run: bash tooling/tests/run-check-signoff-cases.sh
@@ -105,8 +102,8 @@ jobs:
       # dependency" should not change between runs unreviewed.
       - run: cargo install cargo-audit --version =0.22.2 --locked
       - run: bash tooling/check-advisories.sh
-      # check-licences resolves the compiled graph.
-      - run: bash tooling/check-licences.sh
+      # check-no-agpl resolves the compiled graph.
+      - run: bash tooling/check-no-agpl.sh
 
   # Every commit a pull request adds is signed off by its author under the
   # Developer Certificate of Origin (CONTRIBUTING.md). Only pull requests: a
@@ -148,7 +145,7 @@ jobs:
           fi
       - name: Committed vectors match the spec
         run: |
-          for v in envelope session user stream group; do
+          for v in envelope session user stream; do
             (cd spec && lake exe vectors "$v") > "/tmp/$v-v1.json"
             diff -u "contracts/vectors/$v-v1.json" "/tmp/$v-v1.json"
           done

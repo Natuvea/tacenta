@@ -17,9 +17,15 @@
 #   1. Cargo.toml has exactly one `open-tacenta` dependency; its `git` is
 #      https://github.com/Natuvea/tacenta-core; it is pinned by `rev`, not by
 #      `branch` or `tag`; and the `rev` is a full 40-digit lowercase SHA.
-#   2. No manifest carries a `[patch]`, `[replace]` or `[source]` section, and
-#      there is no cargo config beyond audit.toml, since each can redirect a
-#      dependency to code this check does not look at.
+#   2. Every other inline `git = "..."` dependency in any manifest names the
+#      same repository at the same `rev`, and no `branch` or `tag`. The product
+#      takes two more of tacenta-core's crates directly (tacenta-boundary and
+#      tacenta-kdf, in the workspace Cargo.toml), and they must not drift from
+#      the pin. No manifest carries a `[patch]`, `[replace]` or `[source]`
+#      section, and there is no cargo config beyond audit.toml, since each can
+#      redirect a dependency to code this check does not look at. A directory
+#      the workspace `exclude`s is a separate workspace with its own lock file,
+#      outside the product build, and is not read.
 #   3. Every `git+` source in Cargo.lock is exactly that revision of that
 #      repository (at least one is present), and every `registry+` source is
 #      crates.io. Any other source kind, git repository or registry fails.
@@ -122,20 +128,45 @@ if rev is None:
 if not re.fullmatch(r"[0-9a-f]{40}", rev):
     fail("open-tacenta rev %r is not a full 40-digit lowercase SHA" % rev)
 
-# 2. Anything that can redirect a dependency around the pin.
+# 2. Other git dependencies, and anything that can redirect a dependency
+#    around the pin.
+excluded = set()
+workspace_exclude = re.search(r"^\s*exclude\s*=\s*\[([^\]]*)\]", manifest, flags=re.M)
+if workspace_exclude:
+    excluded = {os.path.normpath(os.path.join(ROOT, name))
+                for name in re.findall(r'"([^"]+)"', workspace_exclude.group(1))}
 manifests = []
 for base, dirs, files in os.walk(ROOT):
     dirs[:] = [d for d in dirs
-               if d not in ("target", "node_modules", ".git", ".lake", "dist")]
+               if d not in ("target", "node_modules", ".git", ".lake", "dist")
+               and os.path.normpath(os.path.join(base, d)) not in excluded]
     if "Cargo.toml" in files:
         manifests.append(os.path.join(base, "Cargo.toml"))
+git_dependencies = 0
 for path in sorted(manifests):
     with open(path, encoding="utf-8") as handle:
         for number, text in enumerate(handle, 1):
+            where = "%s:%d" % (os.path.relpath(path, ROOT), number)
             if re.match(r"\s*\[\s*(patch|replace|source)\b", text):
-                fail("%s:%d has a %s section, which can redirect a dependency "
-                     "around the pin" % (os.path.relpath(path, ROOT), number,
-                                         text.strip()))
+                fail("%s has a %s section, which can redirect a dependency "
+                     "around the pin" % (where, text.strip()))
+            if text.lstrip().startswith("#"):
+                continue
+            other_git = re.search(r'\bgit\s*=\s*"([^"]*)"', text)
+            if other_git is None:
+                continue
+            git_dependencies += 1
+            if other_git.group(1) != URL:
+                fail("%s is a git dependency on %r; the only git source allowed "
+                     "is %s" % (where, other_git.group(1), URL))
+            other_rev = re.search(r'\brev\s*=\s*"([^"]*)"', text)
+            if other_rev is None or other_rev.group(1) != rev:
+                fail("%s depends on %s at rev %r, not at the open-tacenta pin %s"
+                     % (where, URL, other_rev and other_rev.group(1), rev))
+            for other in ("branch", "tag"):
+                if re.search(r'\b%s\s*=' % other, text):
+                    fail("%s depends on %s by `%s` as well as `rev`; pin it by "
+                         "`rev` alone" % (where, URL, other))
 cargo_config = [
     name for pattern in ("config", "config.toml")
     for name in glob.glob(os.path.join(ROOT, ".cargo", pattern))
@@ -214,8 +245,9 @@ except (ValueError, KeyError, TypeError):
 
 if status in ("behind", "identical") and merge_base == rev:
     print("check-core-pin: open-tacenta rev %s is on %s %s (%s), and "
-          "Cargo.lock has %d package(s) at it and no other git source"
-          % (rev[:12], REPO, BRANCH, status, pinned))
+          "%d manifest line(s) and %d Cargo.lock package(s) name it, and "
+          "there is no other git source"
+          % (rev[:12], REPO, BRANCH, status, git_dependencies, pinned))
     sys.exit(0)
 if status in ("ahead", "diverged"):
     fail("rev %s is not on %s %s (compare says %s). It is a commit main does "

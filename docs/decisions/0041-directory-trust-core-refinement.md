@@ -65,7 +65,7 @@ the refinement layer reasons through the Aeneas library.
   bundle, none of which carry trust; modelling them to prove a property about the
   identity binding is effort spent on the wrong thing. The extraction states the
   trust property on exactly the state it concerns.
-- **Leaving it at spec-level + differential tests.** The
+- **Leaving it at spec-level + differential tests** (the prior state). The
   conformance tests (`spec_conformance.rs`) are real evidence but cover only the
   traces they draw; the refinement covers all inputs and is the standard the
   formal-methods audience applies. The tests remain, now guarding the wrapper's

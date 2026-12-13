@@ -3,49 +3,40 @@
 Foreign-language bindings for the Tacenta client, via
 [UniFFI](https://mozilla.github.io/uniffi-rs/). Exposes the
 [`tacenta-client`](../tacenta-client) facade to Swift and Kotlin from one Rust
-surface — both the pre-account path (`connect` / `send` / `receive`) and the
-account flow (`signUp` / `signIn` / `find`).
+surface: the eight calls of decision 0157 (`Tenant.connect`, `signUp`,
+`signIn`; `address`, `find`, `send`, `messages`, `shutdown` on the client),
+the `KeepState` that `signIn` takes, and the `SecureStore` and `StateSink`
+protocols an app may implement.
 
-Every call is **async**: Swift sees `async throws` methods and Kotlin
-`suspend fun`s. Each call spawns its work on the crate's own two-worker
-runtime and awaits the task, so the work runs on the SDK's threads, and a
-call the app cancels detaches from a task that still completes. The
-`SecureStore` callbacks an app implements are synchronous and run on those
+Every call is **async**: Swift sees `async` methods and Kotlin `suspend
+fun`s. Each call spawns its work on the crate's own two-worker runtime and
+awaits the task, so the work runs on the SDK's threads, and a call the app
+cancels detaches from a task that still completes. The `SecureStore` and
+`StateSink` callbacks an app implements are synchronous and run on those
 threads, from inside a call.
 
 ## Swift usage
 
-The account flow — sign up a user, sign in (which provisions the device under
-the account's handle), find another user, and message them:
-
 ```swift
-try await signUp(accounts: "127.0.0.1:4722", apiKey: apiKey,
-                 username: "alice", password: "…")
-
-let config = AccountConfig(
-    directory: "127.0.0.1:4720", relay: "127.0.0.1:4721",
-    accounts: "127.0.0.1:4722", provisioning: "127.0.0.1:4723",
-    identifier: "alice", device: 1)
-// The API key and the password travel apart from the config, so the config
-// can be printed or logged without carrying either.
-let client = try await Client.signIn(config: config, apiKey: apiKey, password: "…")
+let tenant = try await Tenant.connect(apiKey: apiKey)
+try await tenant.signUp(username: "alice", password: "…")
+let keep = KeepState(sink: fileStateSink(path: statePath),
+                     store: KeychainSecureStore(service: "com.example.alice"))
+let client = try await tenant.signIn(username: "alice", password: "…", keep: keep)
 
 if let bob = try await client.find(username: "bob") {
-    try await client.send(to: bob.address, message: Data("hello".utf8))
+    try await client.send(to: bob, content: .text(text: "hello"))
 }
-for message in try await client.receive() {
-    print("\(message.from.user): \(message.plaintext)")
+for try await item in client.messages() {
+    if case let .message(from, content, _) = item {
+        print("\(from.user): \(content)")
+    }
 }
 ```
 
-`exportIdentity()` returns the device secret to persist; reconnect with
-`Client.signInWithIdentity` to keep the same bound key across restarts. The
-contact list itself lives on the foreign side — `find` returns a `Contact`,
-which the app stores however it likes. The pre-account `Client.connect` (raw
-handle, no tenant) is still exported.
-
-The Kotlin surface mirrors this: `signUp(...)`, `Client.signIn(config)`,
-`client.find("bob")`.
+The Kotlin surface mirrors this: `Tenant.connect(apiKey)`,
+`tenant.signIn("alice", password, keep)`, `client.find("bob")`,
+`client.messages().asFlow()`.
 
 ## Generating the bindings
 
@@ -72,9 +63,10 @@ and assembles `dist/TacentaFFI.xcframework`; `Package.swift` wraps that
 framework plus the generated Swift as the `Tacenta` library, and
 `examples/quickstart` is a runnable app that reaches **hosted Tacenta**
 through the `Tenant` handle (`connect` / `signUp` / `signIn`, decision
-record 0090: no host or port in the app). The release pipeline builds the
-xcframework and compiles the package and example on every push, so the
-packaging cannot rot. The built xcframework
+record 0090: no host or port in the app). The
+`swift-package` job in the project's private CI builds the xcframework and
+compiles the package and
+example on every push, so the packaging cannot rot. The built xcframework
 is a large binary artifact (~140 MB) — it is git-ignored and, for a
 release, zipped and hosted like the CLI binaries, with `Package.swift`'s
 `binaryTarget` switched from `path:` to `url:` + `checksum:`.

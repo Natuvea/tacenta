@@ -33,7 +33,7 @@ fn round_trips_at_every_size_both_directions() {
     ))
     .unwrap();
 
-    // Alice → Bob: the first message is a PreKey message, the rest ratchet messages.
+    // Alice → Bob: the first message is a PreKey message, the rest Whisper.
     for size in [0usize, 1, 15, 16, 17, 63, 255, 256, 1024, 4096] {
         let plaintext: Vec<u8> = (0..size).map(|_| rng.random::<u8>()).collect();
         let ciphertext = now(CryptoProvider::encrypt(
@@ -73,7 +73,7 @@ fn tampered_ciphertext_is_rejected() {
     // A single-byte flip of a valid ciphertext must fail to decrypt — never
     // yield a different plaintext. A fresh (deterministic) Alice/Bob pair per
     // attempt so the real recipient decrypts, and one failed decrypt cannot
-    // affect the next; which position is flipped varies with the seed.
+    // affect the next; the flip position varies with the seed.
     for seed in [1u64, 2, 3, 4, 5] {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut alice = DefaultProvider::generate("+alice", 1, &mut rng).unwrap();

@@ -3,7 +3,7 @@
 ## Decision
 
 Tacenta gains a public website where a tenant signs up and receives an API key,
-plus a quickstart guide, with docs to follow. Two pieces, split by
+plus a quickstart guide, with docs and marketing to follow. Two pieces, split by
 the fact that the account service speaks a **TCP framed binary protocol**, not
 HTTP — a browser cannot talk to it directly:
 
@@ -11,15 +11,15 @@ HTTP — a browser cannot talk to it directly:
    in front of the account store, so browsers (and any HTTP client) can perform
    control-plane signup. It reuses `AccountStore`, so it inherits the same
    argon2id hashing, coarse errors, and (for later endpoints) session handling,
-   and it stays under the same verification discipline as the rest of the
-   protocol code.
+   and it stays under the same brand-hygiene and verification discipline as the
+   rest of the protocol code.
 
-2. **`tacenta-web`** — a new **sibling repo**. A content-first static site
-   (landing, quickstart, later docs) with a small script for the signup form.
-   A separate repo because it deploys on its own cadence, uses a web stack
-   rather than Rust, and grows a docs surface that should not churn the
-   protocol monorepo. It is a pure frontend: it calls the gateway's HTTP API
-   and holds no secrets.
+2. **`tacenta-web`** — a new **sibling repo**. An Astro site: content-first pages
+   (landing, quickstart, later docs + marketing) with a small JS island for the
+   signup form. A separate repo because it deploys on its own cadence, uses a
+   JS/content stack rather than Rust, and grows a marketing/docs surface that
+   should not churn the protocol monorepo. It is a pure frontend: it calls the
+   gateway's HTTP API and holds no secrets.
 
 ```
 Browser (tacenta-web, sibling repo)
@@ -38,7 +38,7 @@ tacenta-gateway (this repo)  ──TCP framed / TLS──►  account service
   password) with a coarse machine reason, mirroring the wire protocol's
   `SignupReason`.
 - v1 is signup-only. Tenant sign-in, viewing/rotating the key, and user
-  management are additive later work (they need sessions and cookies).
+  management are a later phase (they need sessions/cookies and a dashboard).
 
 ### Security posture for the gateway
 
@@ -51,7 +51,7 @@ tacenta-gateway (this repo)  ──TCP framed / TLS──►  account service
 - **TLS only** — the body carries a plaintext password, exactly as the account
   TCP protocol requires TLS today.
 - **Email is stored but unverified.** Tenant email verification (a confirmation
-  link) is later work; v1 accepts the email as-is, as the account store
+  link) is a later phase; v1 accepts the email as-is, as the account store
   already does.
 - No cookies/sessions in v1 (signup returns the key and is done), so no CSRF
   surface yet.
@@ -66,26 +66,40 @@ tacenta-gateway (this repo)  ──TCP framed / TLS──►  account service
 
 Voice + brand follow the same restrained, literary register as the rest of the
 docs (no exclamation marks, sentence-case headlines, numbers that earn their
-place).
+place); brand hygiene applies to the sibling repo too.
+
+## Phasing
+
+1. **Gateway + signup + quickstart.** Build `tacenta-gateway` (`POST /v1/tenants`,
+   rate limit, CORS, TLS) with tests; scaffold `tacenta-web` (landing, signup,
+   quickstart) against it. This is the "a tenant can self-serve an API key" MVP.
+2. **Docs.** SDK reference + task guides in `tacenta-web`.
+3. **Marketing.** Positioning/landing depth.
+4. **Tenant dashboard.** Sign in, view/rotate the API key, manage users — needs
+   gateway sign-in endpoints + sessions.
 
 ## Verification (planned)
 
 The gateway gets the same treatment as the rest of the repo: `cargo test` (HTTP
 handler behaviour — success, each `SignupError` mapping, rate-limit trip, CORS
-headers), clippy and fmt, in CI. A cold
+headers), clippy, fmt, and brand hygiene, wired into CI's `rust` job. A cold
 end-to-end check: bring up the account service + gateway, `POST /v1/tenants`,
 and confirm the returned key authenticates a subsequent user signup.
 
 ## Considered
 
-- **The website's own backend bridges the TCP protocol** (a server-side
-  script speaking the framed binary protocol). Rejected: it reimplements the binary
+- **The website's own backend bridges the TCP protocol** (a Node/Next server
+  speaking the framed binary protocol). Rejected: it reimplements the binary
   client in JS and couples the two repos; the account store's logic (hashing,
   error mapping) would either be duplicated or reached only through the raw
   socket. An HTTP gateway in Rust reuses `AccountStore` directly and keeps the
   binary protocol in one language.
+- **Next.js instead of Astro.** Rejected for a mostly-content site: Astro ships
+  less JS, is content-first (MDX for the coming docs), and still runs the one
+  interactive island the signup form needs. Next.js's API routes are not needed
+  because the gateway is a separate Rust service.
 - **Website in this repo.** Rejected: different stack, different deploy cadence,
-  and a docs surface that should not churn the protocol monorepo. The
+  and a marketing/docs surface that should not churn the protocol monorepo. The
   gateway, being server-side Rust that needs `AccountStore`, does belong here.
 - **Add HTTP directly to `tacenta-server`.** Reasonable, but a separate gateway
   crate keeps the account TCP service and the browser-facing HTTP service
@@ -94,7 +108,7 @@ and confirm the returned key authenticates a subsequent user signup.
 
 ## What would reopen this
 
-- **Tenant sign-in** turns the gateway from stateless signup into a
+- **A tenant dashboard** (phase 4) turns the gateway from stateless signup into a
   session-bearing API — cookies, CSRF, and the sign-in/revocation endpoints.
 - **Email verification** for tenants adds a confirmation-link flow and a
   `verified` state on the tenant.

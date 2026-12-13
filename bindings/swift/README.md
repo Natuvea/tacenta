@@ -27,12 +27,32 @@ import Tacenta
 
 let tenant = try await Tenant.connect(apiKey: apiKey)
 try await tenant.signUp(username: "alice", password: password)
-let client = try await tenant.signIn(username: "alice", password: password)
+let keep = KeepState(sink: fileStateSink(path: statePath),
+                     store: KeychainSecureStore(service: "com.example.chat.alice"))
+let client = try await tenant.signIn(username: "alice", password: password, keep: keep)
 
 if let bob = try await client.find(username: "bob") {
-    try await client.send(to: bob.address, message: Data("hello".utf8))
+    try await client.send(to: bob, content: .text(text: "hello"))
+}
+
+Task {
+    for try await item in client.messages() {
+        switch item {
+        case let .message(from, content, id): store(id, from, content)
+        case let .unreadable(from): tellUser("a message from \(from.user) could not be read")
+        case .sessionsReset: tellUser("this device's conversations were reset")
+        }
+    }
 }
 ```
+
+That is the whole surface an app uses (decision 0157): `Tenant.connect`,
+`signUp`, `signIn`, and on the client `address()`, `find`, `send`,
+`messages()` and `shutdown()`. Delivery, resends, reconnecting, saving the
+state and recovering from an older copy of it happen inside. Every call is
+`async`, and the work runs on the SDK's own threads, so awaiting from the
+main actor is fine. A local development gateway is
+`Tenant.connect(apiKey: key, server: "127.0.0.1:4780")`.
 
 `examples/quickstart` is the full runnable version (the Swift analogue of
 `tacenta try`):
@@ -42,31 +62,105 @@ if let bob = try await client.find(username: "bob") {
 swift run quickstart tct_your_key_here
 ```
 
-Every call is `async throws`, and the work runs on the SDK's own threads,
-so awaiting from the main actor is fine. `receive()` awaits the next
-message; a task can sit in it while another task sends on the same client.
-`inbound()` is the same one message at a time, an `AsyncSequence`:
-
-```swift
-Task {
-    for try await message in client.inbound() {
-        show(message.from, String(decoding: message.plaintext, as: UTF8.self))
-    }
-}
-```
-
-Run one such loop per client: a message goes to whichever `next` is
-waiting. The sequence ends only by throwing, and it holds the client for
-as long as the loop runs.
-
 `conformance` is the package's third target: the conversation the release
 conformance run makes through this SDK against hosted Tacenta on every tag
 (decision 0090), with `TACENTA_API_KEY` in the environment and
-`TACENTA_DOCUMENT_URL` to point it at another server:
+`TACENTA_SERVER` to point it at another server:
 
 ```bash
 TACENTA_API_KEY=tct_your_key_here swift run conformance
 ```
+
+## Keeping state
+
+Give `signIn` a `KeepState` and the device is kept: its identity, its
+sessions, and what it has received but not yet confirmed. The state is saved
+at sign-in, before every send goes out, and before what you were handed is
+released on the server; a later `signIn` with the same pair resumes it. A
+save that fails refuses that call. Without a `KeepState`, the device lasts as
+long as the client. A sink of your own (the generated `StateSink` protocol)
+can write the state in the same transaction as your messages.
+
+The saved state is sealed: authenticated under the store's key and bound to
+its counter, so an older copy put back is caught and recovered from. It is
+not encrypted as a whole (the messages it carries are), so keep the file
+app-private with data protection (`.completeUntilFirstUserAuthentication`),
+and never in a backup that leaves the device.
+
+The package ships `KeychainSecureStore`, a `SecureStore` on the Keychain: a
+32-byte wrapping key and a counter that only goes up, as generic-password items
+under one service name, readable after first unlock and never synced or restored
+to another device (`...AfterFirstUnlockThisDeviceOnly`). A Keychain that is
+locked reports `ClientError.StoreUnavailable`: retry after the device unlocks.
+Any other failure, or an item that is the wrong size, is `ClientError.State`;
+do not delete the state file then. Use one service per account on the device
+and one process at a time (the Keychain has no compare-and-swap). On macOS,
+pass `dataProtection: true` from a signed app with a keychain-access-groups
+entitlement; `accessGroup` shares the items with an app extension.
+`swift run keychain-check` drives it against the Keychain of the machine it
+runs on. You can still implement the generated `SecureStore` protocol
+yourself.
+
+## What a message carries
+
+A message carries one kind of content (decision 0159), and the server cannot
+see which: it travels inside the encryption.
+
+| Kind | Fields | Rules |
+|---|---|---|
+| text | the text | the size limit |
+| location | latitude, longitude (degrees), accuracy in metres, a label | latitude -90 to 90, longitude -180 to 180; carried to 1e-7 degree (about 1 cm); label at most 256 bytes |
+| payment request | amount in minor units (cents), currency, memo, reference | amount 1 to 2^53 - 1; currency three letters A to Z, such as EUR; memo at most 1024 bytes, reference 256 |
+| custom | a name and bytes | the name is 1 to 64 bytes of a to z, 0 to 9, `.`, `-` and `_`, such as `com.example.poll` |
+| unsupported | none | arrives for content this version cannot read; show it as a message this version cannot display |
+
+Content that breaks a rule is refused at `send` with `invalidArgument`, and
+nothing is sent. The SDK draws no map and moves no money: a location is for
+the app to show, and a payment request is data the app acts on itself. The
+accuracy, label, memo and reference may be left out.
+
+```swift
+try await client.send(to: bob, content: .location(latitude: 51.5007, longitude: -0.1246,
+                                                  accuracyMeters: nil, label: "Westminster"))
+try await client.send(to: bob, content: .paymentRequest(amount: 1250, currency: "EUR",
+                                                        memo: "dinner", reference: nil))
+
+switch content {
+case let .text(text): showText(text)
+case let .location(latitude, longitude, _, label): showMap(latitude, longitude, label)
+case let .paymentRequest(amount, currency, memo, _): showRequest(amount, currency, memo)
+case let .custom(name, data): showCustom(name, data)
+case .unsupported: showText("a message this version cannot display")
+}
+```
+
+## What arrives
+
+`messages()` yields, in order, each message (`.message(from:content:id:)`) and a
+notice (`.unreadable(from:)`) when a message from someone reached this device
+but cannot be read here, for example after an older copy of the state was put
+back. The notice comes once per sender until one of their messages reads
+again; tell the user, and the conversation goes on with the next message
+either way.
+
+`.sessionsReset` comes first, before anything else, when signing in
+discarded this device's conversations: its saved state was found older than
+one already seen, by the secure store's counter or by the server. Messages
+contacts sent before it are lost, and their next ones start new
+conversations. Tell the user plainly; the server alone can cause it.
+
+A message counts as handled when the loop asks for the next one. Store it
+before then: the last message handed over before the app stopped comes again
+after the next `signIn`, with the same `id`, so store messages by `id`.
+
+Run one loop per client. A waiting loop does not hold the client: a `send`
+goes through meanwhile. `shutdown()` ends the loop and refuses later calls;
+a client the app lets go of is shut down too.
+
+Once `send` returns, the message is kept and resent until the recipient's
+device confirms it: do not send it again, even after a network error. A
+`send` the app cancels has an unknown outcome: the SDK finishes it, but the
+result is not delivered, and sending again may deliver it twice.
 
 ## Errors
 
@@ -77,7 +171,7 @@ detail in `reason`. The kinds are the same on every head and described in
 ```swift
 func signIn() async {
     do {
-        client = try await tenant.signIn(username: "alice", password: password)
+        client = try await tenant.signIn(username: "alice", password: password, keep: keep)
     } catch ClientError.SignInRefused {
         showPasswordPrompt()
     } catch {
@@ -85,140 +179,6 @@ func signIn() async {
     }
 }
 ```
-
-## Rollback-resistant state (`SecureStore`)
-
-`exportState` / `connectWithState` persist a session, but their anti-rollback
-generation is plaintext an attacker who can rewrite the file could forge
-(decision 0078). The **sealed** pair — `exportStateSealed` /
-`connectWithStateSealed` / `signInWithStateSealed` — authenticates the state
-under a key you keep in the Keychain, so a rewritten file is refused on restore.
-That closure is only as strong as the key's hiding place: it must live in the
-Keychain, never beside the state blob.
-
-You implement the generated `SecureStore` protocol — a wrapping **key** and a
-monotonic **rollback counter**, both Keychain-held so a file-rewriter cannot
-reach them. **This is a starting point, not a finished implementation** — set the
-Keychain accessibility to a `...ThisDeviceOnly` class, decide your
-backup/migration story, and review it before shipping:
-
-```swift
-import Security
-
-final class KeychainSecureStore: SecureStore {
-    private let service = "com.example.tacenta"
-
-    func wrapKey() throws -> Data {
-        if let existing = try read("state-wrap-key.v1") { return existing }
-        var key = Data(count: 32)
-        let ok = key.withUnsafeMutableBytes {
-            SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!)
-        }
-        guard ok == errSecSuccess else {
-            throw ClientError.State(reason: "secure RNG failed")
-        }
-        try write("state-wrap-key.v1", key)
-        return key
-    }
-
-    // The rollback counter: a big-endian UInt64 in the Keychain. It must only
-    // ever increase and must not be reachable by whoever can rewrite the state
-    // file — that is exactly what makes it catch a same-generation rollback.
-    func rollbackCounter() throws -> UInt64 {
-        guard let data = try read("state-rollback-counter.v1") else { return 0 }
-        return data.withUnsafeBytes { UInt64(bigEndian: $0.load(as: UInt64.self)) }
-    }
-
-    func bumpRollbackCounter() throws -> UInt64 {
-        let next = try rollbackCounter() + 1
-        try write("state-rollback-counter.v1", withUnsafeBytes(of: next.bigEndian) { Data($0) })
-        return next
-    }
-
-    private func read(_ account: String) throws -> Data? {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-        ]
-        var out: CFTypeRef?
-        switch SecItemCopyMatching(q as CFDictionary, &out) {
-        case errSecSuccess: return out as? Data
-        case errSecItemNotFound: return nil
-        case let status: throw ClientError.State(reason: "keychain read \(status)")
-        }
-    }
-
-    private func write(_ account: String, _ value: Data) throws {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        // Update in place, adding only when absent: a delete-then-add would
-        // leave no counter at all if the app died between the two, and a
-        // missing counter reads as zero, which is every rollback accepted.
-        // Not synced to iCloud, not restored to another device.
-        let update: [String: Any] = [kSecValueData as String: value]
-        switch SecItemUpdate(base as CFDictionary, update as CFDictionary) {
-        case errSecSuccess: return
-        case errSecItemNotFound: break
-        case let status: throw ClientError.State(reason: "keychain update \(status)")
-        }
-        var item = base
-        item[kSecValueData as String] = value
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw ClientError.State(reason: "keychain write \(status)")
-        }
-    }
-}
-```
-
-Attach the store once (turning on per-send rollback protection), then use the
-sealed pair with the same store instance across restarts:
-
-```swift
-let store = KeychainSecureStore()
-try await client.attachSecureStore(store: store) // every send now commits the counter
-let blob = try await client.exportStateSealed()  // persist `blob`
-// …later, on restart, through the same tenant handle:
-let client = try await tenant.signInWithStateSealed(
-    username: "alice", password: password, state: blob, store: store)
-```
-
-(`Client.connectWithStateSealed` and `Client.signInWithStateSealed` do the
-same at the address layer, for a caller holding a `Config` or
-`AccountConfig` rather than a handle.)
-
-Five rules that follow from how the seal works:
-
-- **Export after every send and receive**, and keep only the latest blob.
-  The store's counter moves on each; a restore of any older blob is refused
-  as a rollback, and the client then drops its sessions and starts them
-  afresh on next contact. Exporting once at launch is not enough.
-- **Where the blob lives**: it carries private keys, so an app-private file
-  with data protection (`.completeUntilFirstUserAuthentication`) or, for a
-  small blob, the Keychain; never a backup that leaves the device.
-- **On `State` from a restore, do not delete the blob.** Only a refused
-  authenticator means the file was altered, and the reason says so. A
-  Keychain that is not yet available (before first unlock) is
-  `StoreUnavailable`, a different case: have your `SecureStore` throw it
-  for exactly that, and retry after the device unlocks. A blob sealed on
-  another user's or device's behalf is refused as `IdentityMismatch`
-  before its identity can be registered under the wrong address.
-- **Read `restoreOutcome()` after a sealed sign-in.** `.sessionsDiscarded`
-  means the state was older than one already seen: its sessions were
-  dropped and the identity kept, so conversations re-establish on next
-  contact. Tell the user; the blob stays.
-- **One store per client.** A second `attachSecureStore` is refused, and a
-  store whose counter stops advancing fails the next send as `State`.
-
-A `send` the app cancels has an unknown outcome: the SDK finishes it, but
-the result is not delivered. Re-sending is safe; the peer may see the
-plaintext twice.
 
 ## Releasing
 

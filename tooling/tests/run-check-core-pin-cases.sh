@@ -6,8 +6,10 @@
 # Three groups, in this order:
 #
 #   1. Static refusals. A copy of the real Cargo.toml and Cargo.lock with one
-#      change each: a short SHA, a branch pin, another repository, a stray git
-#      source in the lock, a [patch] section, and so on. The API address is a
+#      change each: a short SHA, a branch pin, another repository, one of the
+#      other tacenta-core crates at another revision or by branch, a git
+#      dependency in a member, a stray git source in the lock, a [patch]
+#      section, and so on. The API address is a
 #      port nothing listens on, so a refusal that names the API instead of the
 #      change means the static check did not catch it.
 #   2. API answers. A local stand-in for GitHub's compare endpoint answers the
@@ -148,6 +150,36 @@ static_case dependency-missing 'exactly once; found 0'
 make_case dependency-twice
 edit dependency-twice Cargo.toml "text += chr(10) + 'open-tacenta = { git = \"https://github.com/Natuvea/tacenta-core\", rev = \"$pin\" }' + chr(10)"
 static_case dependency-twice 'exactly once; found 2'
+
+# The workspace takes tacenta-boundary and tacenta-kdf from the same
+# repository; each must name the same revision, by `rev` alone.
+make_case second-crate-other-rev
+edit second-crate-other-rev Cargo.toml "text = text.replace('tacenta-boundary = { git = \"https://github.com/Natuvea/tacenta-core\", rev = \"$pin\"', 'tacenta-boundary = { git = \"https://github.com/Natuvea/tacenta-core\", rev = \"${pin:0:39}0\"', 1)"
+static_case second-crate-other-rev 'not at the open-tacenta pin'
+
+make_case second-crate-branch
+edit second-crate-branch Cargo.toml "text = text.replace('tacenta-kdf = { git = \"https://github.com/Natuvea/tacenta-core\", rev = \"$pin\"', 'tacenta-kdf = { git = \"https://github.com/Natuvea/tacenta-core\", rev = \"$pin\", branch = \"main\"', 1)"
+static_case second-crate-branch 'by `branch` as well as `rev`'
+
+make_case member-git-dependency
+edit member-git-dependency crates/member/Cargo.toml "text += chr(10) + '[dependencies]' + chr(10) + 'extra = { git = \"https://github.com/someone/extra\", rev = \"$pin\" }' + chr(10)"
+static_case member-git-dependency 'crates/member/Cargo.toml:5 is a git dependency on'
+
+# A workspace the root manifest excludes is outside the product build and has
+# its own lock file; its git dependencies are not this check's business. The
+# same directory, not excluded, is refused.
+make_case excluded-workspace
+mkdir -p "$work/excluded-workspace/elsewhere"
+printf '[workspace]\n[dependencies]\nextra = { git = "https://github.com/someone/extra", tag = "v1" }\n' > "$work/excluded-workspace/elsewhere/Cargo.toml"
+if ! grep -q '^exclude = \[' "$work/excluded-workspace/Cargo.toml"; then
+  edit excluded-workspace Cargo.toml "text = text.replace('[workspace]', '[workspace]' + chr(10) + 'exclude = []', 1)"
+fi
+edit excluded-workspace Cargo.toml "text = text.replace('exclude = [', 'exclude = [\"elsewhere\", ', 1)"
+expect_fail excluded-workspace 'could not reach'
+make_case not-excluded-workspace
+mkdir -p "$work/not-excluded-workspace/elsewhere"
+cp "$work/excluded-workspace/elsewhere/Cargo.toml" "$work/not-excluded-workspace/elsewhere/"
+static_case not-excluded-workspace 'elsewhere/Cargo.toml:3 is a git dependency on'
 
 make_case lock-other-revision
 edit lock-other-revision Cargo.lock "text = text.replace('#$pin', '#${pin:0:39}0', 1)"

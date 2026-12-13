@@ -1,4 +1,4 @@
-//! What the provider at this seam must do, written once against the trait.
+//! What any provider at this seam must do, written once and run against each.
 //!
 //! This is the behavioural conformance suite for the provider seam, in the only
 //! form that can honestly be written: **behaviour, not bytes.**
@@ -10,12 +10,13 @@
 //! plaintexts at the far end and fails in the same cases, which is what a caller
 //! of this seam actually depends on.
 //!
-//! Written generically over the trait, so it is a definition of the seam's
-//! contract that the provider either meets or does not.
+//! Written generically over the trait rather than duplicated per provider. A
+//! suite written twice is two suites that drift; written once it is a
+//! definition, and a provider either meets it or does not.
 //!
 //! These functions panic on failure rather than returning a result, because
 //! they are run from `#[test]` and a panic is what a test wants. Each carries
-//! enough context in the message to say what failed and where.
+//! enough context in the message to say which provider failed and where.
 
 use super::provider::{Address, CryptoProvider, Failure};
 use rand::{CryptoRng, Rng};
@@ -131,17 +132,17 @@ pub fn out_of_order<P: CryptoProvider, R: Rng + CryptoRng>(csprng: &mut R) {
 /// Every byte position is flipped, not a sampled few: a provider that
 /// authenticated only part of its message would pass a spot check.
 ///
-/// The property is stated carefully. It does not assert that *every* flip
-/// must cause a failure, because the provider does not do that: a message
-/// carries framing bytes outside the authenticator -- the transport tag and
-/// the version -- and flipping one of those leaves a message that still
-/// decrypts, to exactly what was sent. That is not an integrity failure. An
-/// attacker who flips an inert byte has changed nothing a recipient can
-/// observe.
+/// The property is stated carefully, and the first version of it was wrong. It
+/// asserted that *every* flip must cause a failure, and the live provider does
+/// not do that: a message carries framing bytes outside the authenticator --
+/// the transport tag and the version -- and flipping one of those leaves a
+/// message that still decrypts, to exactly what was sent. That is not an
+/// integrity failure. An attacker who flips an inert byte has changed nothing a
+/// recipient can observe.
 ///
 /// So the property is that tampering either fails or is inert, and never yields
 /// a *different* plaintext. That is what a caller depends on, and it is what
-/// the provider can be held to. The count of inert positions is asserted to
+/// both providers can be held to. The count of inert positions is asserted to
 /// be small, because a provider where most of the message was inert would be
 /// meeting the letter of this and not its point.
 pub fn tampering_is_rejected<P: CryptoProvider, R: Rng + CryptoRng>(csprng: &mut R) {
@@ -239,9 +240,9 @@ pub fn identity_survives_export<P: CryptoProvider, R: Rng + CryptoRng>(csprng: &
 ///
 /// This is the property the server depends on, and it is the only one in this
 /// suite that both sides of a deployment must satisfy *together*: a client
-/// signing under one provider and a server verifying under another would
-/// reject every connection. It is checked here because the seam's static half
-/// is as much a part of the contract as the session half.
+/// signing under one provider and a server verifying under another rejects every
+/// connection. It is checked here because the seam's static half is as much a
+/// part of the swap as the session half.
 pub fn challenge_signature_verifies<P: CryptoProvider, R: Rng + CryptoRng>(csprng: &mut R) {
     let a = P::generate("alice", 1, csprng).expect("generate alice");
     let b = P::generate("bob", 1, csprng).expect("generate bob");

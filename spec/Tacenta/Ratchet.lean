@@ -8,8 +8,8 @@ published specification (Signal's Double Ratchet document), over the
 same abstract-primitive style as `Tacenta.Handshake`: the root KDF,
 chain KDF, and Diffie-Hellman function are type parameters, and DH
 commutativity enters as a hypothesis. Functional correctness of the
-state machine only — no cryptographic security claims (see
-`docs/claims.md` for the spec-only boundary).
+state machine only — no cryptographic security claims (decision
+records 0010, 0036).
 
 Two layers, each with its guarantee:
 

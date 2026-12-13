@@ -5,7 +5,7 @@
 `tacenta-relay` — the server component that routes messages between
 devices — depends only on `tacenta-wire` (the envelope format) and
 `tacenta-state` (the delivery machine). It does **not** depend on
-`tacenta-core` or on anything cryptographic.
+`tacenta-core`, on `libsignal-protocol`, or on anything cryptographic.
 It routes opaque encrypted envelopes and has no code path to a
 plaintext or a key. Server-blindness is therefore not a runtime policy
 that could be misconfigured — it is a structural property of the
@@ -31,9 +31,9 @@ In an end-to-end encrypted system the server is the adversary you most
 want to constrain. Making the relay depend only on the wire and
 delivery crates turns "the server cannot read messages" from a promise
 into a fact about what code is even linked in. The relay's own routing
-key type (`DeviceAddr`) is deliberately distinct from the protocol's
-address type in `tacenta-core`, so there is no crypto type in the
-relay's surface at all.
+key type (`DeviceAddr`) is deliberately *not* libsignal's
+`ProtocolAddress`, so there is no crypto type in the relay's surface at
+all.
 
 A bonus falls out: the relay is thin glue over the *proven* `Session`
 machine (one queue per device), so each queue already has the delivery

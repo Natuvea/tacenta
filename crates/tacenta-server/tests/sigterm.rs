@@ -4,10 +4,10 @@
 //! **Why this test spawns a process instead of calling a function.** Every
 //! other persistence test drives shutdown through `serve_until`, handing it a
 //! future that resolves on demand. That covers what happens *after* the
-//! shutdown signal and is blind to which signals produce one. `ctrl_c()`
-//! alone is SIGINT, while a container runtime stops a process with SIGTERM;
-//! a `shutdown_signal` that missed SIGTERM would pass every in-process test
-//! and never write the snapshot in production.
+//! shutdown signal and is blind to which signals produce one. The gap was real:
+//! `shutdown_signal` waited on `ctrl_c()` alone, which is SIGINT, while Docker
+//! stops containers with SIGTERM -- so the graceful path never ran in
+//! production and the snapshot was never written, while every test passed.
 //!
 //! The only way to cover that is to run the actual binary and signal it.
 
@@ -72,12 +72,15 @@ fn sigterm_writes_the_shutdown_snapshot() {
     // Give it time to bind all four listeners before signalling.
     std::thread::sleep(Duration::from_millis(1500));
 
-    let snapshot = data_dir.join("relay.snapshot");
+    // The server writes a snapshot as it starts (after replaying its
+    // journal); remove it, so only the shutdown can write it again -- if
+    // this test passes without that, it is proving the startup snapshot.
+    let snapshot = data_dir.join("state.snapshot");
     assert!(
-        !snapshot.exists(),
-        "nothing should be written before shutdown -- if this fires the test is \
-         proving the periodic snapshot, not the shutdown one"
+        wait_for(&snapshot, Duration::from_secs(10)),
+        "the server writes its snapshot as it starts"
     );
+    std::fs::remove_file(&snapshot).unwrap();
 
     signal(child.id(), "TERM");
 
@@ -87,8 +90,9 @@ fn sigterm_writes_the_shutdown_snapshot() {
     assert!(
         wrote,
         "SIGTERM must run the graceful shutdown and write a snapshot. \
-         A service manager stops the process with SIGTERM, so a server that \
-         handled only SIGINT would lose its state on every restart."
+         An empty data directory here is the production defect: Docker stops \
+         containers with SIGTERM, so a server that only handles SIGINT loses \
+         everything on every restart."
     );
 
     std::fs::remove_dir_all(&data_dir).ok();
@@ -96,8 +100,8 @@ fn sigterm_writes_the_shutdown_snapshot() {
 
 #[test]
 fn sigint_still_writes_the_shutdown_snapshot() {
-    // Kept alongside SIGTERM so that handling one signal cannot cost the
-    // one Ctrl-C sends.
+    // The signal that already worked, kept so that adding SIGTERM cannot
+    // silently cost us the one Ctrl-C sends.
     let data_dir = scratch_dir();
     std::fs::create_dir_all(&data_dir).unwrap();
 
@@ -117,9 +121,13 @@ fn sigint_still_writes_the_shutdown_snapshot() {
         .expect("the server binary should start");
 
     std::thread::sleep(Duration::from_millis(1500));
+    // As above: remove the startup snapshot so only the shutdown writes it.
+    let snapshot = data_dir.join("state.snapshot");
+    assert!(wait_for(&snapshot, Duration::from_secs(10)));
+    std::fs::remove_file(&snapshot).unwrap();
     signal(child.id(), "INT");
 
-    let wrote = wait_for(&data_dir.join("relay.snapshot"), Duration::from_secs(10));
+    let wrote = wait_for(&snapshot, Duration::from_secs(10));
     let _ = child.wait();
 
     assert!(wrote, "SIGINT must still write a snapshot");

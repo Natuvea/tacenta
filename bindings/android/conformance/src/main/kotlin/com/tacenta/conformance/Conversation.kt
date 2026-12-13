@@ -1,6 +1,7 @@
 // The conversation every check of the Kotlin head runs: two users sign up and
-// in, find each other, message both ways, and one resumes from exported state
-// and receives again. The same steps, line for line, as the TypeScript head's
+// in, find each other, message both ways, send while a receive waits, resume
+// from kept state, recover from an older copy of it, and stop. The same
+// steps, line for line, as the TypeScript head's
 // sdk/typescript/conformance/conversation.mjs and the Swift head's
 // bindings/swift/conformance/Conversation.swift; tooling/check-conformance-lines.sh
 // keeps the three saying the same thing. Kept apart from the JVM entry point
@@ -8,15 +9,21 @@
 package com.tacenta.conformance
 
 import uniffi.tacenta_ffi.Address
+import uniffi.tacenta_ffi.Client
+import uniffi.tacenta_ffi.Content
 import uniffi.tacenta_ffi.ClientException
-import uniffi.tacenta_ffi.Message
-import uniffi.tacenta_ffi.RestoreOutcome
+import uniffi.tacenta_ffi.Incoming
+import uniffi.tacenta_ffi.KeepState
+import uniffi.tacenta_ffi.SecureStore
 import uniffi.tacenta_ffi.Tenant
-import uniffi.tacenta_ffi.asFlow
+import uniffi.tacenta_ffi.fileStateSink
+import java.io.File
+import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 class Mismatch(message: String) : Exception(message)
 
@@ -43,9 +50,32 @@ private suspend fun kindOf(call: suspend () -> Unit): String {
     }
 }
 
-private fun expectTexts(messages: List<Message>, expected: List<String>, what: String) {
-    val got = messages.map { String(it.plaintext) }
-    expect(got == expected) { "$what $got, expected $expected" }
+/** The ids of the messages taken so far, as an app that stores by id keeps
+ *  them: the last message a client was handed before it stopped comes again
+ *  to the next sign-in, with the same id, and is skipped as already stored. */
+private val stored: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+/** The next item to arrive at [client] that is not already stored, within
+ *  thirty seconds. */
+private suspend fun next(client: Client, what: String): Incoming {
+    val messages = client.messages()
+    while (true) {
+        val item = withTimeoutOrNull(30_000) { messages.next() ?: throw Mismatch("$what: the client was shut down") }
+            ?: throw Mismatch("$what: nothing within 30 s")
+        if (item is Incoming.Message && !stored.add(item.id)) continue
+        return item
+    }
+}
+
+private suspend fun nextMessage(client: Client, what: String): Incoming.Message {
+    val item = next(client, what)
+    if (item !is Incoming.Message) throw Mismatch("$what: $item, expected a message")
+    return item
+}
+
+private fun expectText(message: Incoming.Message, text: String, what: String) {
+    val got = (message.content as? Content.Text)?.text
+    expect(got == text) { "$what ${message.content}, expected \"$text\"" }
 }
 
 /** Run the conversation on [tenant], reporting each step through [log].
@@ -54,64 +84,131 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
     val a = "conform-a-${suffix()}"
     val b = "conform-b-${suffix()}"
     val password = "p-${suffix()}-${suffix()}"
-    tenant.signUp(a, password)
-    tenant.signUp(b, password)
-    log("signed up $a and $b")
+    val dir = Files.createTempDirectory("tacenta-conformance-").toFile()
+    try {
+        val statePath = File(dir, "alice.state")
+        val keep = KeepState(fileStateSink(statePath.path), MemoryStore())
 
-    val alice = tenant.signIn(a, password)
-    val bob = tenant.signIn(b, password)
-    log("signed in as ${show(alice.address())} and ${show(bob.address())}")
+        tenant.signUp(a, password)
+        tenant.signUp(b, password)
+        log("signed up $a and $b")
 
-    val refused = kindOf { tenant.signIn(a, "$password-wrong") }
-    expect(refused == "signInRefused") { "a wrong password was refused as $refused" }
-    log("a wrong password was refused as $refused")
-    val taken = kindOf { tenant.signUp(a, password) }
-    expect(taken == "usernameTaken") { "a second sign-up was refused as $taken" }
-    log("a second sign-up was refused as $taken")
+        var alice = tenant.signIn(a, password, keep)
+        val bob = tenant.signIn(b, password)
+        log("signed in as ${show(alice.address())} and ${show(bob.address())}")
 
-    val toBob = alice.find(b)?.address ?: throw Mismatch("find($b) gave null, expected ${show(bob.address())}")
-    expect(toBob == bob.address()) { "find($b) gave ${show(toBob)}, expected ${show(bob.address())}" }
-    expect(alice.find("nobody-${suffix()}") == null) { "find of a stranger was not null" }
-    log("found $b at ${show(toBob)}")
+        val refused = kindOf { tenant.signIn(a, "$password-wrong") }
+        expect(refused == "signInRefused") { "a wrong password was refused as $refused" }
+        log("a wrong password was refused as $refused")
+        val taken = kindOf { tenant.signUp(a, password) }
+        expect(taken == "usernameTaken") { "a second sign-up was refused as $taken" }
+        log("a second sign-up was refused as $taken")
 
-    val nobody = kindOf {
-        alice.send(Address("${toBob.user.substringBefore("/")}/nobody-${suffix()}", 1u), "to no one".toByteArray())
+        val toBob = alice.find(b) ?: throw Mismatch("find($b) gave null, expected ${show(bob.address())}")
+        expect(toBob == bob.address()) { "find($b) gave ${show(toBob)}, expected ${show(bob.address())}" }
+        expect(alice.find("nobody-${suffix()}") == null) { "find of a stranger was not null" }
+        log("found $b at ${show(toBob)}")
+
+        val tenantName = toBob.user.substringBefore("/")
+        val nobody = kindOf { alice.send(Address("$tenantName/nobody-${suffix()}", 1u), Content.Text("to no one")) }
+        expect(nobody == "notFound") { "a send to an unregistered address was refused as $nobody" }
+        log("a send to an unregistered address was refused as $nobody")
+
+        alice.send(toBob, Content.Text("conformance: first contact"))
+        val first = nextMessage(bob, "$b received")
+        expectText(first, "conformance: first contact", "$b received")
+        expect(first.from == alice.address()) { "from was ${show(first.from)}" }
+        log("$b received the first message from ${show(first.from)}")
+
+        bob.send(alice.address(), Content.Text("conformance: reply"))
+        expectText(nextMessage(alice, "$a received"), "conformance: reply", "$a received")
+        log("$a received the reply")
+
+        // Content other than text arrives as sent, and content that breaks a
+        // rule is refused before anything goes out (decision 0159).
+        val place = Content.Location(51.5007292, -0.1246254, 12u, "conformance")
+        val request = Content.PaymentRequest(1250uL, "EUR", "conformance", null)
+        val outOfRange = kindOf { bob.send(alice.address(), Content.Location(91.0, -0.1246254, 12u, "conformance")) }
+        expect(outOfRange == "invalidArgument") { "a location out of range was refused as $outOfRange" }
+        log("a location out of range was refused as $outOfRange")
+        bob.send(alice.address(), place)
+        bob.send(alice.address(), request)
+        for (want in listOf(place, request)) {
+            val got = nextMessage(alice, "$a received").content
+            expect(got == want) { "$a received $got, expected $want" }
+        }
+        log("$a received a location and a payment request as sent")
+
+        // A receive left waiting does not hold the client: a send goes
+        // through meanwhile, and the waiting receive gets the reply it provokes.
+        coroutineScope {
+            val current = alice
+            val waiting = async { nextMessage(current, "the waiting receive of $a") }
+            alice.send(toBob, Content.Text("conformance: while receiving"))
+            expectText(nextMessage(bob, "$b received while $a was receiving"), "conformance: while receiving",
+                "$b received while $a was receiving")
+            bob.send(alice.address(), Content.Text("conformance: to the waiting receive"))
+            expectText(waiting.await(), "conformance: to the waiting receive", "the waiting receive of $a")
+        }
+        log("$a sent while its own receive was waiting, and that receive got the reply")
+
+        // Kept state: a new sign-in resumes the same device and its sessions.
+        alice.shutdown()
+        alice = tenant.signIn(a, password, keep)
+        bob.send(alice.address(), Content.Text("conformance: after resume"))
+        expectText(nextMessage(alice, "resumed $a received"), "conformance: after resume", "resumed $a received")
+        log("$a resumed from ${statePath.length()} bytes of state and received again")
+
+        // An older copy of the state put back is caught by the store's
+        // counter: the client recovers by itself, and what it can no longer
+        // read is reported once.
+        val older = statePath.readBytes()
+        alice.send(toBob, Content.Text("conformance: kept"))
+        expectText(nextMessage(bob, "$b received from $a"), "conformance: kept", "$b received from $a")
+        alice.shutdown()
+        statePath.writeBytes(older)
+        alice = tenant.signIn(a, password, keep)
+        bob.send(alice.address(), Content.Text("conformance: to the older copy"))
+        val reset = next(alice, "$a after the older copy")
+        expect(reset is Incoming.SessionsReset) { "$a after the older copy took $reset first" }
+        log("an older copy reported its sessions reset before anything else")
+        val notice = next(alice, "$a after the older copy")
+        expect(notice is Incoming.Unreadable && notice.from == bob.address()) { "$a after the older copy took $notice" }
+        log("an older copy was recovered from, and the message lost with it was reported as unreadable from ${show((notice as Incoming.Unreadable).from)}")
+        alice.send(toBob, Content.Text("conformance: after recovery"))
+        expectText(nextMessage(bob, "$b after recovery"), "conformance: after recovery", "$b after recovery")
+        bob.send(alice.address(), Content.Text("conformance: healed"))
+        expectText(nextMessage(alice, "$a after recovery"), "conformance: healed", "$a after recovery")
+        log("the conversation continued both ways after recovery")
+
+        // Stopping ends a waiting loop, and later calls are refused.
+        coroutineScope {
+            val messages = alice.messages()
+            val loop = async { messages.next() }
+            alice.shutdown()
+            expect(loop.await() == null) { "the loop of $a went on after shutdown" }
+        }
+        val stopped = alice
+        val after = kindOf { stopped.send(toBob, Content.Text("never")) }
+        expect(after == "invalidArgument") { "a send after shutdown was refused as $after" }
+        log("after shutdown the loop ended and a send was refused as $after")
+        bob.shutdown()
+    } finally {
+        dir.deleteRecursively()
     }
-    expect(nobody == "notFound") { "a send to an unregistered address was refused as $nobody" }
-    log("a send to an unregistered address was refused as $nobody")
+}
 
-    alice.send(toBob, "conformance: first contact".toByteArray())
-    val inbox = bob.receive()
-    expectTexts(inbox, listOf("conformance: first contact"), "$b received")
-    expect(inbox[0].from == alice.address()) { "from was ${show(inbox[0].from)}" }
-    log("$b received the first message from ${show(inbox[0].from)}")
+/** A secure store held in memory: a stand-in for the Keystore an app uses. */
+class MemoryStore : SecureStore {
+    private val key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+    private var counter: ULong = 0u
 
-    bob.send(alice.address(), "conformance: reply".toByteArray())
-    expectTexts(alice.receive(), listOf("conformance: reply"), "$a received")
-    log("$a received the reply")
+    override fun wrapKey(): ByteArray = key
 
-    // A receive left pending does not hold the client: a send goes through
-    // meanwhile, and the pending receive gets the reply it provokes.
-    coroutineScope {
-        val pending = async { alice.receive() }
-        alice.send(toBob, "conformance: while receiving".toByteArray())
-        expectTexts(bob.receive(), listOf("conformance: while receiving"), "$b received while $a was receiving")
-        bob.send(alice.address(), "conformance: to the pending receive".toByteArray())
-        expectTexts(pending.await(), listOf("conformance: to the pending receive"), "the pending receive of $a")
+    @Synchronized override fun rollbackCounter(): ULong = counter
+
+    @Synchronized override fun bumpRollbackCounter(): ULong {
+        counter += 1u
+        return counter
     }
-    log("$a sent while its own receive was pending, and that receive got the reply")
-
-    // The stream form: the same receive underneath, one message at a time.
-    bob.send(alice.address(), "conformance: through the stream".toByteArray())
-    val streamed = alice.inbound().asFlow().first()
-    expectTexts(listOf(streamed), listOf("conformance: through the stream"), "the inbound stream of $a")
-    log("$a took the next message from its inbound stream")
-
-    val state = alice.exportState()
-    val again = tenant.signInWithState(a, password, state)
-    val outcome = again.restoreOutcome()
-    expect(outcome == RestoreOutcome.RESUMED) { "the restore outcome of $a was $outcome" }
-    bob.send(again.address(), "conformance: after resume".toByteArray())
-    expectTexts(again.receive(), listOf("conformance: after resume"), "resumed $a received")
-    log("$a resumed from ${state.size} bytes of state and received again")
 }

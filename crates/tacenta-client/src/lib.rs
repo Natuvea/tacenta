@@ -1,55 +1,41 @@
-//! The high-level Tacenta client.
+//! The Tacenta client.
 //!
-//! One [`Client`] wraps everything a caller would otherwise orchestrate by
-//! hand — an identity and its provider session store, a directory connection, an
-//! authenticated relay connection, and per-peer sessions — behind
-//! [`connect`](Client::connect), [`send`](Client::send), and
-//! [`receive`](Client::receive) (or [`inbound`](Client::inbound), the same
-//! one message at a time). This is the surface the platform bindings
-//! (UniFFI / wasm) export.
-//!
-//! An app starts one layer up, at the tenant handle (decision 0090):
-//! [`Tacenta::connect`] takes an API key and a server name, fetches the
-//! server's service document, and hands out signed-in clients through
-//! [`Tacenta::sign_up`] and [`Tacenta::sign_in`], so no app carries a host or
-//! a port. The [`Config`]-based constructors below are the layer under that:
-//! explicit addresses, for a test or a deployment that already knows them.
+//! An app uses a small surface (decision 0157). A [`Tenant`] connects with
+//! the tenant's API key, signs users up, and signs a user in; the
+//! [`Client`] it returns finds people, sends, yields what arrives, and shuts
+//! down. State is kept as
+//! [`KeepState`] says, sealed; delivery, resends, reconnects and recovery
+//! from an older state happen inside.
 //!
 //! ```no_run
 //! # async fn f() -> Result<(), tacenta_client::Error> {
-//! use tacenta_client::Tacenta;
-//! let tenant = Tacenta::connect("tct_your_api_key").await?;
+//! use std::sync::Arc;
+//! use tacenta_client::{FileStateSink, Incoming, KeepState, OsKeychainStore, Tenant};
+//! let tenant = Tenant::connect("tct_your_api_key").await?;
 //! tenant.sign_up("alice", "correct horse").await?;
-//! let mut alice = tenant.sign_in("alice", "correct horse").await?;
-//! let to_bob = alice.find("bob").await?.expect("bob signed up");
-//! alice.send(&to_bob.address, b"hello").await?;
-//! # Ok(()) }
-//! ```
-//!
-//! **Experimental group coordinator.** [`group_client::GroupClient`] owns a
-//! client and an operation store and is the only place the bounded group
-//! experiment's receive, send and membership operations are reachable (decisions
-//! 0131 to 0134). It is not part of the SDK surface manifest or of any binding,
-//! and its shape may change.
-//!
-//! With explicit addresses:
-//!
-//! ```no_run
-//! # async fn f() -> Result<(), tacenta_client::Error> {
-//! use tacenta_client::{Config, DefaultClient, DeviceAddr};
-//! let mut alice = DefaultClient::connect(&Config {
-//!     directory: "127.0.0.1:4720".parse().unwrap(),
-//!     relay: "127.0.0.1:4721".parse().unwrap(),
-//!     user: "+alice".into(),
-//!     device: 1,
-//! })
-//! .await?;
-//! alice.send(&DeviceAddr::new("+bob", 1), b"hello").await?;
-//! for message in alice.receive().await? {
-//!     println!("from {}: {:?}", message.from.user, message.plaintext);
+//! let keep = KeepState {
+//!     sink: Arc::new(FileStateSink::new("alice.state")),
+//!     store: Arc::new(OsKeychainStore::new("com.example.alice")?),
+//! };
+//! let alice = tenant.sign_in("alice", "correct horse", Some(keep)).await?;
+//! if let Some(bob) = alice.find("bob").await? {
+//!     alice.send(&bob, "hello").await?;
+//! }
+//! let mut messages = alice.messages();
+//! while let Some(item) = messages.next().await {
+//!     match item? {
+//!         Incoming::Message(m) => println!("{}: {:?}", m.from, m.content),
+//!         Incoming::Unreadable { from } => println!("a message from {from} could not be read"),
+//!         Incoming::SessionsReset => println!("this device's conversations were reset"),
+//!         _ => {}
+//!     }
 //! }
 //! # Ok(()) }
 //! ```
+//!
+//! Everything else this crate exports is the engine under those calls, for
+//! the other heads' bindings and for tests, and is hidden from the
+//! documentation.
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -60,42 +46,58 @@ use rand::TryRngCore as _;
 // default type parameter -- so a caller writing `Client` gets open-tacenta's
 // provider. Nothing else in this file names a provider's concrete types, which
 // is what makes it a client of the seam rather than of any one provider.
-use tacenta_core::crypto::{Address, CryptoProvider, CryptoStateEffect, DefaultProvider};
+use tacenta_core::crypto::{Address as PeerAddress, CryptoProvider, DefaultProvider, Failure};
 use tacenta_core::persist::{SealError, seal, unseal};
 use tacenta_relay::{Request, Response, decode_response, encode_request};
 use tacenta_transport::{Connection, DirConnection};
 use tacenta_wire::{Envelope, Kind};
 
 mod secure_store;
-pub use secure_store::{SecureStore, SecureStoreError};
-mod dial;
-// GC-03's deterministic harness models the acknowledgement order over opaque
-// bytes. It is a model, not the live path, and nothing outside its own tests
-// runs it (0091, 0131).
-#[cfg(test)]
-mod durable;
-mod group_control_outbox;
-mod group_deferred_rosters;
-mod group_operations;
-// The experimental group coordinator (0131): the one non-test owner of the
-// mailbox, the pairwise state and the operation snapshot while it lives.
-pub mod group_client;
-mod operation_store;
-mod operations;
-use dial::Dialer;
-pub use dial::{ByteStream, Connecting, Connector};
-use operations::{PreparedAcknowledgement, PreparedSend};
-mod tenant;
-pub use tacenta_discovery::{ServiceDocument, Tls, WELL_KNOWN_PATH};
-pub use tenant::{Endpoints, Tacenta};
 
+mod delivery;
+pub use secure_store::{SecureStore, SecureStoreError};
+// Through the system's keychain tools: native targets only.
+#[cfg(not(target_arch = "wasm32"))]
+mod os_keychain;
+#[cfg(not(target_arch = "wasm32"))]
+pub use os_keychain::OsKeychainStore;
+mod dial;
+use dial::Dialer;
+#[doc(hidden)]
+pub use dial::{ByteStream, Connecting, Connector};
+mod tenant;
+#[doc(hidden)]
+pub use tacenta_discovery::{ServiceDocument, Tls, WELL_KNOWN_PATH};
+#[doc(hidden)]
+pub use tenant::{Endpoints, TenantHandle};
+mod content;
+mod facade;
+pub use content::{Content, Location, PaymentRequest};
+/// The frame body for `content`, or why it cannot be sent (decision 0159).
+/// For the Node head, which drives the engine itself.
+#[doc(hidden)]
+pub fn encode_content(content: &Content) -> std::result::Result<Vec<u8>, &'static str> {
+    content::encode(content)
+}
+/// Read a frame body; anything that breaks a rule is `Unsupported`.
+#[doc(hidden)]
+pub fn decode_content(body: &[u8]) -> Content {
+    content::decode(body)
+}
+pub use facade::{Address, Client, Incoming, KeepState, Message, Messages, Tenant};
+
+#[doc(hidden)]
 pub use tacenta_accounts::{AccountResponse, SignupReason};
+#[doc(hidden)]
 pub use tacenta_directory::DirResponse;
+#[doc(hidden)]
 pub use tacenta_relay::DeviceAddr;
+#[doc(hidden)]
 pub use tacenta_transport::{ClientTls, ProvisionOutcome};
 
 /// Where to reach a Tacenta server, and who to connect as.
 #[derive(Clone, Debug)]
+#[doc(hidden)]
 pub struct Config {
     /// The directory service address.
     pub directory: SocketAddr,
@@ -113,6 +115,7 @@ pub struct Config {
 /// [`Config`], which registers a device directly under a raw handle (the
 /// pre-account path).
 #[derive(Clone)]
+#[doc(hidden)]
 pub struct AccountConfig {
     /// The directory service address (peer lookups).
     pub directory: SocketAddr,
@@ -153,11 +156,13 @@ impl std::fmt::Debug for AccountConfig {
 /// limit less room for the envelope's own header and the ciphertext's
 /// overhead. Larger is refused as [`ErrorKind::InvalidArgument`] before any
 /// ratchet step, on every head.
+#[doc(hidden)]
 pub const MAX_MESSAGE_BYTES: usize = tacenta_relay::MAX_ENVELOPE_BYTES - 1024;
 
 /// The signal a client pings when mail may be waiting; see
 /// [`Client::mail`]. Cheap to clone and hold apart from the client.
 #[derive(Clone)]
+#[doc(hidden)]
 pub struct MailSignal(Arc<tokio::sync::Notify>);
 
 impl MailSignal {
@@ -174,16 +179,25 @@ impl MailSignal {
 /// was older than one already seen. The same three values on every head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+#[doc(hidden)]
 pub enum RestoreOutcome {
     /// No sessions were restored: a fresh identity, or one restored from
     /// an identity alone.
     Fresh,
     /// The state's sessions resumed as they were.
     Resumed,
-    /// The state was older than one already seen (a rollback, caught by
-    /// the secure store's counter or by the directory), so its sessions
-    /// were discarded and the identity kept: conversations re-establish on
-    /// next contact. Show it to the user; keep the blob.
+    /// The state was older than one already seen (caught by the secure
+    /// store's counter or by the directory), so its sessions were discarded
+    /// and the identity kept: conversations re-establish on next contact
+    /// (decision 0078, 3b).
+    ///
+    /// **Save a new state at once and replace the old one.** Starting again
+    /// from the old blob is detected again and recovers again each time. On
+    /// a client signed in through an account, a `checkpoint` that reports
+    /// this asks for a new sign-in from the saved state; until then `send`,
+    /// `drain` and `receive` refuse with `Error::Directory(RolledBack)`,
+    /// except that messages decrypted before the verdict and not yet
+    /// returned are returned by the next `drain` first.
     SessionsDiscarded,
 }
 
@@ -201,38 +215,236 @@ impl RestoreOutcome {
 
 /// A decrypted inbound message and the device that sent it.
 #[derive(Clone, Debug)]
+#[doc(hidden)]
 pub struct Received {
     pub from: DeviceAddr,
     pub plaintext: Vec<u8>,
-    /// The relay envelope class that selected this payload's application
-    /// parser. It is a routing label chosen by the sender and carried by the
-    /// relay, **not an authenticated field**: a relay can relabel a direct
-    /// envelope as group or the reverse (decision 0116). Nothing may be
-    /// trusted because of it; group state changes only on a payload that
-    /// decodes under its own domain and names the pairwise-authenticated peer.
-    pub kind: MessageKind,
+    /// A stable id for this message: 32 hex digits, keyed by this device's
+    /// identity, over its sender and ciphertext (decision 0153). A message
+    /// handed over again after a crash carries the same id, so an app that
+    /// stores messages by id stores each exactly once. Only this device can
+    /// compute it: the relay, which holds the ciphertext, cannot match an
+    /// app's stored id to the traffic it carried.
+    pub id: String,
 }
 
-/// The relay envelope class of a decrypted message: an unauthenticated
-/// routing label, not an authenticated application class (decision 0116). The
-/// pairwise associated data does not cover it, so a relay that relabels an
-/// envelope causes misrouting or lost availability, never a roster, invitation
-/// or receiver change the payload's own authentication would not allow. A direct
-/// message relabelled `Group` is consumed as a malformed group payload and leaves
-/// a 41-byte record in the operation snapshot (0133, 0116).
+/// The key a device's message ids are made under: SHA-256 over a label and
+/// the device's exported identity, which holds its private key. The same
+/// identity gives the same key after any restore; nobody without the
+/// identity can compute it.
+fn message_id_key(identity: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(b"tacenta message id key v1\0");
+    h.update(identity);
+    zeroize::Zeroizing::new(h.finalize().into())
+}
+
+/// The stable id of a message: HMAC-SHA-256 under the device's id key over
+/// the sender and the ciphertext, first 16 bytes in hex. Redelivery and a
+/// retried send carry the same ciphertext, so the same id; the relay, which
+/// holds the ciphertext but not the key, cannot compute it.
+fn message_id(key: &[u8; 32], from: &DeviceAddr, ciphertext: &[u8]) -> String {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("any key length");
+    mac.update((from.user.len() as u32).to_be_bytes().as_slice());
+    mac.update(from.user.as_bytes());
+    mac.update(&from.device.to_be_bytes());
+    mac.update(ciphertext);
+    mac.finalize().into_bytes()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The inbox section of a v7 or v8 state: the batch handed over but not yet
+/// confirmed by the caller asking again (decision 0153). `u32` count, then
+/// for each `lp(user) || device (u32) || lp(id) || lp(plaintext)`.
+fn encode_inbox(inbox: &[Received]) -> Vec<u8> {
+    let mut out = (inbox.len() as u32).to_be_bytes().to_vec();
+    for m in inbox {
+        put_lp(&mut out, m.from.user.as_bytes());
+        out.extend_from_slice(&m.from.device.to_be_bytes());
+        put_lp(&mut out, m.id.as_bytes());
+        put_lp(&mut out, &m.plaintext);
+    }
+    out
+}
+
+/// The associated data of a sealed state's encrypted inbox: constant, so
+/// self-delimiting as `tacenta_boundary::aead` requires.
+const INBOX_AD: &[u8] = b"tacenta sealed state inbox v1";
+
+/// The encryption and MAC keys of a sealed state's inbox: HKDF-SHA-256 of the
+/// secure store's wrapping key under their own label, so they are independent
+/// of the authenticator the same key makes (decision 0153).
+fn inbox_keys(wrap_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 64]> {
+    zeroize::Zeroizing::new(tacenta_kdf::hkdf_sha256::<64>(
+        &[],
+        wrap_key,
+        b"tacenta sealed state inbox keys v1",
+    ))
+}
+
+fn split_keys(keys: &[u8; 64]) -> (&[u8; 32], &[u8; 32]) {
+    let (enc, mac) = keys.split_at(32);
+    (
+        enc.try_into().expect("32 bytes"),
+        mac.try_into().expect("32 bytes"),
+    )
+}
+
+/// Encrypt an encoded inbox for a sealed state: `iv (16) || ciphertext ||
+/// tag (32)`, AES-256-CBC then HMAC-SHA-256 (open-tacenta's
+/// `tacenta_boundary::aead`), with a fresh IV each time. A copy of the
+/// sealed state then holds no message text: only keys, which cannot read a
+/// message already decrypted.
+fn encrypt_inbox(wrap_key: &[u8; 32], inbox: &[u8]) -> Vec<u8> {
+    use rand::TryRngCore as _;
+    let keys = inbox_keys(wrap_key);
+    let (enc, mac) = split_keys(&keys);
+    let mut iv = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut iv)
+        .expect("the operating system's random source");
+    let mut out = iv.to_vec();
+    out.extend_from_slice(&tacenta_boundary::aead::encrypt(
+        enc, mac, &iv, inbox, INBOX_AD,
+    ));
+    out
+}
+
+/// Decrypt a sealed state's inbox; `None` if it does not authenticate.
+fn decrypt_inbox(wrap_key: &[u8; 32], sealed: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let (iv, rest) = sealed.split_at_checked(16)?;
+    let keys = inbox_keys(wrap_key);
+    let (enc, mac) = split_keys(&keys);
+    tacenta_boundary::aead::decrypt(enc, mac, iv.try_into().ok()?, rest, INBOX_AD)
+        .ok()
+        .map(zeroize::Zeroizing::new)
+}
+
+/// Read an inbox section, and the delivery record that follows it when
+/// present (decision 0156); `None` on anything malformed. Panic-free.
+fn decode_inbox(b: &[u8]) -> Option<(Vec<Received>, delivery::Delivery)> {
+    let (count, mut rest) = b.split_at_checked(4)?;
+    let count = u32::from_be_bytes(count.try_into().ok()?);
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let (user, r) = take_lp(rest)?;
+        let (device, r) = r.split_at_checked(4)?;
+        let (id, r) = take_lp(r)?;
+        let (plaintext, r) = take_lp(r)?;
+        out.push(Received {
+            from: DeviceAddr::new(
+                std::str::from_utf8(user).ok()?.to_owned(),
+                u32::from_be_bytes(device.try_into().ok()?),
+            ),
+            plaintext: plaintext.to_vec(),
+            id: std::str::from_utf8(id).ok()?.to_owned(),
+        });
+        rest = r;
+    }
+    if rest.is_empty() {
+        return Some((out, delivery::Delivery::default()));
+    }
+    Some((out, delivery::Delivery::decode(rest)?))
+}
+
+/// Where the app saves this client's state (decision 0153). The client calls
+/// [`save`](StateSink::save) with the full state, sealed when a secure store
+/// is attached, at the moments it must be durable:
+///
+/// - when the sink is set;
+/// - at the start of the poll after a batch was handed over, before that
+///   batch is acknowledged (asking again says the batch is stored);
+/// - in every send, before the message is transmitted;
+/// - after a rotation.
+///
+/// Return only once the bytes are durable. An error refuses the operation
+/// the save was for. Called from the client's own task, never concurrently
+/// for one client.
+pub trait StateSink: Send + Sync {
+    /// Save `state` durably, replacing what was saved before.
+    fn save(&self, state: &[u8]) -> std::result::Result<(), String>;
+    /// What was saved last, or `None` if nothing has been. Called once, at
+    /// sign-in. An error is not "nothing saved": treating it so would start
+    /// a new identity and overwrite the saved one.
+    fn load(&self) -> std::result::Result<Option<Vec<u8>>, String>;
+}
+
+/// A [`StateSink`] that keeps the state in one file, written atomically:
+/// a temporary file, fsync, rename, then fsync of the directory (decision
+/// 0077), through [`tacenta_core::persist::write_atomically`]. The file is
+/// readable by its owner only (Unix mode 0600) from the moment it exists, and
+/// a file saved over is replaced by an owner-only one. The temporary file has
+/// a fresh name each time and is never opened through a link. The bytes carry
+/// secrets: put it in the app's private storage too.
+pub struct FileStateSink {
+    path: std::path::PathBuf,
+}
+
+impl FileStateSink {
+    /// Save to `path`. The directory must exist.
+    pub fn new(path: impl Into<std::path::PathBuf>) -> FileStateSink {
+        FileStateSink { path: path.into() }
+    }
+}
+
+impl StateSink for FileStateSink {
+    fn save(&self, state: &[u8]) -> std::result::Result<(), String> {
+        tacenta_core::persist::write_atomically(&self.path, state).map_err(|e| e.to_string())
+    }
+
+    fn load(&self) -> std::result::Result<Option<Vec<u8>>, String> {
+        match std::fs::read(&self.path) {
+            Ok(state) => Ok(Some(state)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// A message that reached this device and could not be decrypted, so its
+/// content is lost to this device (decision 0152). Taken with
+/// [`Client::undecryptable`]. A copy of a message this state already
+/// decrypted, handed over again by the relay, is not reported, and a sender
+/// already reported is not reported again until one of their messages
+/// decrypts (decision 0156).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct Undecryptable {
+    /// The device the relay says sent it.
+    pub from: DeviceAddr,
+    /// Why it would not decrypt.
+    pub reason: UndecryptableReason,
+}
+
+/// Why a message would not decrypt. A reason may be added: match with a
+/// default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageKind {
-    Direct,
-    Group,
-    Receipt,
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum UndecryptableReason {
+    /// No session with the sender: it was discarded (a restore caught as
+    /// older, `SessionsDiscarded`), or this device never had one. The sender
+    /// should start again with this device.
+    NoSession,
+    /// It did not decrypt under the session held with the sender: corrupt,
+    /// forged, a first contact against prekeys this device no longer holds,
+    /// or a state that has fallen behind the sender's.
+    Undecryptable,
+    /// Anything else, such as a sender address that does not parse.
+    Other,
 }
 
-impl From<Kind> for MessageKind {
-    fn from(kind: Kind) -> Self {
-        match kind {
-            Kind::Dm => Self::Direct,
-            Kind::Group => Self::Group,
-            Kind::Receipt => Self::Receipt,
+impl UndecryptableReason {
+    /// The stable name every head uses for this reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UndecryptableReason::NoSession => "noSession",
+            UndecryptableReason::Undecryptable => "undecryptable",
+            UndecryptableReason::Other => "other",
         }
     }
 }
@@ -240,6 +452,7 @@ impl From<Kind> for MessageKind {
 /// A resolved contact: another user's addressable handle. Produced by
 /// [`Client::find`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Contact {
     /// The addressable device — the handle (e.g. `acme/bob`) and device number.
     pub address: DeviceAddr,
@@ -259,6 +472,7 @@ impl Contact {
 /// user's contacts do not sync across their devices without doing that
 /// deliberately.
 #[derive(Clone, Debug, Default)]
+#[doc(hidden)]
 pub struct Contacts {
     entries: Vec<Contact>,
 }
@@ -336,2529 +550,12 @@ fn take_u32(bytes: &mut &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::group_control_outbox::{Disposition as ControlDisposition, Outbox as ControlOutbox};
-    use crate::group_operations::{
-        AuthorityControlState, AuthorityInvitationState, GroupLiveError, GroupPayloadDisposition,
-        GroupReceiveInput, InstalledControlState, InvitationAdmission,
-        commit_group_invitation_acceptance, commit_group_invitation_bootstrap,
-        commit_group_invitation_revocation, commit_group_invitation_transition,
-        commit_group_payload, commit_group_payload_with_outbox, commit_group_plaintext,
-        commit_logical_intent, commit_outbox_handoff_reservation, dispatch_outbound_roster_control,
-        dispatch_outbox_group_handoff, prepare_authority_invitation_revocation,
-        prepare_authority_roster_control, prepare_installed_roster_control,
-        prepare_outbound_invitation_control, prepare_outbox_group_recipient,
-        recover_group_control_outbox, recover_group_invitation_book, recover_group_outbox,
-        recover_group_receiver, recover_group_roster_view,
-    };
-    use crate::operation_store::{CommitOutcome, OperationSnapshot, OperationStore, StoreError};
-    use std::net::{IpAddr, Ipv4Addr};
-    use tacenta_group::{
-        ApplicationContext, DIGEST_LEN, GroupId, GroupOutbox, GroupPayload, GroupReceiver,
-        Invitation, InvitationAcceptance, InvitationBook, InvitationBootstrap, InvitationId,
-        InvitationStatus, LogicalSend, Member, OutboxDisposition, POLICY_VERSION_V1,
-        ReceiveDisposition, ReceiveRefusal, Roster, RosterDisposition, RosterView,
-    };
-    use tacenta_server::{Config as ServerConfig, Server};
 
     fn contact(handle: &str, device: u32) -> Contact {
         Contact {
             address: DeviceAddr::new(handle, device),
         }
     }
-
-    pub(crate) async fn start_server() -> (std::net::SocketAddr, std::net::SocketAddr) {
-        let server = Server::bind(&ServerConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            directory_port: 0,
-            relay_port: 0,
-            accounts_port: 0,
-            provisioning_port: 0,
-            database_url: None,
-            data_dir: None,
-            tls: None,
-            snapshot_interval: None,
-            relay_max_total_bytes: None,
-            registration_max_per_hour: None,
-            registration_policy: None,
-            max_connections: None,
-        })
-        .await
-        .unwrap();
-        let directory = server.directory_addr().unwrap();
-        let relay = server.relay_addr().unwrap();
-        tokio::spawn(server.serve());
-        (directory, relay)
-    }
-
-    #[tokio::test]
-    async fn a_group_envelope_keeps_its_class_through_real_client_delivery() {
-        let (directory, relay) = start_server().await;
-        let mut alice = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-
-        alice
-            .send_as(bob.address(), b"canonical group context", Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound.len(), 1);
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(inbound[0].plaintext, b"canonical group context");
-    }
-
-    #[tokio::test]
-    async fn a_live_roster_update_admits_then_removes_a_group_recipient() {
-        let (directory, relay) = start_server().await;
-        let alice_config = Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        };
-        let mut alice = DefaultClient::connect(&alice_config).await.unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut carol = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+carol".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let carol_route = carol.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let alice_identity = alice_member.identity().to_vec();
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let carol_member = Member::new(carol.party.identity_key(), vec![1]);
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let genesis = Roster::new(
-            group_id,
-            0,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            vec![alice_member.clone()],
-        )
-        .unwrap();
-        let genesis_digest =
-            tacenta_core::crypto::groups::roster_commitment(&genesis.encode().unwrap());
-        let mut view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut receiver = GroupReceiver::new(genesis, genesis_digest, bob_member.clone());
-        let mut carol_view = view.clone();
-        let mut carol_receiver = GroupReceiver::new(
-            carol_view.roster().clone(),
-            *carol_view.digest(),
-            carol_member.clone(),
-        );
-        let mut authority_view = view.clone();
-        let mut authority_receiver = GroupReceiver::new(
-            authority_view.roster().clone(),
-            *authority_view.digest(),
-            alice_member.clone(),
-        );
-        let mut authority_sends = Vec::new();
-        let mut authority_outbox = ControlOutbox::default();
-        let mut authority_store = GroupStore { snapshot: None };
-        let mut authority_snapshot = OperationSnapshot::empty(0);
-        let mut store = GroupStore { snapshot: None };
-        let mut snapshot = OperationSnapshot::empty(0);
-        let mut carol_store = GroupStore { snapshot: None };
-        let mut carol_snapshot = OperationSnapshot::empty(0);
-        let mut members = vec![
-            alice_member.clone(),
-            bob_member.clone(),
-            carol_member.clone(),
-        ];
-        members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let r1 = Roster::new(
-            group_id,
-            1,
-            genesis_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            members,
-        )
-        .unwrap();
-        let r1_control = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: None,
-                outbox: &mut authority_outbox,
-                invitation_book: None,
-                admission: None,
-                control_now: 0,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            r1.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r1_control.roster.disposition, RosterDisposition::Accepted);
-        let r1_payload = r1_control.handoff.payload.clone();
-        let r1_ciphertext = r1_control.handoff.ciphertext.clone();
-        let persisted_authority = authority_snapshot.clone();
-        drop(alice);
-        let mut alice =
-            DefaultClient::connect_with_state(&alice_config, &persisted_authority.provider_state)
-                .await
-                .unwrap();
-        authority_snapshot = persisted_authority;
-        authority_view = recover_group_roster_view(&authority_snapshot, &alice_member).unwrap();
-        authority_receiver = recover_group_receiver(&authority_snapshot).unwrap();
-        authority_outbox = recover_group_control_outbox(&authority_snapshot).unwrap();
-        authority_store = GroupStore {
-            snapshot: Some(authority_snapshot.clone()),
-        };
-        assert_eq!(
-            authority_outbox
-                .handoff(&bob_member, &r1_payload)
-                .unwrap()
-                .ciphertext,
-            r1_ciphertext
-        );
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &r1_payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let r1_carol = prepare_installed_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            InstalledControlState {
-                view: &authority_view,
-                outbox: &mut authority_outbox,
-                invitation_book: None,
-                control_now: 0,
-            },
-            &alice_member,
-            (&carol_member, &carol_route),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &r1_carol.payload,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(
-            commit_group_payload(
-                &mut store,
-                &mut snapshot,
-                &mut view,
-                &mut receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-        let inbound = carol.receive().await.unwrap();
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-        let r1_digest = tacenta_core::crypto::groups::roster_commitment(&r1.encode().unwrap());
-        let stale_bob_send = LogicalSend::new(
-            &r1,
-            r1_digest,
-            bob_member.clone(),
-            1,
-            vec![alice_member.clone()],
-            b"withheld before remote removal".to_vec(),
-        )
-        .unwrap();
-        let stale_bob_id = stale_bob_send.id.clone();
-        let mut bob_group_outbox = GroupOutbox::new(group_id);
-        assert_eq!(
-            commit_logical_intent(
-                &mut store,
-                &mut snapshot,
-                &mut bob_group_outbox,
-                stale_bob_send,
-            ),
-            Ok(OutboxDisposition::Inserted)
-        );
-        prepare_outbox_group_recipient(
-            &mut bob,
-            &mut store,
-            &mut snapshot,
-            &mut bob_group_outbox,
-            &stale_bob_id,
-            &alice_member,
-            &alice_route,
-        )
-        .await
-        .unwrap();
-        let application = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                r1_digest,
-                alice_member.clone(),
-                bob_member.clone(),
-                0,
-                b"before removal".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&bob_route, &application, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut store,
-                &mut snapshot,
-                &mut view,
-                &mut receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Accepted { event_id: 0 }
-            ))
-        );
-        let mut remaining_members = vec![alice_member.clone(), carol_member.clone()];
-        remaining_members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let r2 = Roster::new(
-            group_id,
-            2,
-            r1_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            remaining_members,
-        )
-        .unwrap();
-        let stale_send = LogicalSend::new(
-            &r1,
-            r1_digest,
-            alice_member.clone(),
-            1,
-            vec![bob_member.clone()],
-            b"withheld before removal".to_vec(),
-        )
-        .unwrap();
-        let stale_id = stale_send.id.clone();
-        let mut group_outbox = GroupOutbox::new(group_id);
-        assert_eq!(
-            commit_logical_intent(
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut group_outbox,
-                stale_send,
-            ),
-            Ok(OutboxDisposition::Inserted)
-        );
-        prepare_outbox_group_recipient(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut group_outbox,
-            &stale_id,
-            &bob_member,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let r2_control = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: Some(&mut group_outbox),
-                outbox: &mut authority_outbox,
-                invitation_book: None,
-                admission: None,
-                control_now: 0,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            r2.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r2_control.roster.disposition, RosterDisposition::Accepted);
-        assert_eq!(
-            dispatch_outbox_group_handoff(
-                &mut alice,
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut group_outbox,
-                &stale_id,
-                &bob_member,
-                &bob_route,
-            )
-            .await,
-            Err(GroupLiveError::Policy)
-        );
-        assert_eq!(
-            recover_group_outbox(&authority_snapshot, group_id)
-                .unwrap()
-                .send(&stale_id)
-                .unwrap()
-                .recipients()[0]
-                .disposition,
-            tacenta_group::RecipientDisposition::Cancelled
-        );
-        let r2_carol = prepare_installed_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            InstalledControlState {
-                view: &authority_view,
-                outbox: &mut authority_outbox,
-                invitation_book: None,
-                control_now: 0,
-            },
-            &alice_member,
-            (&carol_member, &carol_route),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &r2_control.handoff.recipient,
-            &r2_control.handoff.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &r2_carol.payload,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload_with_outbox(
-                &mut store,
-                &mut snapshot,
-                &mut view,
-                &mut receiver,
-                &mut [],
-                &mut bob_group_outbox,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-        assert_eq!(
-            dispatch_outbox_group_handoff(
-                &mut bob,
-                &mut store,
-                &mut snapshot,
-                &mut bob_group_outbox,
-                &stale_bob_id,
-                &alice_member,
-                &alice_route,
-            )
-            .await,
-            Err(GroupLiveError::Policy)
-        );
-        assert_eq!(
-            recover_group_outbox(&snapshot, group_id)
-                .unwrap()
-                .send(&stale_bob_id)
-                .unwrap()
-                .recipients()[0]
-                .disposition,
-            tacenta_group::RecipientDisposition::Cancelled
-        );
-        let inbound = carol.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-        let stale_sender = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                r1_digest,
-                bob_member.clone(),
-                carol_member.clone(),
-                0,
-                b"stale sender withheld removal".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        bob.send_as(&carol_route, &stale_sender, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = carol.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: bob_member.identity(),
-                    peer: &peer_address(&bob_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Rejected(ReceiveRefusal::NotActive)
-            ))
-        );
-
-        let r2_digest = tacenta_core::crypto::groups::roster_commitment(&r2.encode().unwrap());
-        let after_removal = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                2,
-                r2_digest,
-                alice_member,
-                bob_member,
-                1,
-                b"after removal".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&bob_route, &after_removal, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut store,
-                &mut snapshot,
-                &mut view,
-                &mut receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Rejected(ReceiveRefusal::NotActive)
-            ))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_live_invitation_bootstrap_and_acceptance_use_durable_control_handoffs() {
-        let (directory, relay) = start_server().await;
-        let mut alice = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let alice_identity = alice_member.identity().to_vec();
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let genesis = Roster::new(
-            group_id,
-            0,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            vec![alice_member.clone()],
-        )
-        .unwrap();
-        let genesis_digest =
-            tacenta_core::crypto::groups::roster_commitment(&genesis.encode().unwrap());
-        let invitation = Invitation::new(
-            InvitationId::new([7; 16]),
-            group_id,
-            bob_member.clone(),
-            0,
-            genesis_digest,
-            POLICY_VERSION_V1,
-            10,
-        )
-        .unwrap();
-        let mut authority_book = InvitationBook::new(group_id);
-        let mut authority_store = GroupStore { snapshot: None };
-        let mut authority_snapshot = OperationSnapshot::empty(0);
-        commit_group_invitation_transition(
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_book,
-            |book| {
-                book.create(
-                    &alice_member,
-                    &alice_member,
-                    std::slice::from_ref(&alice_member),
-                    invitation.clone(),
-                    0,
-                )
-                .map(|_| ())
-            },
-        )
-        .unwrap();
-        let bootstrap = GroupPayload::InvitationBootstrap(
-            InvitationBootstrap::new(invitation, genesis.clone()).unwrap(),
-        );
-        let mut authority_outbox = ControlOutbox::default();
-        let bootstrap_handoff = prepare_outbound_invitation_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bob_route,
-            bootstrap,
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bootstrap_handoff.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-
-        let inbound = bob.receive().await.unwrap();
-        let mut bob_book = InvitationBook::new(group_id);
-        let mut bob_store = GroupStore { snapshot: None };
-        let mut bob_snapshot = OperationSnapshot::empty(0);
-        let bootstrap = commit_group_invitation_bootstrap(
-            &mut bob_store,
-            &mut bob_snapshot,
-            &mut bob_book,
-            &bob_member,
-            1,
-            GroupReceiveInput {
-                plaintext: &inbound[0].plaintext,
-                authenticated_identity: alice_member.identity(),
-                peer: &peer_address(&alice_route).unwrap(),
-                provider_state: bob.export_state().await.unwrap(),
-                provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-            },
-        )
-        .unwrap();
-        assert_eq!(bootstrap.source_roster, genesis);
-        assert_eq!(bob_book.records()[0].status, InvitationStatus::Pending);
-        assert_eq!(
-            commit_group_invitation_transition(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_book,
-                |book| {
-                    book.accept(
-                        InvitationId::new([7; 16]),
-                        &bob_member,
-                        0,
-                        &genesis_digest,
-                        1,
-                    )
-                    .map(|record| record.status)
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-
-        let acceptance = GroupPayload::InvitationAcceptance(
-            InvitationAcceptance::new(group_id, InvitationId::new([7; 16]), 0, genesis_digest)
-                .unwrap(),
-        );
-        let mut bob_outbox = ControlOutbox::default();
-        let acceptance_handoff = prepare_outbound_invitation_control(
-            &mut bob,
-            &mut bob_store,
-            &mut bob_snapshot,
-            &mut bob_outbox,
-            &alice_member,
-            &alice_route,
-            acceptance,
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut bob,
-            &mut bob_store,
-            &mut bob_snapshot,
-            &mut bob_outbox,
-            &alice_member,
-            &acceptance_handoff.payload,
-            &alice_route,
-        )
-        .await
-        .unwrap();
-
-        let inbound = alice.receive().await.unwrap();
-        assert_eq!(
-            commit_group_invitation_acceptance(
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut authority_book,
-                2,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: bob_member.identity(),
-                    peer: &peer_address(&bob_route).unwrap(),
-                    provider_state: alice.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-
-        let mut authority_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut authority_receiver =
-            GroupReceiver::new(genesis.clone(), genesis_digest, alice_member.clone());
-        let mut authority_sends = Vec::new();
-        let mut admitted_members = vec![alice_member.clone(), bob_member.clone()];
-        admitted_members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let admitted_roster = Roster::new(
-            group_id,
-            1,
-            genesis_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            admitted_members,
-        )
-        .unwrap();
-        let admission = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: None,
-                outbox: &mut authority_outbox,
-                invitation_book: Some(&mut authority_book),
-                admission: Some(InvitationAdmission {
-                    id: InvitationId::new([7; 16]),
-                    target: bob_member.clone(),
-                    now: 3,
-                }),
-                control_now: 3,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            admitted_roster,
-        )
-        .await
-        .unwrap();
-        assert_eq!(admission.roster.disposition, RosterDisposition::Accepted);
-        assert_eq!(
-            authority_book.records()[0].status,
-            InvitationStatus::Admitted { revision: 1 }
-        );
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &admission.handoff.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-
-        let mut bob_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut bob_receiver = GroupReceiver::new(genesis, genesis_digest, bob_member.clone());
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(
-            commit_group_payload(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_view,
-                &mut bob_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-
-        let admitted_digest =
-            tacenta_core::crypto::groups::roster_commitment(&bob_view.roster().encode().unwrap());
-        let admitted_application = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                admitted_digest,
-                alice_member.clone(),
-                bob_member.clone(),
-                0,
-                b"after invitation admission".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&bob_route, &admitted_application, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_view,
-                &mut bob_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Accepted { event_id: 0 }
-            ))
-        );
-
-        let removal_roster = Roster::new(
-            group_id,
-            2,
-            admitted_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            vec![alice_member.clone()],
-        )
-        .unwrap();
-        let removal = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: None,
-                outbox: &mut authority_outbox,
-                invitation_book: None,
-                admission: None,
-                control_now: 4,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            removal_roster,
-        )
-        .await
-        .unwrap();
-        assert_eq!(removal.roster.disposition, RosterDisposition::Accepted);
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &removal.handoff.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_view,
-                &mut bob_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(
-                crate::group_operations::RosterCommit {
-                    disposition: RosterDisposition::Accepted,
-                    revalidated: Vec::new(),
-                    held: false,
-                }
-            ))
-        );
-
-        let removal_digest =
-            tacenta_core::crypto::groups::roster_commitment(&bob_view.roster().encode().unwrap());
-        let post_removal_application = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                2,
-                removal_digest,
-                alice_member,
-                bob_member,
-                1,
-                b"after invitation removal".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&bob_route, &post_removal_application, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_view,
-                &mut bob_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Rejected(ReceiveRefusal::NotActive)
-            ))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_live_invitation_revocation_uses_a_durable_control_handoff() {
-        let (directory, relay) = start_server().await;
-        let mut alice = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let genesis = Roster::new(
-            group_id,
-            0,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            vec![alice_member.clone()],
-        )
-        .unwrap();
-        let genesis_digest =
-            tacenta_core::crypto::groups::roster_commitment(&genesis.encode().unwrap());
-        let invitation_id = InvitationId::new([10; 16]);
-        let invitation = Invitation::new(
-            invitation_id,
-            group_id,
-            bob_member.clone(),
-            0,
-            genesis_digest,
-            POLICY_VERSION_V1,
-            10,
-        )
-        .unwrap();
-        let mut authority_book = InvitationBook::new(group_id);
-        let mut authority_store = GroupStore { snapshot: None };
-        let mut authority_snapshot = OperationSnapshot::empty(0);
-        commit_group_invitation_transition(
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_book,
-            |book| {
-                book.create(
-                    &alice_member,
-                    &alice_member,
-                    std::slice::from_ref(&alice_member),
-                    invitation.clone(),
-                    0,
-                )
-                .map(|_| ())
-            },
-        )
-        .unwrap();
-        let mut authority_outbox = ControlOutbox::default();
-        let bootstrap = prepare_outbound_invitation_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bob_route,
-            GroupPayload::InvitationBootstrap(
-                InvitationBootstrap::new(invitation, genesis.clone()).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bootstrap.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-
-        let mut bob_book = InvitationBook::new(group_id);
-        let mut bob_store = GroupStore { snapshot: None };
-        let mut bob_snapshot = OperationSnapshot::empty(0);
-        let inbound = bob.receive().await.unwrap();
-        assert!(
-            commit_group_invitation_bootstrap(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_book,
-                &bob_member,
-                1,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            )
-            .is_ok()
-        );
-
-        let observer_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let observer_control = prepare_installed_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            InstalledControlState {
-                view: &observer_view,
-                outbox: &mut authority_outbox,
-                invitation_book: Some(&authority_book),
-                control_now: 1,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-        )
-        .await
-        .unwrap();
-
-        let revocation = prepare_authority_invitation_revocation(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityInvitationState {
-                book: &mut authority_book,
-                outbox: &mut authority_outbox,
-                now: 2,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            invitation_id,
-        )
-        .await
-        .unwrap();
-        let retried_revocation = prepare_authority_invitation_revocation(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityInvitationState {
-                book: &mut authority_book,
-                outbox: &mut authority_outbox,
-                now: 3,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            invitation_id,
-        )
-        .await
-        .unwrap();
-        assert_eq!(retried_revocation.payload, revocation.payload);
-        assert_eq!(retried_revocation.ciphertext, revocation.ciphertext);
-        let recovered_outbox = recover_group_control_outbox(&authority_snapshot).unwrap();
-        assert_eq!(
-            recovered_outbox
-                .handoff(&bob_member, &observer_control.payload)
-                .unwrap()
-                .disposition,
-            ControlDisposition::Cancelled
-        );
-        assert_eq!(
-            recovered_outbox
-                .handoff(&bob_member, &revocation.payload)
-                .unwrap()
-                .ciphertext,
-            revocation.ciphertext
-        );
-        assert_eq!(
-            authority_book.records()[0].status,
-            InvitationStatus::Revoked
-        );
-        assert_eq!(
-            authority_outbox
-                .handoff(&bob_member, &observer_control.payload)
-                .unwrap()
-                .disposition,
-            ControlDisposition::Cancelled
-        );
-        assert_eq!(
-            dispatch_outbound_roster_control(
-                &mut alice,
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut authority_outbox,
-                &bob_member,
-                &observer_control.payload,
-                &bob_route,
-            )
-            .await,
-            Err(GroupLiveError::Policy)
-        );
-        let mut authority_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut authority_receiver =
-            GroupReceiver::new(genesis.clone(), genesis_digest, alice_member.clone());
-        let mut authority_sends = Vec::new();
-        let mut successor_members = vec![alice_member.clone(), bob_member.clone()];
-        successor_members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let successor = Roster::new(
-            group_id,
-            1,
-            genesis_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            successor_members,
-        )
-        .unwrap();
-        assert!(matches!(
-            prepare_authority_roster_control(
-                &mut alice,
-                &mut authority_store,
-                &mut authority_snapshot,
-                AuthorityControlState {
-                    view: &mut authority_view,
-                    receiver: &mut authority_receiver,
-                    logical_sends: &mut authority_sends,
-                    group_outbox: None,
-                    outbox: &mut authority_outbox,
-                    invitation_book: Some(&mut authority_book),
-                    admission: Some(InvitationAdmission {
-                        id: invitation_id,
-                        target: bob_member.clone(),
-                        now: 2,
-                    }),
-                    control_now: 2,
-                },
-                &alice_member,
-                (&bob_member, &bob_route),
-                successor,
-            )
-            .await,
-            Err(GroupLiveError::Policy)
-        ));
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &revocation.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(
-            commit_group_invitation_revocation(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_book,
-                &bob_member,
-                &alice_member,
-                2,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(InvitationStatus::Revoked)
-        );
-        assert_eq!(bob_book.records()[0].status, InvitationStatus::Revoked);
-        println!(
-            "group-profile authority_operation_snapshot_bytes={} target_operation_snapshot_bytes={}",
-            authority_snapshot.encoded_len().unwrap(),
-            bob_snapshot.encoded_len().unwrap(),
-        );
-    }
-
-    #[tokio::test]
-    async fn a_pending_invitee_observes_live_successors_without_application_membership() {
-        let (directory, relay) = start_server().await;
-        let alice_config = Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        };
-        let mut alice = DefaultClient::connect(&alice_config).await.unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut carol = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+carol".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let carol_route = carol.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let alice_identity = alice_member.identity().to_vec();
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let carol_member = Member::new(carol.party.identity_key(), vec![1]);
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let genesis = Roster::new(
-            group_id,
-            0,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            vec![alice_member.clone()],
-        )
-        .unwrap();
-        let genesis_digest =
-            tacenta_core::crypto::groups::roster_commitment(&genesis.encode().unwrap());
-        let invitation = Invitation::new(
-            InvitationId::new([9; 16]),
-            group_id,
-            carol_member.clone(),
-            0,
-            genesis_digest,
-            POLICY_VERSION_V1,
-            10,
-        )
-        .unwrap();
-        let bob_invitation = Invitation::new(
-            InvitationId::new([8; 16]),
-            group_id,
-            bob_member.clone(),
-            0,
-            genesis_digest,
-            POLICY_VERSION_V1,
-            10,
-        )
-        .unwrap();
-        let mut authority_book = InvitationBook::new(group_id);
-        let mut authority_store = GroupStore { snapshot: None };
-        let mut authority_snapshot = OperationSnapshot::empty(0);
-        commit_group_invitation_transition(
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_book,
-            |book| {
-                book.create(
-                    &alice_member,
-                    &alice_member,
-                    std::slice::from_ref(&alice_member),
-                    bob_invitation.clone(),
-                    0,
-                )
-                .map(|_| ())
-            },
-        )
-        .unwrap();
-        commit_group_invitation_transition(
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_book,
-            |book| {
-                book.create(
-                    &alice_member,
-                    &alice_member,
-                    std::slice::from_ref(&alice_member),
-                    invitation.clone(),
-                    0,
-                )
-                .map(|_| ())
-            },
-        )
-        .unwrap();
-        let mut authority_outbox = ControlOutbox::default();
-        let bootstrap = prepare_outbound_invitation_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &carol_route,
-            GroupPayload::InvitationBootstrap(
-                InvitationBootstrap::new(invitation, genesis.clone()).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &bootstrap.payload,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-
-        let mut carol_book = InvitationBook::new(group_id);
-        let mut carol_store = GroupStore { snapshot: None };
-        let mut carol_snapshot = OperationSnapshot::empty(0);
-        let inbound = carol.receive().await.unwrap();
-        assert!(
-            commit_group_invitation_bootstrap(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_book,
-                &carol_member,
-                1,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            )
-            .is_ok()
-        );
-
-        let bob_bootstrap = prepare_outbound_invitation_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bob_route,
-            GroupPayload::InvitationBootstrap(
-                InvitationBootstrap::new(bob_invitation, genesis.clone()).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &bob_bootstrap.payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let mut bob_book = InvitationBook::new(group_id);
-        let mut bob_store = GroupStore { snapshot: None };
-        let mut bob_snapshot = OperationSnapshot::empty(0);
-        let inbound = bob.receive().await.unwrap();
-        assert!(
-            commit_group_invitation_bootstrap(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_book,
-                &bob_member,
-                1,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            commit_group_invitation_transition(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_book,
-                |book| {
-                    book.accept(
-                        InvitationId::new([8; 16]),
-                        &bob_member,
-                        0,
-                        &genesis_digest,
-                        1,
-                    )
-                    .map(|record| record.status)
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-        let mut bob_outbox = ControlOutbox::default();
-        let bob_acceptance = prepare_outbound_invitation_control(
-            &mut bob,
-            &mut bob_store,
-            &mut bob_snapshot,
-            &mut bob_outbox,
-            &alice_member,
-            &alice_route,
-            GroupPayload::InvitationAcceptance(
-                InvitationAcceptance::new(group_id, InvitationId::new([8; 16]), 0, genesis_digest)
-                    .unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut bob,
-            &mut bob_store,
-            &mut bob_snapshot,
-            &mut bob_outbox,
-            &alice_member,
-            &bob_acceptance.payload,
-            &alice_route,
-        )
-        .await
-        .unwrap();
-        let inbound = alice.receive().await.unwrap();
-        assert_eq!(
-            commit_group_invitation_acceptance(
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut authority_book,
-                2,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: bob_member.identity(),
-                    peer: &peer_address(&bob_route).unwrap(),
-                    provider_state: alice.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-
-        let mut authority_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut authority_receiver =
-            GroupReceiver::new(genesis.clone(), genesis_digest, alice_member.clone());
-        let mut authority_sends = Vec::new();
-        let mut successor_members = vec![alice_member.clone(), bob_member.clone()];
-        successor_members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let successor = Roster::new(
-            group_id,
-            1,
-            genesis_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            successor_members,
-        )
-        .unwrap();
-        let member_control = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: None,
-                outbox: &mut authority_outbox,
-                invitation_book: Some(&mut authority_book),
-                admission: Some(InvitationAdmission {
-                    id: InvitationId::new([8; 16]),
-                    target: bob_member.clone(),
-                    now: 3,
-                }),
-                control_now: 3,
-            },
-            &alice_member,
-            (&bob_member, &bob_route),
-            successor,
-        )
-        .await
-        .unwrap();
-        let member_payload = member_control.handoff.payload.clone();
-        let member_ciphertext = member_control.handoff.ciphertext.clone();
-        let persisted_authority = authority_snapshot.clone();
-        drop(alice);
-        let mut alice =
-            DefaultClient::connect_with_state(&alice_config, &persisted_authority.provider_state)
-                .await
-                .unwrap();
-        authority_snapshot = persisted_authority;
-        authority_view = recover_group_roster_view(&authority_snapshot, &alice_member).unwrap();
-        authority_receiver = recover_group_receiver(&authority_snapshot).unwrap();
-        authority_outbox = recover_group_control_outbox(&authority_snapshot).unwrap();
-        authority_book = recover_group_invitation_book(&authority_snapshot, group_id).unwrap();
-        authority_store = GroupStore {
-            snapshot: Some(authority_snapshot.clone()),
-        };
-        assert_eq!(
-            authority_outbox
-                .handoff(&bob_member, &member_payload)
-                .unwrap()
-                .ciphertext,
-            member_ciphertext
-        );
-        let mut revoked_book = authority_book.clone();
-        revoked_book
-            .revoke(InvitationId::new([9; 16]), &alice_member, &alice_member, 1)
-            .unwrap();
-        assert_eq!(
-            prepare_installed_roster_control(
-                &mut alice,
-                &mut authority_store,
-                &mut authority_snapshot,
-                InstalledControlState {
-                    view: &authority_view,
-                    outbox: &mut authority_outbox,
-                    invitation_book: Some(&revoked_book),
-                    control_now: 1,
-                },
-                &alice_member,
-                (&carol_member, &carol_route),
-            )
-            .await,
-            Err(GroupLiveError::Policy)
-        );
-        let observer_control = prepare_installed_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            InstalledControlState {
-                view: &authority_view,
-                outbox: &mut authority_outbox,
-                invitation_book: Some(&authority_book),
-                control_now: 1,
-            },
-            &alice_member,
-            (&carol_member, &carol_route),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &bob_member,
-            &member_payload,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        let mut bob_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut bob_receiver =
-            GroupReceiver::new(genesis.clone(), genesis_digest, bob_member.clone());
-        let inbound = bob.receive().await.unwrap();
-        assert!(matches!(
-            commit_group_payload(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_view,
-                &mut bob_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(_))
-        ));
-        assert!(bob_view.roster().members.contains(&bob_member));
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &observer_control.payload,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-
-        let mut carol_view =
-            RosterView::accept_genesis(&alice_member, genesis.clone(), genesis_digest).unwrap();
-        let mut carol_receiver = GroupReceiver::new(genesis, genesis_digest, carol_member.clone());
-        let inbound = carol.receive().await.unwrap();
-        assert!(matches!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(_))
-        ));
-        assert!(!carol_view.roster().members.contains(&carol_member));
-
-        let successor_digest =
-            tacenta_core::crypto::groups::roster_commitment(&carol_view.roster().encode().unwrap());
-        let application = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                successor_digest,
-                alice_member.clone(),
-                carol_member.clone(),
-                0,
-                b"pending invitee cannot receive this".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&carol_route, &application, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = carol.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Rejected(ReceiveRefusal::NotActive)
-            ))
-        );
-
-        assert_eq!(
-            commit_group_invitation_transition(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_book,
-                |book| {
-                    book.accept(
-                        InvitationId::new([9; 16]),
-                        &carol_member,
-                        0,
-                        &genesis_digest,
-                        2,
-                    )
-                    .map(|record| record.status)
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-        let mut carol_outbox = ControlOutbox::default();
-        let acceptance = prepare_outbound_invitation_control(
-            &mut carol,
-            &mut carol_store,
-            &mut carol_snapshot,
-            &mut carol_outbox,
-            &alice_member,
-            &alice_route,
-            GroupPayload::InvitationAcceptance(
-                InvitationAcceptance::new(group_id, InvitationId::new([9; 16]), 0, genesis_digest)
-                    .unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
-        dispatch_outbound_roster_control(
-            &mut carol,
-            &mut carol_store,
-            &mut carol_snapshot,
-            &mut carol_outbox,
-            &alice_member,
-            &acceptance.payload,
-            &alice_route,
-        )
-        .await
-        .unwrap();
-        let inbound = alice.receive().await.unwrap();
-        assert_eq!(
-            commit_group_invitation_acceptance(
-                &mut authority_store,
-                &mut authority_snapshot,
-                &mut authority_book,
-                3,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: carol_member.identity(),
-                    peer: &peer_address(&carol_route).unwrap(),
-                    provider_state: alice.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(InvitationStatus::AcceptedPendingAdmission)
-        );
-
-        let r1_digest = *authority_view.digest();
-        let mut admitted_members = authority_view.roster().members.clone();
-        admitted_members.push(carol_member.clone());
-        admitted_members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let admission_roster = Roster::new(
-            group_id,
-            2,
-            r1_digest,
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            admitted_members,
-        )
-        .unwrap();
-        let admission = prepare_authority_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            AuthorityControlState {
-                view: &mut authority_view,
-                receiver: &mut authority_receiver,
-                logical_sends: &mut authority_sends,
-                group_outbox: None,
-                outbox: &mut authority_outbox,
-                invitation_book: Some(&mut authority_book),
-                admission: Some(InvitationAdmission {
-                    id: InvitationId::new([9; 16]),
-                    target: carol_member.clone(),
-                    now: 4,
-                }),
-                control_now: 4,
-            },
-            &alice_member,
-            (&carol_member, &carol_route),
-            admission_roster,
-        )
-        .await
-        .unwrap();
-        assert_eq!(admission.roster.disposition, RosterDisposition::Accepted);
-        assert_eq!(
-            authority_book.records()[1].status,
-            InvitationStatus::Admitted { revision: 2 }
-        );
-        dispatch_outbound_roster_control(
-            &mut alice,
-            &mut authority_store,
-            &mut authority_snapshot,
-            &mut authority_outbox,
-            &carol_member,
-            &admission.handoff.payload,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-        let inbound = carol.receive().await.unwrap();
-        assert!(matches!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Roster(_))
-        ));
-        assert!(carol_view.roster().members.contains(&carol_member));
-
-        let admission_digest =
-            tacenta_core::crypto::groups::roster_commitment(&carol_view.roster().encode().unwrap());
-        let admitted_application = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                2,
-                admission_digest,
-                alice_member,
-                carol_member,
-                1,
-                b"admitted invitee receives this".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice
-            .send_as(&carol_route, &admitted_application, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = carol.receive().await.unwrap();
-        assert_eq!(
-            commit_group_payload(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_view,
-                &mut carol_receiver,
-                &mut [],
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: &alice_identity,
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(GroupPayloadDisposition::Application(
-                ReceiveDisposition::Accepted { event_id: 0 }
-            ))
-        );
-    }
-
-    struct GroupStore {
-        snapshot: Option<OperationSnapshot>,
-    }
-
-    impl OperationStore for GroupStore {
-        fn commit(&mut self, snapshot: &OperationSnapshot) -> CommitOutcome {
-            self.snapshot = Some(snapshot.clone());
-            CommitOutcome::Committed
-        }
-
-        fn recover(&mut self) -> std::result::Result<Option<OperationSnapshot>, StoreError> {
-            Ok(self.snapshot.clone())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_live_group_handoff_commits_before_group_delivery() {
-        let (directory, relay) = start_server().await;
-        let mut alice = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut mallory = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+mallory".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let mallory_route = mallory.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let mallory_member = Member::new(mallory.party.identity_key(), vec![1]);
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let mut members = vec![alice_member.clone(), bob_member.clone()];
-        members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let roster = Roster::new(
-            group_id,
-            1,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            members,
-        )
-        .unwrap();
-        let roster_digest =
-            tacenta_core::crypto::groups::roster_commitment(&roster.encode().unwrap());
-        let send = LogicalSend::new(
-            &roster,
-            roster_digest,
-            alice_member.clone(),
-            0,
-            vec![bob_member.clone()],
-            b"live group message".to_vec(),
-        )
-        .unwrap();
-        let id = send.id.clone();
-        let mut sender_store = GroupStore { snapshot: None };
-        let mut sender_snapshot = OperationSnapshot::empty(0);
-        let mut outbox = GroupOutbox::new(group_id);
-        assert_eq!(
-            commit_logical_intent(&mut sender_store, &mut sender_snapshot, &mut outbox, send),
-            Ok(OutboxDisposition::Inserted)
-        );
-        prepare_outbox_group_recipient(
-            &mut alice,
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &bob_member,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        dispatch_outbox_group_handoff(
-            &mut alice,
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &bob_member,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        assert_eq!(&sender_snapshot.outbox[0][..4], b"TCGI");
-        assert_eq!(&sender_snapshot.outbox[1][..4], b"TCGP");
-        assert_eq!(&sender_snapshot.outbox[2][..4], b"TCGH");
-        assert_eq!(&sender_snapshot.outbox[3][..4], b"TCGA");
-
-        // The direct-message path shares this pairwise session. Sending it
-        // immediately after the committed group handoff must preserve both
-        // message classes and their independently authenticated contents.
-        alice
-            .send_as(&bob_route, b"interleaved direct message", Kind::Dm)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound.len(), 2);
-        let group_inbound = inbound
-            .iter()
-            .find(|message| message.kind == MessageKind::Group)
-            .unwrap();
-        let direct_inbound = inbound
-            .iter()
-            .find(|message| message.kind == MessageKind::Direct)
-            .unwrap();
-        assert_eq!(direct_inbound.plaintext, b"interleaved direct message");
-        let group_plaintext = group_inbound.plaintext.clone();
-        let mut receiver = GroupReceiver::new(roster, roster_digest, bob_member.clone());
-        let mut receiver_store = GroupStore { snapshot: None };
-        let mut receiver_snapshot = OperationSnapshot::empty(0);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut receiver_store,
-                &mut receiver_snapshot,
-                &mut receiver,
-                GroupReceiveInput {
-                    plaintext: &group_inbound.plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Accepted { event_id: 0 })
-        );
-
-        // A repeated authenticated group context from a new pairwise envelope
-        // is a durable duplicate, rather than a second application event.
-        alice
-            .send_as(&bob_route, &group_plaintext, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound.len(), 1);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut receiver_store,
-                &mut receiver_snapshot,
-                &mut receiver,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Duplicate { event_id: 0 })
-        );
-
-        // The bounded receiver holds four immediately-future contexts. The
-        // fifth is authenticated and durably refused instead of growing an
-        // unbounded queue.
-        for sequence in 10_u64..15 {
-            let future = GroupPayload::Application(
-                ApplicationContext::new(
-                    group_id,
-                    2,
-                    [9; DIGEST_LEN],
-                    alice_member.clone(),
-                    bob_member.clone(),
-                    sequence,
-                    b"bounded future group context".to_vec(),
-                )
-                .unwrap(),
-            )
-            .encode()
-            .unwrap();
-            alice
-                .send_as(&bob_route, &future, Kind::Group)
-                .await
-                .unwrap();
-            let inbound = bob.receive().await.unwrap();
-            assert_eq!(inbound.len(), 1);
-            let expected = if sequence < 14 {
-                ReceiveDisposition::Deferred
-            } else {
-                ReceiveDisposition::Rejected(ReceiveRefusal::DeferredFull)
-            };
-            assert_eq!(
-                commit_group_plaintext(
-                    &mut receiver_store,
-                    &mut receiver_snapshot,
-                    &mut receiver,
-                    GroupReceiveInput {
-                        plaintext: &inbound[0].plaintext,
-                        authenticated_identity: alice_member.identity(),
-                        peer: &peer_address(&alice_route).unwrap(),
-                        provider_state: bob.export_state().await.unwrap(),
-                        provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                    },
-                ),
-                Ok(expected)
-            );
-        }
-
-        // An authenticated but non-member peer cannot impersonate the sender
-        // carried by a canonical group context.
-        let forged = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                roster_digest,
-                alice_member.clone(),
-                bob_member.clone(),
-                1,
-                b"forged group sender".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        mallory
-            .send_as(&bob_route, &forged, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound.len(), 1);
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut receiver_store,
-                &mut receiver_snapshot,
-                &mut receiver,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: mallory_member.identity(),
-                    peer: &peer_address(&mallory_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Rejected(ReceiveRefusal::WrongPeer))
-        );
-
-        // A second device that presents Alice's identity is pairwise-authentic,
-        // but it is not the exact Alice/device-1 roster member. The sender
-        // binding therefore refuses a context that claims Alice/device-1.
-        let alice_second_device_config = Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 2,
-        };
-        let mut alice_second_device = DefaultClient::connect_with_identity(
-            &alice_second_device_config,
-            &alice.export_identity(),
-        )
-        .await
-        .unwrap();
-        let alice_second_route = alice_second_device.address().clone();
-        let wrong_device = GroupPayload::Application(
-            ApplicationContext::new(
-                group_id,
-                1,
-                roster_digest,
-                alice_member.clone(),
-                bob_member.clone(),
-                2,
-                b"wrong group sender device".to_vec(),
-            )
-            .unwrap(),
-        )
-        .encode()
-        .unwrap();
-        alice_second_device
-            .send_as(&bob_route, &wrong_device, Kind::Group)
-            .await
-            .unwrap();
-        let inbound = bob.receive().await.unwrap();
-        assert_eq!(inbound.len(), 1);
-        assert_eq!(inbound[0].kind, MessageKind::Group);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut receiver_store,
-                &mut receiver_snapshot,
-                &mut receiver,
-                GroupReceiveInput {
-                    plaintext: &inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_second_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Rejected(ReceiveRefusal::WrongPeer))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_three_client_group_retries_the_committed_ciphertext_after_sender_restart() {
-        let (directory, relay) = start_server().await;
-        let alice_config = Config {
-            directory,
-            relay,
-            user: "+alice".into(),
-            device: 1,
-        };
-        let mut alice = DefaultClient::connect(&alice_config).await.unwrap();
-        let mut bob = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let mut carol = DefaultClient::connect(&Config {
-            directory,
-            relay,
-            user: "+carol".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-        let alice_route = alice.address().clone();
-        let bob_route = bob.address().clone();
-        let carol_route = carol.address().clone();
-        let alice_member = Member::new(alice.party.identity_key(), vec![1]);
-        let bob_member = Member::new(bob.party.identity_key(), vec![1]);
-        let carol_member = Member::new(carol.party.identity_key(), vec![1]);
-        let group_id = GroupId::new(*b"bounded-group-id");
-        let mut members = vec![
-            alice_member.clone(),
-            bob_member.clone(),
-            carol_member.clone(),
-        ];
-        members.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let roster = Roster::new(
-            group_id,
-            1,
-            [0; DIGEST_LEN],
-            alice_member.clone(),
-            POLICY_VERSION_V1,
-            false,
-            members,
-        )
-        .unwrap();
-        let roster_digest =
-            tacenta_core::crypto::groups::roster_commitment(&roster.encode().unwrap());
-        let mut recipients = vec![bob_member.clone(), carol_member.clone()];
-        recipients.sort_by(|left, right| {
-            left.identity()
-                .cmp(right.identity())
-                .then_with(|| left.device().cmp(right.device()))
-        });
-        let send = LogicalSend::new(
-            &roster,
-            roster_digest,
-            alice_member.clone(),
-            0,
-            recipients,
-            b"restart-safe group message".to_vec(),
-        )
-        .unwrap();
-        let id = send.id.clone();
-        let mut sender_store = GroupStore { snapshot: None };
-        let mut sender_snapshot = OperationSnapshot::empty(0);
-        let mut outbox = GroupOutbox::new(group_id);
-        commit_logical_intent(&mut sender_store, &mut sender_snapshot, &mut outbox, send).unwrap();
-        prepare_outbox_group_recipient(
-            &mut alice,
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &bob_member,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        dispatch_outbox_group_handoff(
-            &mut alice,
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &bob_member,
-            &bob_route,
-        )
-        .await
-        .unwrap();
-        prepare_outbox_group_recipient(
-            &mut alice,
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &carol_member,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-        commit_outbox_handoff_reservation(
-            &mut sender_store,
-            &mut sender_snapshot,
-            &mut outbox,
-            &id,
-            &carol_member,
-        )
-        .unwrap();
-
-        let bob_inbound = bob.receive().await.unwrap();
-        assert_eq!(bob_inbound[0].kind, MessageKind::Group);
-        let mut bob_receiver =
-            GroupReceiver::new(roster.clone(), roster_digest, bob_member.clone());
-        let mut bob_store = GroupStore { snapshot: None };
-        let mut bob_snapshot = OperationSnapshot::empty(0);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut bob_store,
-                &mut bob_snapshot,
-                &mut bob_receiver,
-                GroupReceiveInput {
-                    plaintext: &bob_inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: bob.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Accepted { event_id: 0 })
-        );
-
-        let persisted = sender_snapshot.clone();
-        let restart_started = std::time::Instant::now();
-        drop(alice);
-        let mut restarted =
-            DefaultClient::connect_with_state(&alice_config, &persisted.provider_state)
-                .await
-                .unwrap();
-        let mut resumed_snapshot = persisted;
-        let mut resumed_outbox = recover_group_outbox(&resumed_snapshot, group_id).unwrap();
-        println!(
-            "group-profile sender_restart_and_outbox_recovery_micros={}",
-            restart_started.elapsed().as_micros(),
-        );
-        let mut resumed_store = GroupStore {
-            snapshot: Some(resumed_snapshot.clone()),
-        };
-        dispatch_outbox_group_handoff(
-            &mut restarted,
-            &mut resumed_store,
-            &mut resumed_snapshot,
-            &mut resumed_outbox,
-            &id,
-            &carol_member,
-            &carol_route,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            resumed_outbox
-                .send(&id)
-                .unwrap()
-                .recipients()
-                .iter()
-                .find(|progress| progress.recipient == carol_member)
-                .unwrap()
-                .attempts_reserved,
-            2
-        );
-
-        let carol_inbound = carol.receive().await.unwrap();
-        assert_eq!(carol_inbound[0].kind, MessageKind::Group);
-        let mut carol_receiver = GroupReceiver::new(roster, roster_digest, carol_member);
-        let mut carol_store = GroupStore { snapshot: None };
-        let mut carol_snapshot = OperationSnapshot::empty(0);
-        assert_eq!(
-            commit_group_plaintext(
-                &mut carol_store,
-                &mut carol_snapshot,
-                &mut carol_receiver,
-                GroupReceiveInput {
-                    plaintext: &carol_inbound[0].plaintext,
-                    authenticated_identity: alice_member.identity(),
-                    peer: &peer_address(&alice_route).unwrap(),
-                    provider_state: carol.export_state().await.unwrap(),
-                    provider_effect: tacenta_core::crypto::CryptoStateEffect::Advanced,
-                },
-            ),
-            Ok(ReceiveDisposition::Accepted { event_id: 0 })
-        );
-    }
-
-    mod review_live;
 
     #[test]
     fn contacts_dedup_remove_and_round_trip() {
@@ -2884,24 +581,25 @@ mod tests {
     /// is private, so this lives in the crate rather than the fuzz integration
     /// test.
     #[test]
-    fn a_blob_without_a_provider_tag_restores_as_untagged() {
-        // The shape of every blob written before the envelope carried a tag.
+    fn a_blob_without_a_provider_restores_as_legacy() {
+        // What every blob written before the provider was recorded is, because
+        // nothing else could have written one.
         let identity = [0xaa_u8; 36];
         let sessions = [0xbb_u8; 8];
         let mut blob = (identity.len() as u32).to_be_bytes().to_vec();
         blob.extend_from_slice(&identity);
         blob.extend_from_slice(&sessions);
 
-        let split = split_state(&blob).expect("untagged blob parses");
-        assert_eq!(split.provider, SessionProvider::Untagged);
+        let split = split_state(&blob).expect("legacy blob parses");
+        assert_eq!(split.provider, SessionProvider::Legacy);
         assert_eq!(split.identity, identity);
         assert_eq!(split.sessions, sessions);
-        assert_eq!(split.prekeys, None, "an untagged blob carries no prekeys");
+        assert_eq!(split.prekeys, None, "a legacy blob carries no prekeys");
     }
 
     #[test]
-    fn a_tagged_blob_round_trips_its_tag() {
-        for provider in [SessionProvider::Untagged, SessionProvider::OpenTacenta] {
+    fn a_tagged_blob_round_trips_either_provider() {
+        for provider in [SessionProvider::Legacy, SessionProvider::OpenTacenta] {
             let identity = [0xcc_u8; 36];
             let sessions = [0xdd_u8; 4];
             let mut blob = vec![STATE_TAGGED, STATE_VERSION_2, provider.to_byte()];
@@ -2968,7 +666,7 @@ mod tests {
             b.extend_from_slice(&identity);
             b
         };
-        let mut bad_version = vec![STATE_TAGGED, 0x09, SessionProvider::Untagged.to_byte()];
+        let mut bad_version = vec![STATE_TAGGED, 0x09, SessionProvider::Legacy.to_byte()];
         bad_version.extend_from_slice(&body);
         assert!(split_state(&bad_version).is_err());
 
@@ -3041,7 +739,7 @@ mod tests {
             let mut b = vec![
                 STATE_TAGGED,
                 STATE_VERSION_3,
-                SessionProvider::Untagged.to_byte(),
+                SessionProvider::Legacy.to_byte(),
             ];
             put_lp(&mut b, &[0x11; 36]); // identity
             put_lp(&mut b, &[]); // sessions
@@ -3058,7 +756,7 @@ mod tests {
         // strips the counter back off to hand the v3 body to the parser.
         let opened = open_sealed(&store, &sealed).unwrap();
         assert_eq!(opened.generation, 7);
-        assert_eq!(opened.body, body);
+        assert_eq!(*opened.body, body);
         assert!(!opened.stale, "counter 0 against a store at 0 is fresh");
         assert!(opened.bound.is_none(), "a v5 blob binds no address");
 
@@ -3071,7 +769,7 @@ mod tests {
         let mut sealed6 = vec![STATE_TAGGED, STATE_VERSION_6];
         sealed6.extend_from_slice(&seal(&key, 7, &bound));
         let opened = open_sealed(&store, &sealed6).unwrap();
-        assert_eq!(opened.body, body);
+        assert_eq!(*opened.body, body);
         assert_eq!(opened.bound, Some(DeviceAddr::new("acme/bob", 1)));
         assert!(
             opened
@@ -3118,7 +816,7 @@ mod tests {
         let body = vec![
             STATE_TAGGED,
             STATE_VERSION_3,
-            SessionProvider::Untagged.to_byte(),
+            SessionProvider::Legacy.to_byte(),
         ];
         let mut sealed = vec![STATE_TAGGED, STATE_VERSION_5];
         sealed.extend_from_slice(&seal(&key, 1, &body));
@@ -3129,6 +827,126 @@ mod tests {
             open_sealed(&store, &sealed),
             Err(Error::SecureStore(_))
         ));
+    }
+
+    /// Decision 0078 3b rule 1, the v5 form: a sealed account state that
+    /// names no address is witnessed only after provisioning. When that
+    /// witness reports it older, the restored prekeys are dropped and a new
+    /// store is provisioned with the same sign-in, before anything decrypts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_v5_account_state_found_older_after_provisioning_provisions_a_new_store() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let server = tacenta_server::Server::bind(&tacenta_server::Config {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            directory_port: 0,
+            relay_port: 0,
+            accounts_port: 0,
+            provisioning_port: 0,
+            database_url: None,
+            data_dir: None,
+            tls: None,
+            snapshot_interval: None,
+            relay_max_total_bytes: None,
+            registration_max_per_hour: None,
+            registration_policy: None,
+            close_tenant_lookup: false,
+            max_connections: None,
+        })
+        .await
+        .unwrap();
+        let directory = server.directory_addr().unwrap();
+        let relay = server.relay_addr().unwrap();
+        let accounts = server.accounts_addr().unwrap();
+        let provisioning = server.provisioning_addr().unwrap();
+        tokio::spawn(server.serve());
+        let mut admin = tacenta_transport::AccountConnection::connect(accounts)
+            .await
+            .unwrap();
+        let AccountResponse::TenantCreated { api_key, .. } = admin
+            .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+            .await
+            .unwrap()
+        else {
+            panic!("expected a tenant");
+        };
+        for user in ["alice", "bob", "carol"] {
+            DefaultClient::sign_up(accounts, &api_key, user, "hunter2!!")
+                .await
+                .unwrap();
+        }
+        let cfg = |who: &str| AccountConfig {
+            directory,
+            relay,
+            accounts,
+            provisioning,
+            api_key: api_key.clone(),
+            identifier: who.into(),
+            password: "hunter2!!".into(),
+            device: 1,
+        };
+        // A tenant handle is looked up as a signed-in user of the tenant.
+        let observer = DefaultClient::sign_in(&cfg("carol")).await.unwrap();
+        let lookup = || async {
+            let mut dir = DirConnection::connect(directory).await.unwrap();
+            let sign = |ch: &[u8]| {
+                observer
+                    .party
+                    .sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            };
+            match dir
+                .lookup_as(&DeviceAddr::new("acme/bob", 1), &observer.me, sign)
+                .await
+                .unwrap()
+            {
+                DirResponse::Found { bundle, .. } => bundle,
+                other => panic!("lookup: {other:?}"),
+            }
+        };
+
+        let store = Arc::new(FixedKeyStore::new([0x5a; 32]));
+        let mut bob = DefaultClient::sign_in(&cfg("bob")).await.unwrap();
+        bob.attach_secure_store(store.clone()).unwrap();
+        let before = lookup().await;
+        let v6 = bob.export_state_sealed().await.unwrap();
+        let counter = store.rollback_counter().unwrap();
+        drop(bob);
+        // The same state as a v5 seal: no address, `v3 body || counter`.
+        let opened = open_sealed(&*store, &v6).unwrap();
+        let mut payload = opened.body.to_vec();
+        payload.extend_from_slice(&counter.to_be_bytes());
+        let mut v5 = vec![STATE_TAGGED, STATE_VERSION_5];
+        v5.extend_from_slice(&seal(&[0x5a; 32], opened.generation, &payload));
+        let restored_prekeys = split_state(&opened.body).unwrap().prekeys.unwrap().to_vec();
+
+        // Another copy of the state moves the directory's generation on.
+        let _alice = DefaultClient::sign_in(&cfg("alice")).await.unwrap();
+        let copy = Arc::new(FixedKeyStore::new([0x5a; 32]));
+        copy.counter
+            .store(counter, std::sync::atomic::Ordering::SeqCst);
+        let mut first = DefaultClient::sign_in_with_state_sealed(&cfg("bob"), &v6, copy)
+            .await
+            .unwrap();
+        first
+            .send(&DeviceAddr::new("acme/alice", 1), b"b-1")
+            .await
+            .unwrap();
+        assert_eq!(first.checkpoint().await.unwrap(), DirResponse::Fresh);
+        drop(first);
+
+        let again = Arc::new(FixedKeyStore::new([0x5a; 32]));
+        again
+            .counter
+            .store(counter, std::sync::atomic::Ordering::SeqCst);
+        let bob = DefaultClient::sign_in_with_state_sealed(&cfg("bob"), &v5, again)
+            .await
+            .unwrap();
+        assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
+        assert_ne!(
+            bob.party.export_prekeys().unwrap().to_vec(),
+            restored_prekeys,
+            "the restored prekey store is no longer held"
+        );
+        assert_ne!(lookup().await, before, "a new store was provisioned");
     }
 }
 
@@ -3162,7 +980,7 @@ pub enum Error {
     /// The persisted-state authenticator was refused, or the secure-storage key
     /// behind it was unavailable (decision 0078, anchor B). A refused
     /// authenticator on a restore means the state file was altered — including
-    /// the deliberate forgery a file-rewriting attacker exploits, which is now caught rather than
+    /// the deliberate forgery the rollback finding is about, which is now caught rather than
     /// resumed.
     SecureStore(String),
     /// The platform's secure store could not be reached: a Keychain before
@@ -3181,12 +999,26 @@ pub enum Error {
     /// The server's service document could not be fetched or read, so the
     /// tenant handle does not know where the services are (decision 0090).
     Discovery(String),
+    /// The recipient's published identity key is not one this client
+    /// accepts for that address, given the sessions it holds. Nothing was
+    /// sent.
+    UnexpectedIdentity(DeviceAddr),
+    /// The app's [`StateSink`] could not save the state (decision 0153).
+    /// The operation it was saving for did not happen: a batch was not
+    /// acknowledged, a message was not sent. Retry once storage works.
+    StateSink(String),
 }
 
 /// A secure store's failure as the client reports it: a store that is
 /// not reachable is its own kind, so an app can wait for the unlock
 /// rather than treat it as tampering.
-fn store_err(e: SecureStoreError) -> Error {
+impl From<SecureStoreError> for Error {
+    fn from(e: SecureStoreError) -> Error {
+        store_err(e)
+    }
+}
+
+pub(crate) fn store_err(e: SecureStoreError) -> Error {
     match e {
         SecureStoreError::Unavailable(reason) => Error::StoreUnavailable(reason),
         SecureStoreError::Backend(reason) => Error::SecureStore(reason),
@@ -3195,6 +1027,7 @@ fn store_err(e: SecureStoreError) -> Error {
 
 /// Why the relay refused a send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum RelayRefusal {
     /// The message is over the relay's per-message size limit. Permanent:
     /// a smaller message, not a retry.
@@ -3253,6 +1086,11 @@ pub enum ErrorKind {
     /// first unlock, a Keystore that needs the user). Retry after unlock;
     /// keep the blob.
     StoreUnavailable,
+    /// This head does not run on this platform: the TypeScript head in a
+    /// browser or a browser extension, where neither keys nor the rollback
+    /// counter can be kept safe (decision 0150). Not retryable. No native
+    /// head raises it.
+    UnsupportedPlatform,
     /// The caller's own input was wrong: a malformed address, a message
     /// over the size limit. Fix the call, not the network.
     InvalidArgument,
@@ -3281,6 +1119,7 @@ impl ErrorKind {
             ErrorKind::ServerFailure => "serverFailure",
             ErrorKind::State => "state",
             ErrorKind::StoreUnavailable => "storeUnavailable",
+            ErrorKind::UnsupportedPlatform => "unsupportedPlatform",
             ErrorKind::InvalidArgument => "invalidArgument",
             ErrorKind::Internal => "internal",
         }
@@ -3296,6 +1135,7 @@ impl Error {
             Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 ErrorKind::IdentityMismatch
             }
+            Error::Io(e) if tacenta_transport::is_rate_limited(e) => ErrorKind::RateLimited,
             Error::Io(_) => ErrorKind::Network,
             Error::InvalidArgument(_) => ErrorKind::InvalidArgument,
             Error::Discovery(_) => ErrorKind::Discovery,
@@ -3336,8 +1176,11 @@ impl Error {
                 _ => ErrorKind::Internal,
             },
             Error::SecureStore(_) => ErrorKind::State,
+            Error::StateSink(_) => ErrorKind::State,
             Error::StoreUnavailable(_) => ErrorKind::StoreUnavailable,
-            Error::StateMismatch { .. } => ErrorKind::IdentityMismatch,
+            Error::StateMismatch { .. } | Error::UnexpectedIdentity(_) => {
+                ErrorKind::IdentityMismatch
+            }
             Error::Crypto(_) | Error::Protocol(_) => ErrorKind::Internal,
         }
     }
@@ -3363,6 +1206,7 @@ impl std::fmt::Display for Error {
             Error::Crypto(e) => write!(f, "crypto error: {e}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
             Error::SecureStore(e) => write!(f, "persisted-state authentication error: {e}"),
+            Error::StateSink(e) => write!(f, "the state could not be saved: {e}"),
             Error::StoreUnavailable(e) => write!(f, "secure storage is not available: {e}"),
             Error::StateMismatch { state, client } => write!(
                 f,
@@ -3370,6 +1214,11 @@ impl std::fmt::Display for Error {
                 state.user, state.device, client.user, client.device
             ),
             Error::Discovery(e) => write!(f, "service discovery failed: {e}"),
+            Error::UnexpectedIdentity(to) => write!(
+                f,
+                "the identity key published for {}/{} is not one this client accepts for it",
+                to.user, to.device
+            ),
         }
     }
 }
@@ -3392,39 +1241,48 @@ fn crypto(e: impl std::fmt::Debug) -> Error {
 /// The crypto-layer address for a routing address (device numbers are u8 at
 /// the crypto layer; the relay carries them as u32).
 ///
-/// `Address` rather than a provider's own address type: this client is
-/// written against the provider seam, so it must not name a provider's types.
-fn peer_address(addr: &DeviceAddr) -> Result<Address> {
+/// `Address` rather than libsignal's `ProtocolAddress`: this client is written
+/// against the provider seam, so it must not name either provider's types.
+fn peer_address(addr: &DeviceAddr) -> Result<PeerAddress> {
     let device =
         u8::try_from(addr.device).map_err(|_| Error::InvalidArgument("device id out of range"))?;
-    Ok(Address::new(&addr.user, device))
+    Ok(PeerAddress::new(&addr.user, device))
 }
 
 /// The routing address for a crypto-layer peer address (the inverse of
 /// [`peer_address`]).
-fn device_addr(peer: &Address) -> DeviceAddr {
+fn device_addr(peer: &PeerAddress) -> DeviceAddr {
     DeviceAddr::new(peer.user.clone(), u32::from(peer.device))
 }
 
-// The tag is derived from `P` through `SessionProvider::of::<P>()` rather
-// than written as a constant, so the envelope always records the provider the
-// client is actually built with.
+// There was a `const THIS_PROVIDER: SessionProvider` here, described as "a
+// constant rather than a choice, because a client compiles
+// against one provider", and it said it would become a runtime value later.
+//
+// That step could not have arrived while it was a constant. The provider a
+// session was established under is a property of `P`, and a constant would have
+// written the wrong tag into a blob held by a client running the other one:
+// exactly the wrong answer, in the field whose only job is to say which
+// provider's session a blob holds. It is `SessionProvider::of::<P>()` now.
 
-/// The provider tag in a state blob's envelope.
+/// Which implementation established the sessions in a state blob.
 ///
-/// A session is bound to the provider that established it: keys are derived
-/// under provider-specific labels. A client restoring state reads the tag
-/// before deciding whether to continue a session or drop it and establish
-/// again.
+/// A session cannot be carried between them: the two derive keys under
+/// different labels, so one provider's session is unreadable by the other. A
+/// client restoring state has to know which it is holding before it can decide
+/// whether to continue the session or drop it and establish again. That is what
+/// this records.
 ///
-/// It lives in the state envelope rather than inside the session blob,
-/// because the question it answers is which blob to hand to the provider.
+/// It lives in the state envelope rather than inside a provider's own session
+/// blob, because the question it answers is which blob to hand to which
+/// provider.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[doc(hidden)]
 pub enum SessionProvider {
-    /// A blob written before the envelope carried a provider tag; restores
-    /// with no provider recorded.
-    Untagged,
-    /// tacenta-core, consumed as `open-tacenta`.
+    /// The provider used before this field existed; the default a pre-tag blob
+    /// restores as.
+    Legacy,
+    /// open-tacenta, behind the `open-provider` feature.
     OpenTacenta,
 }
 
@@ -3432,7 +1290,7 @@ impl SessionProvider {
     /// The byte this provider is written as in the state envelope.
     pub fn to_byte(self) -> u8 {
         match self {
-            SessionProvider::Untagged => 0x01,
+            SessionProvider::Legacy => 0x01,
             SessionProvider::OpenTacenta => 0x02,
         }
     }
@@ -3440,9 +1298,9 @@ impl SessionProvider {
     /// Which provider `P` is.
     ///
     /// Keyed off `CryptoProvider::NAME`, which is the only thing the seam
-    /// exposes about a provider's identity. A name this envelope has no byte
-    /// for is refused rather than guessed: a wrong tag would make a client
-    /// continue a session it cannot read.
+    /// exposes about a provider's identity. An unrecognised name is a provider
+    /// this envelope has no byte for, and saying so is better than picking one:
+    /// a wrong tag here makes a client continue a session it cannot read.
     fn of<P: CryptoProvider>() -> SessionProvider {
         match P::NAME {
             "open-tacenta" => SessionProvider::OpenTacenta,
@@ -3452,7 +1310,7 @@ impl SessionProvider {
 
     fn from_byte(b: u8) -> Option<SessionProvider> {
         match b {
-            0x01 => Some(SessionProvider::Untagged),
+            0x01 => Some(SessionProvider::Legacy),
             0x02 => Some(SessionProvider::OpenTacenta),
             _ => None,
         }
@@ -3468,8 +1326,8 @@ impl SessionProvider {
 /// distinguishable without guessing.
 const STATE_TAGGED: u8 = 0xff;
 
-/// The v2 version byte: identity and sessions, no prekeys. No longer
-/// written; still read.
+/// The v2 version byte: identity and sessions, no prekeys. Written until
+/// 2026-08-14; still read.
 const STATE_VERSION_2: u8 = 0x02;
 
 /// The v3 version byte: identity, sessions **and the published prekey store**,
@@ -3489,23 +1347,31 @@ const STATE_VERSION_4: u8 = 0x04;
 /// `STATE_TAGGED, STATE_VERSION_5` are followed by a `tacenta_core::persist`
 /// seal whose authenticated payload is a v3 body and whose bound counter is the
 /// persisted-state generation. Unlike v4 — which appends the generation as an
-/// unauthenticated plaintext `u64` a file-rewriter can forge — the generation
-/// here lives *inside* the authenticator, so it cannot be forged without the
-/// secure-storage key. This is the sealed body format — the rollback-resistant
-/// one, which refuses a forged state and, via the per-send `SecureStore`
-/// counter, any state older than the latest send (closing the rollback gap
-/// against a file-rewriter given a rollback-resistant store, 0078); v4 remains
-/// for the unsealed path, which makes no rollback claim. v6 below is what a
-/// sealed export writes; v5 is still read.
+/// unauthenticated plaintext `u64` a file-rewriter can forge (internal audit) — the generation here lives *inside* the authenticator, so it cannot be
+/// forged without the secure-storage key. This is the format the sealed
+/// export/restore pair uses — the rollback-resistant one, which refuses a forged
+/// state and, via the per-send `SecureStore` counter, any state older than the
+/// latest send (closing the rollback gap against a file-rewriter given a rollback-resistant
+/// store, 0078); v4 remains for the unsealed path, which makes no rollback claim.
 const STATE_VERSION_5: u8 = 0x05;
 
 /// The v6 marker: v5 with **the address the state was sealed for** under
 /// the authenticator, ahead of the body: `lp(user) || device (u32 BE) ||
 /// v3 body || counter`. A restore for another user or device is refused
 /// before that identity is registered under the wrong address, where
-/// trust-on-first-use would have made it permanent. Written by every sealed
-/// export; v5 is still read, unbound.
+/// trust-on-first-use would have made it permanent (boundary review). Written by every sealed export; v5 is still read, unbound.
 const STATE_VERSION_6: u8 = 0x06;
+
+/// The v7 version byte: v4 plus **the relay range of the last batch handed
+/// over**, two `u64`s after the generation (decision 0152). A ciphertext the
+/// relay hands over again from inside that range is a duplicate of one this
+/// state already decrypted; any other that will not decrypt is reported.
+const STATE_VERSION_7: u8 = 0x07;
+
+/// The v8 marker: v6 with the same range under the authenticator, between the
+/// body and the counter: `lp(user) || device || v3 body || from || to ||
+/// counter`. Written by every sealed export; v5 and v6 are still read.
+const STATE_VERSION_8: u8 = 0x08;
 
 /// The parts of an [`export_state`](Client::export_state) blob. `prekeys` is
 /// `None` for a v2 or legacy blob that never carried them; `Some` (possibly
@@ -3516,6 +1382,14 @@ struct SplitState<'a> {
     sessions: &'a [u8],
     prekeys: Option<&'a [u8]>,
     generation: u64,
+    /// The relay range of the last batch handed over (v7 and v8), or `None`
+    /// for a blob written before it was recorded.
+    handed: Option<(u64, u64)>,
+    /// The batch handed over but not confirmed (v7 and v8; decision 0153):
+    /// handed over again by the restored client.
+    inbox: Vec<Received>,
+    /// The outbox and the record of what was decrypted (decision 0156).
+    delivery: delivery::Delivery,
 }
 
 /// A big-endian `u32` length prefix, then the block.
@@ -3535,8 +1409,9 @@ fn take_lp(b: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Split an [`export_state`](Client::export_state) blob into its parts.
 ///
 /// Three shapes are accepted, and accepting the older two is the point — a new
-/// client must restore a state an older one wrote. An untagged blob restores
-/// as [`SessionProvider::Untagged`]. A v3 blob written by a newer client cannot be read
+/// client must restore a state an older one wrote. A legacy blob (no tag)
+/// restores as [`SessionProvider::Legacy`], which is what it is: nothing else
+/// could have written one. A v3 blob written by a newer client cannot be read
 /// here only if this *is* the newer client; an *older* client meeting a v3 blob
 /// fails closed with "unknown state blob version" rather than restoring it
 /// wrong.
@@ -3560,6 +1435,9 @@ fn split_state(state: &[u8]) -> Result<SplitState<'_>> {
                         sessions,
                         prekeys: None,
                         generation: 0,
+                        handed: None,
+                        inbox: Vec::new(),
+                        delivery: Default::default(),
                     })
                 }
                 STATE_VERSION_3 => {
@@ -3575,6 +1453,9 @@ fn split_state(state: &[u8]) -> Result<SplitState<'_>> {
                         sessions,
                         prekeys: Some(prekeys),
                         generation: 0,
+                        handed: None,
+                        inbox: Vec::new(),
+                        delivery: Default::default(),
                     })
                 }
                 STATE_VERSION_4 => {
@@ -3591,21 +1472,51 @@ fn split_state(state: &[u8]) -> Result<SplitState<'_>> {
                         sessions,
                         prekeys: Some(prekeys),
                         generation: u64::from_be_bytes(gen_bytes.try_into().expect("8 bytes")),
+                        handed: None,
+                        inbox: Vec::new(),
+                        delivery: Default::default(),
+                    })
+                }
+                STATE_VERSION_7 => {
+                    let (identity, rest) = take_lp(rest).ok_or_else(trunc)?;
+                    let (sessions, rest) = take_lp(rest).ok_or_else(trunc)?;
+                    let (prekeys, rest) = take_lp(rest).ok_or_else(trunc)?;
+                    let (tail, rest) = rest.split_at_checked(24).ok_or_else(trunc)?;
+                    let (inbox, rest) = take_lp(rest).ok_or_else(trunc)?;
+                    if !rest.is_empty() {
+                        return Err(Error::Protocol("state blob has trailing bytes"));
+                    }
+                    let (inbox, delivery) =
+                        decode_inbox(inbox).ok_or(Error::Protocol("state blob inbox malformed"))?;
+                    let word =
+                        |i: usize| u64::from_be_bytes(tail[i..i + 8].try_into().expect("8 bytes"));
+                    Ok(SplitState {
+                        provider,
+                        identity,
+                        sessions,
+                        prekeys: Some(prekeys),
+                        generation: word(0),
+                        handed: Some((word(8), word(16))),
+                        inbox,
+                        delivery,
                     })
                 }
                 _ => Err(Error::Protocol("unknown state blob version")),
             }
         }
-        // No tag: an untagged blob. Identity length-prefixed, sessions the
+        // No tag: a pre-provider blob. Identity length-prefixed, sessions the
         // tail, no prekeys.
         _ => {
             let (identity, sessions) = take_lp(state).ok_or_else(trunc)?;
             Ok(SplitState {
-                provider: SessionProvider::Untagged,
+                provider: SessionProvider::Legacy,
                 identity,
                 sessions,
                 prekeys: None,
                 generation: 0,
+                handed: None,
+                inbox: Vec::new(),
+                delivery: Default::default(),
             })
         }
     }
@@ -3624,9 +1535,9 @@ fn split_state(state: &[u8]) -> Result<SplitState<'_>> {
 /// the party holding old prekeys while the directory advertised new ones —
 /// fixing the queued message by breaking the next one.
 ///
-/// A no-op unless the blob carried a non-empty prekeys section written under
-/// this provider's tag; a blob with another tag, or a v2 blob, simply
-/// re-establishes on first send.
+/// A no-op unless the blob carried a non-empty prekeys section written by this
+/// same provider; a cross-provider or v2 blob simply re-establishes on first
+/// send, as it did before.
 fn restore_prekeys_into<P: CryptoProvider>(party: &mut P, split: &SplitState<'_>) -> Result<()> {
     if split.provider != SessionProvider::of::<P>() {
         return Ok(());
@@ -3641,7 +1552,7 @@ fn restore_prekeys_into<P: CryptoProvider>(party: &mut P, split: &SplitState<'_>
 /// unsealed v3-shaped body and its **authenticated** generation.
 ///
 /// **A refused authenticator is the rollback forgery being caught, not a soft
-/// error.** The attacker a file-rewriting attacker exploits rewrites the state file to present old
+/// error.** The attacker the rollback finding is about rewrites the state file to present old
 /// sessions under a high generation; without the secure-storage key they cannot
 /// produce a matching authenticator, so `unseal` refuses and the restore fails
 /// closed rather than resuming the rolled-back state. That is the whole point of
@@ -3657,10 +1568,16 @@ fn restore_prekeys_into<P: CryptoProvider>(party: &mut P, split: &SplitState<'_>
 /// whether the store's counter reports it stale, and the address it was
 /// sealed for (`None` for a v5 blob, written before the address was bound).
 struct Opened {
-    body: Vec<u8>,
+    body: zeroize::Zeroizing<Vec<u8>>,
     generation: u64,
     stale: bool,
     bound: Option<DeviceAddr>,
+    /// The relay range of the last batch handed over (v8 only).
+    handed: Option<(u64, u64)>,
+    /// The batch handed over but not confirmed (v8 only).
+    inbox: Vec<Received>,
+    /// The outbox and the record of what was decrypted (v8 only).
+    delivery: delivery::Delivery,
 }
 
 impl Opened {
@@ -3703,7 +1620,7 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     let (&version, sealed) = rest
         .split_first()
         .ok_or(Error::Protocol("state blob truncated"))?;
-    if version != STATE_VERSION_5 && version != STATE_VERSION_6 {
+    if !matches!(version, STATE_VERSION_5 | STATE_VERSION_6 | STATE_VERSION_8) {
         return Err(Error::SecureStore("not a sealed state blob".into()));
     }
     let key = zeroize::Zeroizing::new(store.wrap_key().map_err(store_err)?);
@@ -3725,8 +1642,30 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
         ))?;
     let (mut body, counter_bytes) = opened.payload.split_at(split_at);
     let counter = u64::from_be_bytes(counter_bytes.try_into().expect("8 bytes"));
-    // v6 leads with the address the state was sealed for.
-    let bound = if version == STATE_VERSION_6 {
+    // v8 carries, before the counter and under the same authenticator, the
+    // batch handed over but not confirmed, its length, and the relay range of
+    // the last batch handed over.
+    let (handed, inbox, delivery) = if version == STATE_VERSION_8 {
+        let short = || Error::SecureStore("sealed state missing its handed-over range".into());
+        let at = body.len().checked_sub(20).ok_or_else(short)?;
+        let (rest, tail) = body.split_at(at);
+        let len = u32::from_be_bytes(tail[..4].try_into().expect("4 bytes")) as usize;
+        let range = (
+            u64::from_be_bytes(tail[4..12].try_into().expect("8 bytes")),
+            u64::from_be_bytes(tail[12..].try_into().expect("8 bytes")),
+        );
+        let at = rest.len().checked_sub(len).ok_or_else(short)?;
+        let (rest, inbox) = rest.split_at(at);
+        body = rest;
+        let (inbox, delivery) = decrypt_inbox(&key, inbox)
+            .and_then(|plain| decode_inbox(&plain))
+            .ok_or_else(|| Error::SecureStore("sealed state inbox does not open".into()))?;
+        (Some(range), inbox, delivery)
+    } else {
+        (None, Vec::new(), delivery::Delivery::default())
+    };
+    // v6 and v8 lead with the address the state was sealed for.
+    let bound = if matches!(version, STATE_VERSION_6 | STATE_VERSION_8) {
         let truncated = || Error::SecureStore("sealed state missing its address".into());
         let (len, rest) = body.split_at_checked(4).ok_or_else(truncated)?;
         let len = u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize;
@@ -3743,16 +1682,131 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     } else {
         None
     };
-    let highest = store.rollback_counter().map_err(store_err)?;
+    let mut highest = store.rollback_counter().map_err(store_err)?;
     // Older than the newest state this device sealed: a same-generation rollback.
     // Equal is fresh — restoring the latest sealed state is ordinary recovery.
     let stale = counter < highest;
+    // Ahead of the store: sealed after a receive whose bump had not been made
+    // when the process ended. Raise the store to it, so this state does not
+    // stay fresh after the next send. A gap of more than one comes only from
+    // a store reset underneath; it is raised too, within a bound.
+    let mut steps = 0;
+    while highest < counter && steps < MAX_RAISE {
+        highest = store.bump_rollback_counter().map_err(store_err)?;
+        steps += 1;
+    }
     Ok(Opened {
-        body: body.to_vec(),
+        body: zeroize::Zeroizing::new(body.to_vec()),
         generation: opened.generation,
         stale,
         bound,
+        handed,
+        inbox,
+        delivery,
     })
+}
+
+/// The most bumps a sealed restore makes to bring the store up to the state.
+const MAX_RAISE: u32 = 64;
+
+/// Which constructor family built a client: it decides how a client
+/// republishes its prekeys after a later rollback verdict (decision 0078, 3b
+/// rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// `connect*`: the client registers its own bundle with the directory.
+    Directory,
+    /// `sign_in*`: the bundle is provisioned through an account session.
+    Account,
+}
+
+/// What witnessing a generation reported (decision 0078).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Witnessed {
+    /// At or ahead of the directory's highest for this device.
+    Fresh,
+    /// Below it; `highest` is a generation the directory now accepts.
+    RolledBack { highest: u64 },
+    /// No verdict: the device is not registered, or the possession check
+    /// failed. Carries the directory's answer.
+    NoVerdict(DirResponse),
+}
+
+impl Witnessed {
+    fn rolled_back(&self) -> Option<u64> {
+        match self {
+            Witnessed::RolledBack { highest } => Some(*highest),
+            _ => None,
+        }
+    }
+}
+
+/// Witness `generation` for `me` (decision 0078, 3b rule 4).
+///
+/// Sends `WitnessAnchor` first, which must be the first request on
+/// `directory`'s connection: a directory that predates it closes the
+/// connection without a response, and only that, an end of stream before any
+/// response, makes this dial again and fall back to `Witness`. On a
+/// `RolledBack` there, a generation the directory accepts is found by
+/// presenting doubling values from `max(generation, 1)`, at most 64 requests.
+/// `legacy` records, for the caller's life only, that the directory lacks the
+/// new request. Any other failure is an error.
+async fn witness_generation<P: CryptoProvider>(
+    party: &P,
+    me: &DeviceAddr,
+    generation: u64,
+    directory: &mut DirConnection,
+    dialer: &Dialer,
+    addr: SocketAddr,
+    legacy: &mut bool,
+) -> Result<Witnessed> {
+    let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
+    if !*legacy {
+        match directory.witness_anchor(me, generation, sign).await {
+            Ok(DirResponse::Witnessed {
+                rolled_back: false, ..
+            }) => return Ok(Witnessed::Fresh),
+            Ok(DirResponse::Witnessed {
+                rolled_back: true,
+                highest,
+            }) => {
+                return Ok(Witnessed::RolledBack {
+                    highest: highest.max(generation),
+                });
+            }
+            Ok(other @ (DirResponse::Unregistered | DirResponse::PossessionFailed)) => {
+                return Ok(Witnessed::NoVerdict(other));
+            }
+            Ok(_) => return Err(Error::Protocol("unexpected witness response")),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                *legacy = true;
+                *directory = dialer.directory(addr).await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
+    match directory.witness(me, generation, sign).await? {
+        DirResponse::Fresh => Ok(Witnessed::Fresh),
+        other @ (DirResponse::Unregistered | DirResponse::PossessionFailed) => {
+            Ok(Witnessed::NoVerdict(other))
+        }
+        DirResponse::RolledBack => {
+            let mut probe = generation.max(1);
+            for _ in 0..64 {
+                probe = probe.saturating_mul(2);
+                let sign =
+                    |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
+                match directory.witness(me, probe, sign).await? {
+                    DirResponse::Fresh => return Ok(Witnessed::RolledBack { highest: probe }),
+                    DirResponse::RolledBack => {}
+                    _ => return Err(Error::Protocol("unexpected witness response")),
+                }
+            }
+            Err(Error::Protocol("the directory accepted no generation"))
+        }
+        _ => Err(Error::Protocol("unexpected witness response")),
+    }
 }
 
 /// Where a client dials its services — retained so the connections can be
@@ -3776,52 +1830,30 @@ struct Dialed {
 /// site is what makes the provider choice one edit rather than a sweep: a
 /// caller says "the default", not which provider it is.
 ///
-/// **The client names `crypto::DefaultProvider` rather than a concrete type,
-/// so the provider is chosen in one place.** A client signing under one
-/// provider and a server verifying under another would fail every
-/// provisioning attempt at its possession check: two halves of one deployment
-/// have to move together, which `CryptoProvider::verify_challenge` says in
-/// its own documentation, and routing both through `DefaultProvider` is what
-/// keeps them together.
-pub type DefaultClient = Client<DefaultProvider>;
-
-/// What one relay poll returned and has not yet acknowledged (0131).
-struct Fetched {
-    /// The cursor position the batch begins at.
-    from: u64,
-    messages: Vec<tacenta_relay::StoredMessage>,
-}
-
-/// One fetched item after decryption with its provider outcome (0131).
-struct StagedItem {
-    from: DeviceAddr,
-    /// The crypto-layer address the item was decrypted for; its device is the
-    /// device of the authenticated member.
-    peer: Address,
-    /// The envelope class: a routing label, not authenticated (0116).
-    kind: MessageKind,
-    /// `None` when the provider refused the ciphertext.
-    plaintext: Option<Vec<u8>>,
-    /// The identity the provider authenticated the peer as.
-    authenticated_identity: Option<Vec<u8>>,
-    /// What the operation did to the pairwise state.
-    effect: CryptoStateEffect,
-    /// The state as exported right after this item; empty when the effect is
-    /// `Unchanged`.
-    provider_state: Vec<u8>,
-}
+/// **It said `Client<Party>` until that day, and that was the bug the flip
+/// found.** Naming the concrete provider here rather than
+/// `crypto::DefaultProvider` meant the client kept signing as libsignal after
+/// the server had moved to verifying as open-tacenta, and every provisioning
+/// attempt failed its possession check. Two halves of one deployment have to
+/// move together, which `CryptoProvider::verify_challenge` says in its own
+/// documentation; the seam was there and this alias was routing around it.
+#[doc(hidden)]
+pub type DefaultClient = Engine<DefaultProvider>;
 
 /// A connected client: an identity, a directory connection, an
 /// authenticated relay connection, and the peers it has open sessions with.
 ///
-/// Generic over the crypto provider, defaulting to `DefaultProvider` so that
-/// every caller keeps working by writing `Client` and nothing else.
+/// Generic over the crypto provider, defaulting to open-tacenta's provider so that every
+/// existing caller keeps working by writing `Client` and nothing else.
 ///
-/// **The default is the point, and so is the parameter.** A client that held
-/// a concrete provider type would make any provider change a whole-binary
-/// change; a client generic over the seam lets sessions tagged with a
-/// different provider be recognised and drained rather than misread.
-pub struct Client<P: CryptoProvider = DefaultProvider> {
+/// **The default is the point, and so is the parameter.** Before this the
+/// client held libsignal's concrete `Party`, so a feature flag swapped the
+/// whole binary and the two providers could not both be live. The migration
+/// assumes otherwise: flipping the default for new sessions while
+/// existing ones continue, and draining them, both need two providers running
+/// at once. That was not possible and nothing said so.
+#[doc(hidden)]
+pub struct Engine<P: CryptoProvider = DefaultProvider> {
     party: P,
     directory: DirConnection,
     relay: Connection,
@@ -3844,8 +1876,9 @@ pub struct Client<P: CryptoProvider = DefaultProvider> {
     /// The secure-storage store, once [`attach_secure_store`](Client::attach_secure_store)
     /// (or a sealed restore) has provided it. When present, **rollback protection
     /// is on**: every send and every ratchet-advancing receive commits a
-    /// monotonic counter to it (the fine-grained freshness marker that closes the
-    /// per-send window), and a sealed export binds that counter's
+    /// monotonic counter to it (a receive's with the next poll or send,
+    /// decision 0151) (the fine-grained freshness marker that closes the
+    /// per-send window the external review left open), and a sealed export binds that counter's
     /// current value. When absent, the client behaves as before — no per-send
     /// commits, and only the unsealed / coarse paths are available.
     secure_store: Option<Arc<dyn SecureStore + Send + Sync>>,
@@ -3856,9 +1889,79 @@ pub struct Client<P: CryptoProvider = DefaultProvider> {
     /// replaced under the client) is refused rather than trusted. Zero
     /// until a store is attached.
     counter_seen: std::sync::atomic::AtomicU64,
+    /// Which constructor family built this client (decision 0078, 3b).
+    origin: Origin,
+    /// A later rollback verdict dropped the prekeys and the new bundle is not
+    /// registered yet; retried on reconnect, send, drain and checkpoint.
+    republish_pending: bool,
+    /// A later rollback verdict on an account client: the application must
+    /// save its state and sign in again; until then send and drain refuse
+    /// (after `drain` has returned anything already held in `undelivered`).
+    sign_in_required: bool,
+    /// The directory lacked `WitnessAnchor` (0078, 3b rule 4); for this
+    /// client's life only.
+    legacy_witness: bool,
+    /// The directory lacked `LookupAs`; plain `Lookup` is used until the
+    /// directory answers one with `Unauthorized`, which only one that knows
+    /// `LookupAs` does.
+    legacy_lookup: bool,
+    /// The outbox, the record of what was decrypted, and the receipts owed
+    /// (decision 0156). Saved with the inbox.
+    delivery: delivery::Delivery,
+    /// Senders reported unreadable and not read since (decision 0156): a
+    /// further message from one, or a receipt, or a resend, is not reported
+    /// again until one of theirs decrypts. In memory only.
+    unreadable_from: HashSet<DeviceAddr>,
+    /// The host saves the state itself (the WebAssembly head, whose saves
+    /// are promises): the poll leaves receipts to
+    /// [`send_receipts_saving`](Self::send_receipts_saving), so that each is
+    /// saved before it goes out like any other send.
+    host_saves: bool,
+    /// The acknowledgement owed for the last batch handed to the caller:
+    /// sent at the start of the next poll, not before the batch is returned,
+    /// so the relay keeps the ciphertexts until the caller has had the chance
+    /// to save. A caller that dies first is restored from its last saved
+    /// state, whose ratchet is still before them, and is handed them again.
+    /// Held in memory only: a client that never polls again leaves them on
+    /// the relay, which is the point.
+    ack_due: Option<u64>,
+    /// A receive advanced the ratchet and the secure-storage counter has not
+    /// been bumped for it yet: it is bumped with the next poll or send, and a
+    /// sealed export taken meanwhile binds the value it will reach. Bumping at
+    /// once would make the state saved before the receive look rolled back,
+    /// and a caller that died before saving would then lose the batch to the
+    /// discarded sessions (decision 0078, as amended for deferred
+    /// acknowledgement).
+    receive_advance_due: bool,
+    /// The relay range `[from, to)` of the last batch handed to the caller,
+    /// saved in the state (decision 0152). A ciphertext from inside it that
+    /// will not decrypt is a redelivered duplicate; any other is reported in
+    /// `undecryptable`. Empty (0, 0) when nothing is known, so every failure
+    /// is reported.
+    handed: (u64, u64),
+    /// The batch last handed to the caller, until the caller asks again (its
+    /// statement that the batch is stored). Saved in the state, so a client
+    /// restored from a state saved meanwhile hands it over again (decision
+    /// 0153).
+    unconfirmed: Vec<Received>,
+    /// Where the app saves the state, if it gave one (decision 0153).
+    state_sink: Option<Arc<dyn StateSink>>,
+    /// A batch was handed over since the last save: the next poll saves
+    /// through the sink before it acknowledges the batch.
+    save_due: bool,
+    /// Messages that arrived and could not be decrypted, not yet taken by the
+    /// caller with [`undecryptable`](Client::undecryptable). In memory only.
+    undecryptable: Vec<Undecryptable>,
+    /// Messages this client has decrypted but not yet handed to the caller.
+    /// Decrypting consumes the message key, so a ciphertext the relay
+    /// redelivers after a failed acknowledgement can never decrypt again: the
+    /// plaintext from the first decrypt is the only copy. It is held here,
+    /// across a failed acknowledgement and the reconnect that follows, until a
+    /// poll returns it. Held in memory only: it does not survive the process.
+    undelivered: Vec<Received>,
 }
 
-impl<P: CryptoProvider> Client<P> {
+impl<P: CryptoProvider> Engine<P> {
     /// Generate a fresh identity, publish it to the directory, and
     /// authenticate to the relay — leaving a client ready to send and
     /// receive. This is first-run enrolment: the identity is new every call,
@@ -3884,8 +1987,8 @@ impl<P: CryptoProvider> Client<P> {
     /// Reconnect under a previously saved identity (from
     /// [`export_identity`](Client::export_identity)): the client presents the
     /// same identity key, so the directory refreshes the existing binding
-    /// rather than rejecting a new key for the address, and peers see no
-    /// key-fingerprint change. The session and prekey store starts empty —
+    /// rather than rejecting a new key for the address, and peers keep the
+    /// same identity key for it. The session and prekey store starts empty —
     /// prekeys are re-published and peer sessions re-establish on next use.
     pub async fn connect_with_identity(config: &Config, identity: &[u8]) -> Result<Self> {
         let party = P::from_identity(&config.user, config.device, identity).map_err(crypto)?;
@@ -3910,6 +2013,9 @@ impl<P: CryptoProvider> Client<P> {
             .await?;
         client.restore = RestoreOutcome::Resumed;
         client.state_generation = split.generation;
+        client.handed = split.handed.unwrap_or_default();
+        client.undelivered = split.inbox.clone();
+        client.delivery = split.delivery.clone();
         // Anchor A (0078) is deliberately NOT auto-invoked here. Its detection
         // is defeatable by a file-rewriter, so this unsealed default path
         // makes no rollback claim and adds no exposure; `checkpoint` is public
@@ -3939,6 +2045,9 @@ impl<P: CryptoProvider> Client<P> {
             .await?;
         client.restore = RestoreOutcome::Resumed;
         client.state_generation = split.generation;
+        client.handed = split.handed.unwrap_or_default();
+        client.undelivered = split.inbox.clone();
+        client.delivery = split.delivery.clone();
         // Anchor A (0078) is deliberately NOT auto-invoked here. Its detection
         // is defeatable by a file-rewriter, so this unsealed default path
         // makes no rollback claim and adds no exposure; `checkpoint` is public
@@ -3962,46 +2071,32 @@ impl<P: CryptoProvider> Client<P> {
     /// file-rewriter forged (old sessions, high generation) has no matching
     /// authenticator and is **refused** here rather than resumed, which is the
     /// forged-generation gap closed. Second, because the generation that survives that check
-    /// is authenticated, presenting it to the directory (`checkpoint`) is a real
-    /// freshness control: a genuine *older* sealed state — a legitimate backup
-    /// restore, or an attacker replaying an untouched old file — authenticates
-    /// but is caught as a rollback, and its sessions are discarded (decision 3).
+    /// is authenticated, presenting it to the directory is a real freshness
+    /// control: a genuine *older* sealed state — a legitimate backup restore,
+    /// or an untouched old file — authenticates but is caught as older.
     ///
-    /// A directory that is unreachable does not fail the connect: the client
-    /// resumes optimistically and the witness runs on the next reachable
-    /// checkpoint (decision 3a).
+    /// **Order (decision 0078, 3b).** The counter verdict and the directory's
+    /// witness are both reached before anything is registered or deposited. A
+    /// state found older keeps its identity and nothing else: its sessions and
+    /// its prekey store are not taken, a new store is published and the
+    /// directory's one-time pool is replaced, and the outcome is
+    /// [`RestoreOutcome::SessionsDiscarded`] — save a new state then. A
+    /// directory that cannot be reached fails the restore; it was needed to
+    /// connect anyway. If the directory gives no verdict (the device is not
+    /// registered there, or the possession check fails), the restored store is published and the witness
+    /// runs again afterwards, as a later verdict.
+    ///
+    /// This form dials without TLS, so the directory's answer is not
+    /// authenticated on the way (it can be hidden or forged) and only the
+    /// counter verdict is local; use
+    /// [`connect_with_state_sealed_tls`](Client::connect_with_state_sealed_tls)
+    /// where the network is not trusted.
     pub async fn connect_with_state_sealed(
         config: &Config,
         state: &[u8],
         store: Arc<dyn SecureStore + Send + Sync>,
     ) -> Result<Self> {
-        let opened = open_sealed(&*store, state)?;
-        opened.expect_address(&DeviceAddr::new(
-            config.user.clone(),
-            u32::from(config.device),
-        ))?;
-        let split = split_state(&opened.body)?;
-        let mut party =
-            P::from_identity(&config.user, config.device, split.identity).map_err(crypto)?;
-        restore_prekeys_into(&mut party, &split)?;
-        let mut client = Self::connect_with_party(config, party, &Dialer::tcp(None)).await?;
-        client
-            .restore_sessions(split.provider, split.sessions)
-            .await?;
-        client.restore = RestoreOutcome::Resumed;
-        client.state_generation = opened.generation;
-        // Hold the store for the restored client's life: per-send commits are on
-        // from here, so a future rollback is caught at send granularity.
-        client.attach_secure_store(store)?;
-        // Same-generation / per-send rollback caught locally by the counter,
-        // independently of (and before) the directory witness. `checkpoint` then
-        // discards on a coarse rollback; a network error resumes optimistically
-        // (3a), so it is swallowed.
-        if opened.stale {
-            client.discard_sessions();
-        }
-        let _ = client.checkpoint().await;
-        Ok(client)
+        Self::restore_sealed(config, state, store, &Dialer::tcp(None)).await
     }
 
     /// Like [`connect_with_state_sealed`](Client::connect_with_state_sealed),
@@ -4013,39 +2108,96 @@ impl<P: CryptoProvider> Client<P> {
         state: &[u8],
         store: Arc<dyn SecureStore + Send + Sync>,
     ) -> Result<Self> {
+        Self::restore_sealed(config, state, store, &Dialer::tcp(Some((server_name, tls)))).await
+    }
+
+    /// The sealed connect-path restore, in decision 0078 3b's order: open the
+    /// seal (counter verdict), dial the directory and witness first (directory
+    /// verdict), and only then publish.
+    async fn restore_sealed(
+        config: &Config,
+        state: &[u8],
+        store: Arc<dyn SecureStore + Send + Sync>,
+        dialer: &Dialer,
+    ) -> Result<Self> {
         let opened = open_sealed(&*store, state)?;
-        opened.expect_address(&DeviceAddr::new(
-            config.user.clone(),
-            u32::from(config.device),
-        ))?;
-        let split = split_state(&opened.body)?;
+        let me = DeviceAddr::new(config.user.clone(), u32::from(config.device));
+        opened.expect_address(&me)?;
+        let mut split = split_state(&opened.body)?;
+        split.handed = opened.handed;
+        split.inbox = opened.inbox.clone();
+        split.delivery = opened.delivery.clone();
         let mut party =
             P::from_identity(&config.user, config.device, split.identity).map_err(crypto)?;
-        restore_prekeys_into(&mut party, &split)?;
-        let mut client =
-            Self::connect_with_party(config, party, &Dialer::tcp(Some((server_name, tls)))).await?;
-        client
-            .restore_sessions(split.provider, split.sessions)
-            .await?;
-        client.restore = RestoreOutcome::Resumed;
-        client.state_generation = opened.generation;
-        // Hold the store for the restored client's life (per-send commits on),
-        // then act on any rollback the counter caught, before the witness.
-        client.attach_secure_store(store)?;
-        if opened.stale {
-            client.discard_sessions();
+        let mut legacy = false;
+        let mut directory = dialer.directory(config.directory).await?;
+        let verdict = witness_generation(
+            &party,
+            &me,
+            opened.generation,
+            &mut directory,
+            dialer,
+            config.directory,
+            &mut legacy,
+        )
+        .await?;
+        let older = opened.stale || verdict.rolled_back().is_some();
+        if !older {
+            restore_prekeys_into(&mut party, &split)?;
         }
-        let _ = client.checkpoint().await;
+        // Not older: the restored store is used as before. Older: the
+        // party holds no store, so this publishes a new one and replaces the
+        // directory's pool with it.
+        let mut client = Self::connect_on(config, party, dialer, directory).await?;
+        client.legacy_witness = legacy;
+        client
+            .adopt_restore(older, &verdict, opened.generation, &split)
+            .await?;
+        // Hold the store for the restored client's life: per-send commits are on
+        // from here, so a future rollback is caught at send granularity.
+        client.attach_secure_store(store)?;
+        if matches!(verdict, Witnessed::NoVerdict(_)) {
+            // No verdict before registering: witness again now. An older
+            // answer here is handled as a later one (`checkpoint`).
+            let _ = client.checkpoint().await;
+        }
         Ok(client)
+    }
+
+    /// Finish a restore once the verdicts are in: resume the sessions of a
+    /// state that is not older, or record the outcome and adopt a generation
+    /// the directory accepts for one that is.
+    async fn adopt_restore(
+        &mut self,
+        older: bool,
+        verdict: &Witnessed,
+        generation: u64,
+        split: &SplitState<'_>,
+    ) -> Result<()> {
+        self.handed = split.handed.unwrap_or_default();
+        self.undelivered = split.inbox.clone();
+        self.delivery = split.delivery.clone();
+        if older {
+            self.restore = RestoreOutcome::SessionsDiscarded;
+            self.state_generation = verdict
+                .rolled_back()
+                .map_or(generation, |highest| highest.max(generation));
+        } else {
+            self.restore_sessions(split.provider, split.sessions)
+                .await?;
+            self.restore = RestoreOutcome::Resumed;
+            self.state_generation = generation;
+        }
+        Ok(())
     }
 
     /// Restore serialized sessions into the party's store and rebuild this
     /// client's record of who it has an open session with.
     ///
-    /// Sessions tagged with a different provider are dropped rather than
-    /// restored. A session is bound to the provider that established it, so
-    /// such a session cannot be carried across, and anything that appeared to
-    /// would be a bug worth more than the convenience. The conversation re-establishes
+    /// Sessions established under a different provider are dropped rather than
+    /// restored. The two providers derive keys under different labels, so such
+    /// a session cannot be carried across, and anything that appeared to would
+    /// be a bug worth more than the convenience. The conversation re-establishes
     /// on the next send, which is what a peer reinstalling already does.
     async fn restore_sessions(&mut self, provider: SessionProvider, sessions: &[u8]) -> Result<()> {
         if provider != SessionProvider::of::<P>() {
@@ -4061,33 +2213,55 @@ impl<P: CryptoProvider> Client<P> {
     /// Offer the directory a batch of one-time bundles, best-effort.
     ///
     /// See the call site for why a failure here is not a connection failure.
-    async fn deposit_prekeys(party: &mut P, directory: &mut DirConnection, me: &DeviceAddr) {
+    ///
+    /// Returns whether the pool now holds this batch (`true` also when the
+    /// provider has no one-time prekeys to offer).
+    async fn deposit_prekeys(
+        party: &mut P,
+        directory: &mut DirConnection,
+        me: &DeviceAddr,
+    ) -> bool {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let Ok(batch) = party.publish_one_time_batch(&mut rng).await else {
-            return;
+            return false;
         };
         if batch.is_empty() {
-            return;
+            return true;
         }
         let identity = party.identity_key();
-        let _ = directory
-            .deposit_prekeys(me, identity, batch, |ch| {
-                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
-            })
-            .await;
+        matches!(
+            directory
+                .deposit_prekeys(me, identity, batch, |ch| {
+                    party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+                })
+                .await,
+            Ok(DirResponse::Deposited(_))
+        )
     }
 
     /// Publish `party`'s bundle to the directory and authenticate it to the
     /// relay. Shared by [`connect`](Client::connect) (fresh identity) and
     /// [`connect_with_identity`](Client::connect_with_identity) (saved one).
-    async fn connect_with_party(config: &Config, mut party: P, dialer: &Dialer) -> Result<Self> {
+    async fn connect_with_party(config: &Config, party: P, dialer: &Dialer) -> Result<Self> {
+        let directory = dialer.directory(config.directory).await?;
+        Self::connect_on(config, party, dialer, directory).await
+    }
+
+    /// [`connect_with_party`](Client::connect_with_party) on a directory
+    /// connection the caller already dialed (a sealed restore witnesses on it
+    /// first).
+    async fn connect_on(
+        config: &Config,
+        mut party: P,
+        dialer: &Dialer,
+        mut directory: DirConnection,
+    ) -> Result<Self> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let me = DeviceAddr::new(config.user.clone(), u32::from(config.device));
 
         // Publish identity + prekey bundle to the directory.
         let bundle_bytes = party.publish_bundle(&mut rng).await.map_err(crypto)?;
         let identity = party.identity_key();
-        let mut directory = dialer.directory(config.directory).await?;
         let outcome = directory
             .register(&me, identity, bundle_bytes, |ch| {
                 party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
@@ -4110,7 +2284,7 @@ impl<P: CryptoProvider> Client<P> {
         // that is not available, which is the wrong way round. A provider
         // with no one-time prekeys returns an empty batch and skips the round
         // trip entirely.
-        Self::deposit_prekeys(&mut party, &mut directory, &me).await;
+        let _ = Self::deposit_prekeys(&mut party, &mut directory, &me).await;
 
         // Authenticate to the relay; it verifies against the directory.
         let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
@@ -4129,11 +2303,27 @@ impl<P: CryptoProvider> Client<P> {
             secure_store: None,
             restore: RestoreOutcome::Fresh,
             counter_seen: std::sync::atomic::AtomicU64::new(0),
+            undelivered: Vec::new(),
             endpoints: Dialed {
                 directory: config.directory,
                 relay: config.relay,
                 dialer: dialer.clone(),
             },
+            origin: Origin::Directory,
+            republish_pending: false,
+            sign_in_required: false,
+            legacy_witness: false,
+            legacy_lookup: false,
+            delivery: delivery::Delivery::default(),
+            unreadable_from: HashSet::new(),
+            host_saves: false,
+            ack_due: None,
+            receive_advance_due: false,
+            handed: (0, 0),
+            undecryptable: Vec::new(),
+            unconfirmed: Vec::new(),
+            state_sink: None,
+            save_due: false,
         })
     }
 
@@ -4168,14 +2358,31 @@ impl<P: CryptoProvider> Client<P> {
     /// private halves — store them as a secret, encrypted at rest. Supersedes
     /// [`export_identity`](Client::export_identity), which keeps only the
     /// identity.
+    ///
+    /// Messages decrypted but not yet returned by [`receive`](Client::receive)
+    /// or [`drain`](Client::drain) (held after a failed or cancelled poll) are
+    /// not in the blob, and the ratchet it records is already past them: a
+    /// state saved then, and restored after the process exits, cannot recover
+    /// them. Save after a call that returned the messages and they were stored;
+    /// the relay keeps a batch until the call after that (decision 0151).
     pub async fn export_state(&self) -> Result<Vec<u8>> {
+        self.export_plain(false).await
+    }
+
+    /// The unsealed state; `unconfirmed` says whether its inbox carries the
+    /// batch handed over and not yet confirmed (a sink's save) or not (the
+    /// app's own export, which says it has stored what it was handed).
+    async fn export_plain(&self, unconfirmed: bool) -> Result<Vec<u8>> {
         // A v3-shaped body, then the generation appended as a plaintext `u64`.
         // That plaintext tail is precisely what a file-rewriter forges,
         // which is why this path makes no rollback claim; `export_state_sealed`
         // binds the same generation inside an authenticator instead.
         let mut out = self.export_body_v3().await?;
-        out[1] = STATE_VERSION_4;
+        out[1] = STATE_VERSION_7;
         out.extend_from_slice(&self.state_generation.to_be_bytes());
+        out.extend_from_slice(&self.handed.0.to_be_bytes());
+        out.extend_from_slice(&self.handed.1.to_be_bytes());
+        put_lp(&mut out, &self.inbox(unconfirmed));
         Ok(out)
     }
 
@@ -4188,14 +2395,11 @@ impl<P: CryptoProvider> Client<P> {
     /// body under a secure-storage key). Keeping one builder means the two paths
     /// cannot drift in what they carry.
     async fn export_body_v3(&self) -> Result<Vec<u8>> {
-        // The sessions live in a set; the export must be a function of the
-        // state, so the peers go out in the order of their address (0143).
-        let mut peers: Vec<Address> = self
+        let peers: Vec<PeerAddress> = self
             .sessions
             .iter()
             .filter_map(|addr| peer_address(addr).ok())
             .collect();
-        peers.sort_by(|left, right| (&left.user, left.device).cmp(&(&right.user, right.device)));
         let identity = self.party.export_identity();
         let sessions = self.party.export_sessions(&peers).await.map_err(crypto)?;
         // Empty when `publish_bundle` was never called; the section is still
@@ -4233,12 +2437,31 @@ impl<P: CryptoProvider> Client<P> {
     /// *current* value — send and receive advance it, so it already reflects this
     /// state's ratchet position; export does not bump it. That is what makes a
     /// restore of a state older than the latest send caught, not just an older
-    /// *export* (the per-send window).
+    /// *export* (the per-send window the external review flagged).
     ///
     /// The seal authenticates but does **not** encrypt: the bytes carry secrets
     /// and must be stored encrypted at rest. What the seal adds is freshness — the
-    /// property a file-rewriting attacker exploits — not confidentiality.
+    /// property the rollback finding is about — not confidentiality.
+    ///
+    /// **Save it after every send and every receive, and keep only the latest.**
+    /// A restore of a state saved before the last send is detected as older
+    /// (the counter has moved), and then the restored sessions and prekeys are
+    /// both replaced (decision 0078, 3b): a first contact a new peer had sent
+    /// against the old prekeys does not open, and that peer has to start
+    /// again.
+    ///
+    /// Messages decrypted but not yet returned by [`receive`](Client::receive)
+    /// or [`drain`](Client::drain) (held after a failed or cancelled poll) are
+    /// not in the blob, and the ratchet it records is already past them: a
+    /// state saved then, and restored after the process exits, cannot recover
+    /// them. Save after a call that returned the messages and they were stored;
+    /// the relay keeps a batch until the call after that (decision 0151).
     pub async fn export_state_sealed(&self) -> Result<Vec<u8>> {
+        self.export_sealed(false).await
+    }
+
+    /// The sealed state; `unconfirmed` as for `export_plain`.
+    async fn export_sealed(&self, unconfirmed: bool) -> Result<Vec<u8>> {
         let store = self.secure_store.as_ref().ok_or_else(|| {
             Error::SecureStore(
                 "no secure store attached; call attach_secure_store before exporting sealed state"
@@ -4250,16 +2473,26 @@ impl<P: CryptoProvider> Client<P> {
         // already reflects this state's ratchet position. Reading, not bumping,
         // is what closes the per-send window: a restore of any state older than
         // the latest send presents a counter below the store's high-water mark.
-        let counter = store.rollback_counter().map_err(store_err)?;
+        // A receive's advance not yet bumped is bound as if it were: the state
+        // is already past that receive, and the bump follows with the next poll
+        // or send (`receive_advance_due`).
+        let counter =
+            store.rollback_counter().map_err(store_err)? + u64::from(self.receive_advance_due);
         let mut payload = Vec::new();
         put_lp(&mut payload, self.me.user.as_bytes());
         payload.extend_from_slice(&self.me.device.to_be_bytes());
         payload.extend_from_slice(&self.export_body_v3().await?);
+        // The messages it carries are encrypted, not only authenticated.
+        let inbox = encrypt_inbox(&key, &zeroize::Zeroizing::new(self.inbox(unconfirmed)));
+        payload.extend_from_slice(&inbox);
+        payload.extend_from_slice(&(inbox.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&self.handed.0.to_be_bytes());
+        payload.extend_from_slice(&self.handed.1.to_be_bytes());
         payload.extend_from_slice(&counter.to_be_bytes());
         let sealed = seal(&key, self.state_generation, &payload);
         let mut out = Vec::with_capacity(2 + sealed.len());
         out.push(STATE_TAGGED);
-        out.push(STATE_VERSION_6);
+        out.push(STATE_VERSION_8);
         out.extend_from_slice(&sealed);
         Ok(out)
     }
@@ -4269,44 +2502,119 @@ impl<P: CryptoProvider> Client<P> {
     ///
     /// The directory advances its per-device anchor and reports whether the
     /// state is current (`Fresh`) or older than one it has already witnessed
-    /// (`RolledBack`). On a rollback the sessions are discarded and the identity
-    /// kept (decision 3): the ratchets an attacker rewound are not resumed, so
-    /// they re-establish fresh on the next message and the attacker gets a
-    /// client that has forgotten the chain keys it wanted replayed.
+    /// (`RolledBack`). On a rollback (decision 3b, rule 3) the client discards
+    /// every session, including those opened since the restore, then drops
+    /// its prekey store, then adopts a generation the directory accepts, and
+    /// then republishes: a client from `connect*` registers a new bundle and
+    /// one-time pool (if registering or depositing fails, the prekeys stay
+    /// dropped and the republish is retried on `send` and `drain`, and on
+    /// `reconnect` and the next `checkpoint`, which return its error); a client from `sign_in*` must be signed in
+    /// again from a newly saved state, and refuses `send`, `drain` and
+    /// `receive` with `Error::Directory(DirResponse::RolledBack)` until then.
+    /// Messages decrypted before the verdict stay delivered.
     ///
-    /// **Opt-in, and detection-only.** This is 0078's anchor A. It is *not*
-    /// invoked automatically on any shipping path, because the generation it
-    /// presents is unauthenticated in the state file and a file-rewriter forges
-    /// it — so calling it defends only against a
-    /// legitimate backup restore or a naive whole-file replay, not against the
-    /// file-rewriting attacker, and it exposes the anchor-poisoning DoS.
-    /// A deployment that wants that limited detection calls it after connecting,
-    /// after activity, and on a schedule; the real control waits for anchor B
-    /// (an authenticated generation under a secure-storage key). Returns the
-    /// directory's verdict; a network error is surfaced, the rollback is not an
-    /// error.
+    /// **Opt-in on the unsealed paths, and detection-only there.** The
+    /// generation an unsealed state presents is unauthenticated in the state
+    /// file and a file-rewriter forges it, so calling it
+    /// defends only against a legitimate backup restore or a naive whole-file
+    /// replay, and it exposes the anchor-poisoning DoS. The sealed
+    /// restores witness by themselves. Each call dials a new directory
+    /// connection and keeps it. Returns the directory's verdict; a network
+    /// error is surfaced, the rollback is not an error.
     pub async fn checkpoint(&mut self) -> Result<DirResponse> {
-        let generation = self.state_generation;
-        // Disjoint field borrows: the witness borrows `directory`, the closure
-        // borrows `party`.
+        let mut directory = self
+            .endpoints
+            .dialer
+            .directory(self.endpoints.directory)
+            .await?;
+        let mut legacy = self.legacy_witness;
+        let verdict = witness_generation(
+            &self.party,
+            &self.me,
+            self.state_generation,
+            &mut directory,
+            &self.endpoints.dialer,
+            self.endpoints.directory,
+            &mut legacy,
+        )
+        .await;
+        self.legacy_witness = legacy;
+        let verdict = verdict?;
+        self.directory = directory;
+        match verdict {
+            Witnessed::Fresh => {
+                // A pending republish is retried; its failure is reported.
+                self.republish().await?;
+                Ok(DirResponse::Fresh)
+            }
+            Witnessed::RolledBack { highest } => {
+                self.recover_after_rollback(highest).await;
+                Ok(DirResponse::RolledBack)
+            }
+            Witnessed::NoVerdict(response) => Ok(response),
+        }
+    }
+
+    /// Decision 0078, 3b rule 3, in its order: sessions, then prekeys, then
+    /// the generation, then republishing. The removal comes before any
+    /// network step, so a failure after it leaves the prekeys dropped.
+    async fn recover_after_rollback(&mut self, highest: u64) {
+        self.discard_sessions();
+        self.party.discard_prekeys();
+        self.state_generation = self.state_generation.max(highest);
+        match self.origin {
+            Origin::Directory => {
+                self.republish_pending = true;
+                let _ = self.republish().await;
+            }
+            // The directory refuses to register an account handle outside
+            // provisioning, and that stays; a new sign-in provisions.
+            Origin::Account => self.sign_in_required = true,
+        }
+    }
+
+    /// Register a bundle from the new prekey store, which empties the
+    /// directory's pool, then deposit one-time bundles from that store. A
+    /// no-op unless a later rollback verdict left this pending.
+    async fn republish(&mut self) -> Result<()> {
+        if !self.republish_pending {
+            return Ok(());
+        }
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let bundle = self.party.publish_bundle(&mut rng).await.map_err(crypto)?;
+        let identity = self.party.identity_key();
         let party = &self.party;
-        let response = self
+        let outcome = self
             .directory
-            .witness(&self.me, generation, |ch| {
+            .register(&self.me, identity, bundle, |ch| {
                 party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
             })
             .await?;
-        if matches!(response, DirResponse::RolledBack) {
-            self.discard_sessions();
+        if !matches!(outcome, DirResponse::Registered | DirResponse::Refreshed) {
+            return Err(Error::Directory(outcome));
         }
-        Ok(response)
+        // Until the pool holds a batch from the new store the multi-use bundle
+        // is served; a failed deposit keeps this pending, and the retry
+        // registers again (which empties the pool) and deposits again.
+        if !Self::deposit_prekeys(&mut self.party, &mut self.directory, &self.me).await {
+            return Err(Error::Protocol("the one-time prekeys were not deposited"));
+        }
+        self.republish_pending = false;
+        Ok(())
+    }
+
+    /// Refuse traffic on an account client that must sign in again
+    /// (decision 0078, 3b rule 3).
+    fn ensure_signed_in(&self) -> Result<()> {
+        if self.sign_in_required {
+            return Err(Error::Directory(DirResponse::RolledBack));
+        }
+        Ok(())
     }
 
     /// Discard every session while keeping the identity — decision 0078's
-    /// decision 3. The single action taken on a detected rollback, whether the
-    /// directory witness ([`checkpoint`](Client::checkpoint)) caught a coarse
-    /// cross-generation one or the secure-storage counter caught a
-    /// same-generation one on a sealed restore.
+    /// decision 3. Taken on every detected rollback; a later verdict also
+    /// drops the prekey store (`recover_after_rollback`).
     fn discard_sessions(&mut self) {
         self.party.clear_sessions();
         self.sessions.clear();
@@ -4320,10 +2628,11 @@ impl<P: CryptoProvider> Client<P> {
         self.restore
     }
 
-    /// Turn on **per-send rollback protection** (decision 0078, closing the
+    /// Turn on **per-send rollback protection** (decision 0078, closing the external review's
     /// per-send window): hold `store` for the client's life so every send and
-    /// every ratchet-advancing receive commits the freshness counter to it, and
-    /// a sealed export binds that counter's current value.
+    /// every ratchet-advancing receive commits the freshness counter to it (a
+    /// receive's with the next poll or send, decision 0151), and a sealed
+    /// export binds that counter's current value.
     ///
     /// Call this once, before sending, on a freshly [`connect`](Client::connect)ed
     /// or [`sign_in`](Client::sign_in)ed client; a sealed restore
@@ -4355,11 +2664,26 @@ impl<P: CryptoProvider> Client<P> {
     /// the fine-grained freshness marker that closes the per-send window a
     /// per-export counter left open.
     ///
-    /// **Fails the operation on a secure-storage error, deliberately.** If the
-    /// advance cannot be recorded, a later restore could not tell that the
-    /// ratchet had moved, so the safe choice is to refuse the send/receive rather
-    /// than proceed with an un-recorded advance. A client that cannot tolerate
-    /// that dependency should not attach a store (and gets no rollback claim).
+    /// **On send, a secure-storage error fails the operation, deliberately.**
+    /// If the advance cannot be recorded, a later restore could not tell that
+    /// the ratchet had moved, so the safe choice is to refuse the send rather
+    /// than proceed with an un-recorded advance.
+    ///
+    /// **On receive, the error is ignored.** The receive's commit is made with
+    /// the next poll or send (decision 0151), after the messages were handed
+    /// over, so refusing could not return them; it is best-effort. An
+    /// un-recorded receive leaves a receive-side replay window after a restore,
+    /// as does the wait for the next poll or send itself. A client that cannot tolerate
+    /// the send-side dependency should not attach a store (and gets no rollback
+    /// claim).
+    /// Bump the counter for a receive's advance still owed, best-effort as
+    /// every receive commit is: the messages were already handed over.
+    fn settle_receive_advance(&mut self) {
+        if std::mem::take(&mut self.receive_advance_due) {
+            let _ = self.commit_ratchet_advance();
+        }
+    }
+
     fn commit_ratchet_advance(&self) -> Result<()> {
         if let Some(store) = &self.secure_store {
             let advanced = store.bump_rollback_counter().map_err(store_err)?;
@@ -4392,7 +2716,18 @@ impl<P: CryptoProvider> Client<P> {
     /// [`receive`](Client::receive) call this themselves (with bounded
     /// backoff) when they find the connection gone; it is public for a caller
     /// that wants to reconnect eagerly.
+    ///
+    /// After a later rollback verdict whose republish did not complete
+    /// (decision 0078, 3b rule 3), this also retries the republish, and its
+    /// failure is this call's error; the connections are re-established
+    /// either way.
     pub async fn reconnect(&mut self) -> Result<()> {
+        self.redial().await?;
+        self.republish().await
+    }
+
+    /// Re-establish both connections, nothing else.
+    async fn redial(&mut self) -> Result<()> {
         let dialer = &self.endpoints.dialer;
         let directory = dialer.directory(self.endpoints.directory).await?;
         let party = &self.party;
@@ -4408,9 +2743,19 @@ impl<P: CryptoProvider> Client<P> {
     /// [`reconnect`](Client::reconnect) with bounded patience: an immediate
     /// attempt, then 1s/2s/4s/8s backoff — enough to ride out a server
     /// restart, bounded so a dead server surfaces as an error, not a hang.
+    /// Traffic waits on the connections only; a pending republish is retried
+    /// after them, best-effort (`reconnect` and `checkpoint` report it).
     async fn reconnect_with_patience(&mut self) -> Result<()> {
+        let outcome = self.redial_with_patience().await;
+        if outcome.is_ok() {
+            let _ = self.republish().await;
+        }
+        outcome
+    }
+
+    async fn redial_with_patience(&mut self) -> Result<()> {
         let mut delay = std::time::Duration::from_secs(1);
-        let mut outcome = self.reconnect().await;
+        let mut outcome = self.redial().await;
         for _ in 0..4 {
             if outcome.is_ok() {
                 break;
@@ -4420,9 +2765,121 @@ impl<P: CryptoProvider> Client<P> {
             let jitter: u8 = rand::Rng::random(&mut rand::rngs::OsRng.unwrap_err());
             sleep(delay.mul_f64(0.5 + f64::from(jitter) / 255.0)).await;
             delay *= 2;
-            outcome = self.reconnect().await;
+            outcome = self.redial().await;
         }
         outcome
+    }
+
+    /// Look `to` up as this client, so a tenant's directory answers it
+    /// (`LookupAs`, within this client's tenant only). A directory that
+    /// predates `LookupAs` closes the connection: the client dials again and
+    /// uses plain `Lookup`, and goes back to `LookupAs` once a `Lookup` is
+    /// answered `Unauthorized`, which only a newer directory does. So an end
+    /// of stream from the network, mistaken for an older directory, costs one
+    /// extra round trip and never a contact reported missing.
+    async fn lookup_peer(&mut self, to: &DeviceAddr) -> Result<DirResponse> {
+        for _ in 0..2 {
+            if !self.legacy_lookup {
+                let party = &self.party;
+                let sign =
+                    |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
+                match self.directory.lookup_as(to, &self.me, sign).await {
+                    Ok(response) => return Ok(response),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        self.legacy_lookup = true;
+                        let dialer = &self.endpoints.dialer;
+                        self.directory = dialer.directory(self.endpoints.directory).await?;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            match self.directory.lookup(to).await? {
+                DirResponse::Unauthorized => self.legacy_lookup = false,
+                other => return Ok(other),
+            }
+        }
+        Err(Error::Protocol("the directory refused both lookups"))
+    }
+
+    /// Send the receipts owed, each peer's ids in one framed receipt, saved
+    /// like any send before it goes out. A refusal drops it: the sender
+    /// resends, and the receipt is owed again.
+    async fn send_receipts(&mut self) -> Result<()> {
+        let sink = self.state_sink.clone();
+        self.send_receipts_with(sink.map(|sink| {
+            move |state: Vec<u8>| {
+                let sink = sink.clone();
+                async move { sink.save(&state).map_err(Error::StateSink) }
+            }
+        }))
+        .await
+    }
+
+    /// Leave receipts to [`send_receipts_saving`](Self::send_receipts_saving):
+    /// for a host that saves the state itself.
+    #[doc(hidden)]
+    pub fn host_saves(&mut self) {
+        self.host_saves = true;
+    }
+
+    /// Send the receipts owed, each after `save` has the state past it: the
+    /// host's half of [`host_saves`](Self::host_saves). Call it where the
+    /// poll would, at the start of the next receive.
+    #[doc(hidden)]
+    pub async fn send_receipts_saving<F, Fut>(&mut self, save: F) -> Result<()>
+    where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.send_receipts_with(Some(save)).await
+    }
+
+    async fn send_receipts_with<F, Fut>(&mut self, save: Option<F>) -> Result<()>
+    where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        for (to, ids) in self.delivery.take_receipts() {
+            let receipt = delivery::receipt(&ids);
+            let once = save.as_ref().map(|save| move |state: Vec<u8>| save(state));
+            match self.send_inner(&to, &receipt, false, once).await {
+                Err(Error::Io(e)) => return Err(Error::Io(e)),
+                Err(Error::StateSink(e)) => return Err(Error::StateSink(e)),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Resend what is due from the outbox: the same ciphertext, so the
+    /// ratchet does not advance and the relay stores a copy still waiting
+    /// once (decision 0155). One the relay refuses outright is dropped.
+    async fn resend_due(&mut self) -> Result<()> {
+        for (to, ciphertext) in self.delivery.due() {
+            let request = encode_request(&Request::Send {
+                to: to.clone(),
+                envelope: Envelope {
+                    kind: Kind::Dm,
+                    payload: ciphertext.clone(),
+                },
+            });
+            let answer = decode_response(&self.relay.request(&request).await?);
+            if matches!(
+                answer,
+                Some(Response::TooLarge | Response::UnknownRecipient)
+            ) {
+                self.delivery
+                    .outbox
+                    .retain(|p| !(p.to == to && p.ciphertext == ciphertext));
+            }
+        }
+        Ok(())
+    }
+
+    /// Messages sent and not yet confirmed. Each is resent with later polls,
+    /// and kept in the saved state until its receipt arrives.
+    pub fn unconfirmed_sends(&self) -> usize {
+        self.delivery.unconfirmed()
     }
 
     /// Fetch and decode `to`'s published prekey bundle from the directory.
@@ -4432,11 +2889,11 @@ impl<P: CryptoProvider> Client<P> {
     /// so decoding it here would mean naming a provider's type to hand it
     /// straight back. Whether the bytes are a bundle at all is the provider's
     /// question, and it answers it in `establish_session`.
-    async fn fetch_bundle(&mut self, to: &DeviceAddr) -> Result<(Vec<u8>, Vec<u8>)> {
-        let DirResponse::Found { identity, bundle } = self.directory.lookup(to).await? else {
+    async fn fetch_bundle(&mut self, to: &DeviceAddr) -> Result<Vec<u8>> {
+        let DirResponse::Found { bundle, .. } = self.lookup_peer(to).await? else {
             return Err(Error::Relay(RelayRefusal::UnknownRecipient));
         };
-        Ok((identity, bundle))
+        Ok(bundle)
     }
 
     /// Encrypt and send `message` to `to`, opening a session (via a
@@ -4448,29 +2905,55 @@ impl<P: CryptoProvider> Client<P> {
     /// rare case where the first attempt landed before the connection
     /// died, the duplicate is dropped by the recipient (a replayed
     /// ciphertext cannot decrypt twice).
+    ///
+    /// The message carries an id inside the encryption and is kept until
+    /// the recipient's receipt arrives (decision 0156): resent with later
+    /// polls, and after a restore. A network failure after it is kept
+    /// returns `Ok`, since it will be resent; do not send it again.
+    /// [`unconfirmed_sends`](Client::unconfirmed_sends) counts what waits.
     pub async fn send(&mut self, to: &DeviceAddr, message: &[u8]) -> Result<()> {
-        self.send_as(to, message, Kind::Dm).await
+        let sink = self.state_sink.clone();
+        self.send_inner(
+            to,
+            message,
+            true,
+            sink.map(|sink| {
+                move |state: Vec<u8>| async move { sink.save(&state).map_err(Error::StateSink) }
+            }),
+        )
+        .await
     }
 
-    /// Shared encrypted dispatch path. Group coordination reaches this only
-    /// after it has durably committed a canonical group handoff; direct send
-    /// keeps the existing `Dm` envelope class.
-    async fn send_as(&mut self, to: &DeviceAddr, message: &[u8], kind: Kind) -> Result<()> {
-        let prepared = self.prepare_send_as(to, message, kind).await?;
-        self.dispatch_prepared_send(&prepared).await
-    }
-
-    /// Everything of a send up to the wire: establishes a session on first
-    /// contact, encrypts once and records the ratchet advance with the secure
-    /// store. The returned bytes are what a retry sends again. A coordinator
-    /// that owns the pairwise state exports it and commits it between this and
-    /// [`dispatch_prepared_send`](Client::dispatch_prepared_send) (0132).
-    async fn prepare_send_as(
+    /// [`send`](Client::send), saving through `save` where a sink is called
+    /// (decision 0153). For a head whose sink is asynchronous (the
+    /// TypeScript head); an app sets a [`StateSink`] instead.
+    #[doc(hidden)]
+    pub async fn send_saving<F, Fut>(
         &mut self,
         to: &DeviceAddr,
         message: &[u8],
-        kind: Kind,
-    ) -> Result<PreparedSend> {
+        save: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.send_inner(to, message, true, Some(save)).await
+    }
+
+    /// `frame`: whether `message` is the app's, framed for a peer that
+    /// understands it. A receipt is already framed and passes `false`.
+    async fn send_inner<F, Fut>(
+        &mut self,
+        to: &DeviceAddr,
+        message: &[u8],
+        frame: bool,
+        save: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         // Before any ratchet step or store commit: a message the relay would
         // refuse is the caller's mistake, and costs nothing here.
         if message.len() > MAX_MESSAGE_BYTES {
@@ -4478,10 +2961,12 @@ impl<P: CryptoProvider> Client<P> {
                 "message exceeds the relay's per-message size limit",
             ));
         }
+        self.ensure_signed_in()?;
+        let _ = self.republish().await;
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let peer = peer_address(to)?;
         if !self.sessions.contains(to) {
-            let (peer_identity, peer_bundle) = match self.fetch_bundle(to).await {
+            let peer_bundle = match self.fetch_bundle(to).await {
                 Err(Error::Io(_)) => {
                     self.reconnect_with_patience().await?;
                     self.fetch_bundle(to).await?
@@ -4489,119 +2974,80 @@ impl<P: CryptoProvider> Client<P> {
                 other => other?,
             };
             self.party
-                .establish_session_for(&peer, &peer_bundle, &peer_identity, &mut rng)
+                .establish_session(&peer, &peer_bundle, &mut rng)
                 .await
-                .map_err(crypto)?;
+                .map_err(|e| match P::classify(&e) {
+                    Failure::UnexpectedIdentity => Error::UnexpectedIdentity(to.clone()),
+                    _ => crypto(e),
+                })?;
             if self.sessions.insert(to.clone()) {
                 // A new session is a session-affecting event (0078, decision 2).
-                self.state_generation += 1;
+                self.state_generation = self.state_generation.saturating_add(1);
             }
         }
+        let frame_id: Option<delivery::MsgId> = frame.then(|| {
+            let mut id = [0u8; 16];
+            rng.try_fill_bytes(&mut id)
+                .expect("the operating system's random source");
+            id
+        });
+        let plaintext = match &frame_id {
+            Some(id) => delivery::message(id, message),
+            None => message.to_vec(),
+        };
         let framed = self
             .party
-            .encrypt(&peer, message, &mut rng)
+            .encrypt(&peer, &plaintext, &mut rng)
             .await
             .map_err(crypto)?;
+        // Kept before it is saved or sent, so a save holds it and a failure
+        // from here on leaves it to be resent (decision 0156).
+        if let Some(id) = frame_id {
+            self.delivery.keep(to.clone(), id, framed.clone());
+        }
         // The sending ratchet advanced; record it in secure storage before the
         // message goes out, so a restore of any state older than this send is
         // caught (the per-send window). No-op unless a store is attached.
+        // A receive's advance still owed is recorded first, so the state saved
+        // after that receive is older than this send too.
+        self.settle_receive_advance();
         self.commit_ratchet_advance()?;
-        Ok(PreparedSend::new(encode_request(&Request::Send {
+        // The app's save, when it gave a sink: the state past this message is
+        // durable before the message can be seen (decision 0153). A failure
+        // sends nothing.
+        if let Some(save) = save {
+            let state = self.state_for_sink().await?;
+            save(state).await?;
+            self.saved();
+        }
+        let request = encode_request(&Request::Send {
             to: to.clone(),
             envelope: Envelope {
-                kind,
+                kind: Kind::Dm,
                 payload: framed,
             },
-        })))
-    }
-
-    /// Encrypts one canonical group context exactly once for its bound
-    /// recipient, then exports the advanced client state for the group
-    /// operation snapshot. It deliberately does not dispatch: the caller must
-    /// commit its `TCGP` record before it can reserve a handoff.
-    pub(crate) async fn prepare_group_ciphertext(
-        &mut self,
-        to: &DeviceAddr,
-        expected_identity: &[u8],
-        context: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        if context.len() > MAX_MESSAGE_BYTES {
-            return Err(Error::InvalidArgument(
-                "group context exceeds the relay's per-message size limit",
-            ));
-        }
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let peer = peer_address(to)?;
-        if !self.sessions.contains(to) {
-            let (peer_identity, peer_bundle) = match self.fetch_bundle(to).await {
-                Err(Error::Io(_)) => {
-                    self.reconnect_with_patience().await?;
-                    self.fetch_bundle(to).await?
-                }
-                other => other?,
-            };
-            if peer_identity != expected_identity {
-                return Err(Error::Crypto(
-                    "directory identity did not match the group recipient".into(),
-                ));
-            }
-            self.party
-                .establish_session_for(&peer, &peer_bundle, expected_identity, &mut rng)
-                .await
-                .map_err(crypto)?;
-            if self.sessions.insert(to.clone()) {
-                self.state_generation += 1;
-            }
-        }
-        let operation = self
-            .party
-            .encrypt_with_outcome(&peer, context, &mut rng)
-            .await;
-        if operation.authenticated_peer.as_deref() != Some(expected_identity) {
-            return Err(Error::Crypto(
-                "provider identity did not match the group recipient".into(),
-            ));
-        }
-        let ciphertext = operation.result.map_err(crypto)?;
-        self.commit_ratchet_advance()?;
-        let provider_state = self.export_state().await?;
-        Ok((ciphertext, provider_state))
-    }
-
-    /// Dispatches only ciphertext that a group operation already committed and
-    /// reserved. It cannot re-enter pairwise encryption or change the bytes
-    /// selected for a retry.
-    pub(crate) async fn dispatch_group_ciphertext(
-        &mut self,
-        to: &DeviceAddr,
-        ciphertext: &[u8],
-    ) -> Result<()> {
-        if ciphertext.len() > MAX_MESSAGE_BYTES {
-            return Err(Error::InvalidArgument(
-                "group ciphertext exceeds the relay's per-message size limit",
-            ));
-        }
-        let prepared = PreparedSend::new(encode_request(&Request::Send {
-            to: to.clone(),
-            envelope: Envelope {
-                kind: Kind::Group,
-                payload: ciphertext.to_vec(),
+        });
+        let sent = match self.relay.request(&request).await {
+            Err(_) => match self.reconnect_with_patience().await {
+                Ok(()) => self.relay.request(&request).await.map_err(Error::from),
+                Err(e) => Err(e),
             },
-        }));
-        self.dispatch_prepared_send(&prepared).await
-    }
-
-    /// Dispatch one exact prepared request. The reconnect retry uses the same
-    /// bytes, so it cannot re-enter encryption or ratchet advancement.
-    async fn dispatch_prepared_send(&mut self, prepared: &PreparedSend) -> Result<()> {
-        let resp = match self.relay.request(prepared.request()).await {
-            Err(_) => {
-                self.reconnect_with_patience().await?;
-                self.relay.request(prepared.request()).await?
-            }
-            Ok(resp) => resp,
+            Ok(resp) => Ok(resp),
         };
-        match decode_response(&resp) {
+        let resp = match sent {
+            Ok(resp) => resp,
+            // Kept in the outbox, and resent until the peer confirms it.
+            Err(Error::Io(_)) if frame_id.is_some() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let answer = decode_response(&resp);
+        // Refused outright: never queued, so not kept either.
+        if let Some(id) = &frame_id
+            && !matches!(answer, Some(Response::Ok))
+        {
+            self.delivery.forget(to, id);
+        }
+        match answer {
             Some(Response::Ok) => Ok(()),
             // Permanent: the message is over the relay's per-message size limit
             // Distinct from backpressure so a caller does not retry it.
@@ -4613,9 +3059,11 @@ impl<P: CryptoProvider> Client<P> {
         }
     }
 
-    /// Wait for the next non-empty batch of mail, decrypting and
-    /// acknowledging every pending message and returning each with its
-    /// sender. Because the relay attributes messages, this works even for a
+    /// Wait for the next non-empty batch of mail, decrypting every pending
+    /// message and returning each with its sender. The batch is acknowledged
+    /// to the relay with the next call, not this one (decision 0151): store
+    /// the messages and save the state before calling again. An app that dies
+    /// first, restored from its last save, is handed the batch again. Because the relay attributes messages, this works even for a
     /// first-contact message from a peer this client has never talked to.
     ///
     /// The relay is polled *before* waiting, so everything queued while this
@@ -4624,10 +3072,19 @@ impl<P: CryptoProvider> Client<P> {
     /// is found dead, a bounded reconnect (immediate, then 1s/2s/4s/8s) runs
     /// before giving up.
     ///
-    /// A message that cannot be decrypted — a replayed ciphertext, a corrupt
-    /// envelope — is acknowledged past and dropped rather than returned:
-    /// retrying it can never succeed, and refusing to advance would wedge
-    /// the queue behind one poison message forever.
+    /// A message that cannot be decrypted is acknowledged past rather than
+    /// returned: retrying it can never succeed, and refusing to advance would
+    /// wedge the queue behind one poison message forever. It is reported in
+    /// [`undecryptable`](Client::undecryptable), unless it is a copy of one
+    /// this state already decrypted, handed over again (decision 0152).
+    ///
+    /// Decrypted messages a failed or cancelled call did not return are held
+    /// by the client, in memory only, and the next successful call returns
+    /// them first, oldest first. Cancelling while a poll's request is being
+    /// written ends the connection, and the next call reconnects; cancelling
+    /// once it has been written leaves the connection in step. After a later
+    /// rollback verdict on an account client, the next call returns any held
+    /// messages once and the calls after it refuse until a new sign-in.
     pub async fn receive(&mut self) -> Result<Vec<Received>> {
         loop {
             let batch = self.drain().await?;
@@ -4643,12 +3100,78 @@ impl<P: CryptoProvider> Client<P> {
         }
     }
 
+    /// Save this client's state through `sink` from now on, at the moments it
+    /// must be durable (decision 0153; see [`StateSink`]). Saves once now: an
+    /// error leaves the sink unset. Opt-in: without a sink, saving is the
+    /// app's, as before.
+    pub async fn set_state_sink(&mut self, sink: Arc<dyn StateSink>) -> Result<()> {
+        let state = self.state_for_sink().await?;
+        sink.save(&state).map_err(Error::StateSink)?;
+        self.state_sink = Some(sink);
+        self.saved();
+        Ok(())
+    }
+
+    /// The bytes a sink saves: the sealed state when a secure store is
+    /// attached, otherwise the plain one.
+    #[doc(hidden)]
+    pub async fn state_for_sink(&self) -> Result<Vec<u8>> {
+        if self.secure_store.is_some() {
+            self.export_sealed(true).await
+        } else {
+            self.export_plain(true).await
+        }
+    }
+
+    /// Whether a batch was handed over since the state was last saved: a head
+    /// with an asynchronous sink saves before its next `drain` and then calls
+    /// [`state_saved`](Client::state_saved).
+    #[doc(hidden)]
+    pub fn save_due(&self) -> bool {
+        self.save_due
+    }
+
+    /// The caller has asked again, so the batch last handed over is stored:
+    /// drop it from the saved inbox. A head with an asynchronous sink calls
+    /// this before its pre-poll save, as `drain` does for itself.
+    #[doc(hidden)]
+    pub fn confirm_handed(&mut self) {
+        self.unconfirmed.clear();
+    }
+
+    /// A head with an asynchronous sink has saved the state.
+    #[doc(hidden)]
+    pub fn state_saved(&mut self) {
+        self.saved();
+    }
+
+    /// A save was made. A batch handed over and not yet confirmed is still
+    /// in it, so the save before that batch's acknowledgement is still owed
+    /// (decision 0153); only a save made after the caller asked again
+    /// settles it.
+    fn saved(&mut self) {
+        self.save_due = !self.unconfirmed.is_empty();
+    }
+
+    /// Take the reports of messages that arrived and could not be decrypted
+    /// since the last call (decision 0152): each one's content is lost to this
+    /// device. Call it after each [`receive`](Client::receive) or
+    /// [`drain`](Client::drain); a report from a batch that held no message is
+    /// waiting here too. Kept in memory only: reports not taken before the
+    /// process ends are not given again.
+    pub fn undecryptable(&mut self) -> Vec<Undecryptable> {
+        std::mem::take(&mut self.undecryptable)
+    }
+
     /// The signal that says mail may be waiting: pinged on every push from
     /// the relay, across reconnects, and when a connection ends. A caller
     /// that shares this client behind a lock waits on this outside the lock
     /// and then calls [`drain`](Client::drain), so another task can `send`
     /// meanwhile; [`receive`](Client::receive) is that loop for a caller
-    /// holding the client itself. The signal keeps one permit, so a push
+    /// holding the client itself. It is also pinged when a poll fails with
+    /// decrypted messages still held, so such a caller should not treat an
+    /// error from `drain` as a reason to retry at once in a loop: back off,
+    /// or stop. The signal keeps one permit, so a push
     /// that lands between a poll and the wait is not missed.
     pub fn mail(&self) -> MailSignal {
         MailSignal(self.mail.clone())
@@ -4663,6 +3186,8 @@ impl<P: CryptoProvider> Client<P> {
     /// and [`drain`](Client::drain) inside it. An error is yielded once
     /// and ends the stream; calling again starts another. The stream is
     /// not `Unpin`: pin it (`std::pin::pin!`) before calling `next`.
+    /// Consume the stream to completion: dropping it part-way through a batch
+    /// discards the messages of that batch not yet yielded.
     pub fn inbound(&mut self) -> impl futures_util::Stream<Item = Result<Received>> + '_ {
         futures_util::stream::try_unfold(
             (self, std::collections::VecDeque::new()),
@@ -4683,11 +3208,30 @@ impl<P: CryptoProvider> Client<P> {
     ///
     /// This exists for a loop that must also do something else between checks
     /// for mail (read the keyboard, redraw a UI): `receive` would park in its
-    /// wait and starve that work, and cancelling `receive` on a timer is unsafe
-    /// because the poll it wraps is a socket round trip that must not be torn
-    /// mid-response. `drain` returns promptly either way, so the caller decides
+    /// wait and starve that work. Cancelling `receive` on a timer is safe but
+    /// wasteful: a cancel that lands while a request is being written costs a
+    /// reconnect. `drain` returns promptly either way, so the caller decides
     /// when to poll again.
     pub async fn drain(&mut self) -> Result<Vec<Received>> {
+        // Messages decrypted before a later rollback verdict are already
+        // plaintext, and their only copy (see `undelivered`): hand them over
+        // once before refusing, or signing in again would lose them.
+        if self.sign_in_required && !self.undelivered.is_empty() {
+            return Ok(self.hand_over());
+        }
+        self.ensure_signed_in()?;
+        let _ = self.republish().await;
+        // The batch handed over last is stored (the caller asked again): it
+        // leaves the saved inbox, and the state past it is saved before the
+        // poll acknowledges it (decision 0153).
+        self.unconfirmed.clear();
+        if self.save_due
+            && let Some(sink) = self.state_sink.clone()
+        {
+            let state = self.state_for_sink().await?;
+            sink.save(&state).map_err(Error::StateSink)?;
+            self.saved();
+        }
         match self.poll_batch().await {
             Ok(batch) => Ok(batch),
             Err(Error::Io(_)) => {
@@ -4698,59 +3242,57 @@ impl<P: CryptoProvider> Client<P> {
         }
     }
 
-    /// One poll: fetch whatever the relay holds for this device, decrypt
-    /// what decrypts, acknowledge everything fetched. Empty if nothing was
-    /// pending (or the whole batch was poison).
+    /// One poll: acknowledge the batch the caller was last handed, fetch
+    /// whatever the relay holds for this device, decrypt what decrypts, and
+    /// return it, owing its acknowledgement to the next poll (decision 0151).
+    /// Empty if nothing was pending (or the whole batch was poison, which is
+    /// acknowledged at once).
     ///
-    /// **This acknowledges before any group disposition exists**, so it is for
-    /// direct messages only. Group traffic is received through
-    /// [`group_client::GroupClient`], which commits each item first (0131).
+    /// Each decrypted message is moved into `undelivered` as soon as it
+    /// decrypts and returned (with anything held from an earlier failed or
+    /// cancelled poll, oldest first) at the end of the poll, so a failure or
+    /// cancellation part-way never drops a plaintext.
+    ///
+    /// On an error with messages held, the mail signal is pinged, so a caller
+    /// that waits on [`mail`](Client::mail) before polling again is woken
+    /// for them rather than left waiting for a push that may never come.
     async fn poll_batch(&mut self) -> Result<Vec<Received>> {
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let Fetched { from, messages } = self.fetch_staged().await?;
-
-        let mut received = Vec::with_capacity(messages.len());
-        for message in &messages {
-            let Ok(peer) = peer_address(&message.from) else {
-                continue;
-            };
-            let Ok(plaintext) = self
-                .party
-                .decrypt(&peer, &message.envelope.payload, &mut rng)
-                .await
-            else {
-                continue;
-            };
-            if self.sessions.insert(message.from.clone()) {
-                // First contact from a new peer establishes a session — a
-                // session-affecting event (0078, decision 2).
-                self.state_generation += 1;
-            }
-            received.push(Received {
-                from: message.from.clone(),
-                plaintext,
-                kind: message.envelope.kind.into(),
-            });
+        let result = self.poll_batch_once().await;
+        if result.is_err() && !self.undelivered.is_empty() {
+            self.mail.notify_one();
         }
-
-        // The receiving ratchet advanced for each decrypted message. Commit that
-        // to the counter — **best-effort, unlike send**: the messages are already
-        // decrypted, so failing here would lose them. The send path (where a
-        // rewound ratchet would reuse keys) is the fail-closed guarantee; a secure-storage
-        // failure during receive leaves only a narrow receive-side replay window.
-        if !received.is_empty() {
-            let _ = self.commit_ratchet_advance();
-        }
-
-        self.acknowledge_fetched(from, messages.len()).await?;
-        Ok(received)
+        result
     }
 
-    /// Fetches what the relay holds for this device and acknowledges nothing
-    /// (0131). The caller processes the items in order and acknowledges the
-    /// prefix it has committed with
-    /// [`acknowledge_fetched`](Client::acknowledge_fetched).
-    async fn fetch_staged(&mut self) -> Result<Fetched> {
+    async fn poll_batch_once(&mut self) -> Result<Vec<Received>> {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        // The caller has had the last batch since it was returned: record its
+        // advance, then release it on the relay. A refused acknowledgement (the
+        // relay already applied it before a lost response, or lost its queue)
+        // is dropped, not retried: the poll below redelivers whatever the relay
+        // still holds, and what this state already decrypted does not decrypt
+        // again.
+        self.settle_receive_advance();
+        self.unconfirmed.clear();
+        if let Some(up_to) = self.ack_due {
+            let ack = encode_request(&Request::Ack {
+                device: self.me.clone(),
+                up_to,
+            });
+            let answer = decode_response(&self.relay.request(&ack).await?);
+            if !matches!(answer, Some(Response::Acked { .. })) {
+                return Err(Error::Protocol("acknowledgement was not accepted"));
+            }
+            self.ack_due = None;
+        }
+        // The batch is stored, so its receipts are owed now; and whatever
+        // this client sent that is not confirmed and due goes again
+        // (decision 0156).
+        self.delivery.polls = self.delivery.polls.saturating_add(1);
+        if !self.host_saves {
+            self.send_receipts().await?;
+        }
+        self.resend_due().await?;
         let poll = encode_request(&Request::Poll {
             device: self.me.clone(),
         });
@@ -4759,100 +3301,168 @@ impl<P: CryptoProvider> Client<P> {
         else {
             return Err(Error::Protocol("expected a delivery"));
         };
-        Ok(Fetched { from, messages })
+
+        // Each decrypted message goes straight into `undelivered`: decrypting
+        // consumed its key, so from that moment the plaintext exists nowhere
+        // else, and a cancellation at a later await must not drop it.
+        // A ciphertext from inside the range last handed over is one this
+        // state already decrypted, handed over again (its acknowledgement was
+        // owed when the process ended, or lost): not a loss. Any other that
+        // will not decrypt is reported (decision 0152).
+        let (handed_from, handed_to) = self.handed;
+        let mut failed = 0usize;
+        let id_key = message_id_key(&zeroize::Zeroizing::new(self.party.export_identity()));
+        let mut decrypted_any = false;
+        for (i, message) in messages.iter().enumerate() {
+            let position = from + i as u64;
+            let duplicate = (handed_from..handed_to).contains(&position);
+            // A copy of a ciphertext this state already decrypted (a resend
+            // whose first copy arrived): dropped, not reported, and its
+            // receipt owed again (decision 0156).
+            let cid = message_id(&id_key, &message.from, &message.envelope.payload);
+            if self.delivery.seen_before(&cid) {
+                failed += 1;
+                continue;
+            }
+            let peer = match peer_address(&message.from) {
+                Ok(peer) => peer,
+                Err(_) => {
+                    failed += 1;
+                    if !duplicate && self.unreadable_from.insert(message.from.clone()) {
+                        self.undecryptable.push(Undecryptable {
+                            from: message.from.clone(),
+                            reason: UndecryptableReason::Other,
+                        });
+                    }
+                    // Reported once: a resent copy is dropped (decision 0156).
+                    self.delivery.saw(cid, None);
+                    continue;
+                }
+            };
+            let plaintext = match self
+                .party
+                .decrypt(&peer, &message.envelope.payload, &mut rng)
+                .await
+            {
+                Ok(plaintext) => plaintext,
+                Err(e) => {
+                    failed += 1;
+                    // Once per sender until one of theirs reads again: a
+                    // receipt cannot be told from a message here, and must
+                    // not count as a second loss (decision 0156).
+                    if !duplicate && self.unreadable_from.insert(message.from.clone()) {
+                        self.undecryptable.push(Undecryptable {
+                            from: message.from.clone(),
+                            reason: match P::classify(&e) {
+                                Failure::NoSession => UndecryptableReason::NoSession,
+                                Failure::Undecryptable => UndecryptableReason::Undecryptable,
+                                _ => UndecryptableReason::Other,
+                            },
+                        });
+                    }
+                    // Reported once: the sender, never confirmed, resends the
+                    // same ciphertext, and a copy is dropped (decision 0156).
+                    self.delivery.saw(cid, None);
+                    continue;
+                }
+            };
+            decrypted_any = true;
+            self.unreadable_from.remove(&message.from);
+            if self.sessions.insert(message.from.clone()) {
+                // First contact from a new peer establishes a session — a
+                // session-affecting event (0078, decision 2).
+                self.state_generation = self.state_generation.saturating_add(1);
+            }
+            let from_peer = &message.from;
+            match delivery::parse(&plaintext) {
+                delivery::Frame::Raw(_) => {
+                    self.delivery.saw(cid.clone(), None);
+                    self.undelivered.push(Received {
+                        from: from_peer.clone(),
+                        plaintext,
+                        id: cid,
+                    });
+                }
+                delivery::Frame::Message { id, body } => {
+                    let body = body.to_vec();
+                    self.delivery
+                        .saw(cid.clone(), Some((from_peer.clone(), id)));
+                    self.delivery.owe_receipt(from_peer.clone(), id);
+                    self.undelivered.push(Received {
+                        from: from_peer.clone(),
+                        plaintext: body,
+                        id: cid,
+                    });
+                }
+                delivery::Frame::Receipt(ids) => {
+                    self.delivery.saw(cid, None);
+                    self.delivery.confirm(from_peer, &ids);
+                }
+                // A type this client does not know: never shown as text.
+                delivery::Frame::Unknown => {
+                    self.delivery.saw(cid, None);
+                }
+            }
+        }
+
+        // The receiving ratchet advanced for each decrypted message. The
+        // counter is bumped for it with the next poll or send, not now (see
+        // `receive_advance_due`). Anything held counts, not only this poll's
+        // messages: a poll cancelled after a decrypt never reached here.
+        if !self.undelivered.is_empty() || decrypted_any {
+            self.receive_advance_due = true;
+            self.save_due = true;
+        }
+
+        if !messages.is_empty() {
+            let up_to = from + messages.len() as u64;
+            if failed < messages.len() {
+                // Something in this batch decrypted: this range is now handed
+                // over, and its ciphertexts will not decrypt again here.
+                self.handed = (from, up_to);
+            }
+            if self.undelivered.is_empty() && !decrypted_any {
+                // Nothing to hand over (the batch was ciphertexts this state had
+                // already decrypted, or poison): release it now, since no
+                // later poll may come to do it. A batch that decrypted (only
+                // receipts, say) waits for the state past it to be saved.
+                let ack = encode_request(&Request::Ack {
+                    device: self.me.clone(),
+                    up_to,
+                });
+                match decode_response(&self.relay.request(&ack).await?) {
+                    Some(Response::Acked { .. }) => {}
+                    _ => return Err(Error::Protocol("acknowledgement was not accepted")),
+                }
+            } else {
+                self.ack_due = Some(up_to);
+            }
+        }
+        Ok(self.hand_over())
     }
 
-    /// Decrypts one fetched item with the provider's outcome (0131): the
-    /// pairwise-authenticated peer identity and the crypto-state effect come
-    /// from the provider, never from the caller. When the item changed the
-    /// pairwise state the state is exported here, immediately after this item,
-    /// so a durable receiver can commit it with the item's disposition.
-    async fn open_staged(&mut self, message: &tacenta_relay::StoredMessage) -> Result<StagedItem> {
-        let kind: MessageKind = message.envelope.kind.into();
-        let Ok(peer) = peer_address(&message.from) else {
-            return Ok(StagedItem {
-                from: message.from.clone(),
-                peer: Address::new(message.from.user.clone(), 0),
-                kind,
-                plaintext: None,
-                authenticated_identity: None,
-                effect: CryptoStateEffect::Unchanged,
-                provider_state: Vec::new(),
-            });
-        };
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let outcome = self
-            .party
-            .decrypt_with_outcome(&peer, &message.envelope.payload, &mut rng)
-            .await;
-        let effect = outcome.state_effect;
-        let plaintext = outcome.result.ok();
-        if plaintext.is_some() && self.sessions.insert(message.from.clone()) {
-            // First contact from a new peer establishes a session — a
-            // session-affecting event (0078, decision 2).
-            self.state_generation += 1;
-        }
-        if plaintext.is_some() {
-            // Best-effort on receive, exactly as in `poll_batch`: the item is
-            // already decrypted, and the send path is the fail-closed one.
-            let _ = self.commit_ratchet_advance();
-        }
-        let provider_state = if effect == CryptoStateEffect::Unchanged {
-            Vec::new()
-        } else {
-            self.export_state().await?
-        };
-        Ok(StagedItem {
-            from: message.from.clone(),
-            peer,
-            kind,
-            plaintext,
-            authenticated_identity: outcome.authenticated_peer,
-            effect,
-            provider_state,
-        })
+    /// Hand the held messages to the caller. They stay in the saved inbox
+    /// until the caller asks again (decision 0153).
+    fn hand_over(&mut self) -> Vec<Received> {
+        let batch = std::mem::take(&mut self.undelivered);
+        self.unconfirmed.extend(batch.iter().cloned());
+        batch
     }
 
-    /// Whether an exported state carries this client's own identity: a cheap
-    /// check that a coordinator's snapshot belongs to the client handed to it.
-    fn state_has_this_identity(&self, state: &[u8]) -> bool {
-        split_state(state).is_ok_and(|split| split.identity == self.party.export_identity())
-    }
-
-    /// Replaces this client's identity, prekeys and sessions with a state
-    /// exported earlier, keeping its connections (0134). A coordinator does this
-    /// on recovery: the in-memory pairwise state a frozen operation advanced is
-    /// discarded, and the durable state is the only one that continues.
-    async fn restore_state_in_place(&mut self, state: &[u8]) -> Result<()> {
-        let split = split_state(state)?;
-        let device =
-            u8::try_from(self.me.device).map_err(|_| Error::Protocol("device id out of range"))?;
-        let mut party = P::from_identity(&self.me.user, device, split.identity).map_err(crypto)?;
-        restore_prekeys_into(&mut party, &split)?;
-        self.party = party;
-        self.sessions.clear();
-        self.session_provider = SessionProvider::of::<P>();
-        self.restore_sessions(split.provider, split.sessions)
-            .await?;
-        self.state_generation = split.generation;
-        Ok(())
-    }
-
-    /// The acknowledgement stage is distinct from fetching and processing: a
-    /// durable receiver commits every item's disposition, then acknowledges
-    /// the prefix it committed (0131).
-    async fn acknowledge_fetched(&mut self, from: u64, count: usize) -> Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        let Some(acknowledgement) = PreparedAcknowledgement::for_fetched(&self.me, from, count)
-        else {
-            return Err(Error::Protocol("delivery acknowledgement prefix overflow"));
-        };
-        match decode_response(&self.relay.request(acknowledgement.request()).await?) {
-            Some(Response::Acked { accepted: true }) => Ok(()),
-            _ => Err(Error::Protocol("acknowledgement was not accepted")),
-        }
+    /// The saved inbox: what decrypted and was not yet handed over, which
+    /// exists nowhere else; for a sink's save, first what was handed over and
+    /// not yet confirmed, since the app may not have stored it. An app's own
+    /// export says it has (decision 0153).
+    fn inbox(&self, unconfirmed: bool) -> Vec<u8> {
+        let handed: &[Received] = if unconfirmed { &self.unconfirmed } else { &[] };
+        let held: Vec<Received> = handed
+            .iter()
+            .chain(self.undelivered.iter())
+            .cloned()
+            .collect();
+        let mut out = encode_inbox(&held);
+        self.delivery.encode(&mut out);
+        out
     }
 
     /// Re-key this client's identity: generate a fresh identity, rotate the
@@ -4861,8 +3471,8 @@ impl<P: CryptoProvider> Client<P> {
     ///
     /// Rotation invalidates existing peer sessions: the new identity has an
     /// empty store, so the next [`send`](Client::send) to each peer opens a
-    /// fresh session, and a peer who verified the old key sees a
-    /// key-fingerprint change. The live relay connection, authenticated under
+    /// fresh session under the new key. The SDK does not yet show peers a
+    /// key change or offer key verification. The live relay connection, authenticated under
     /// the old key when the client connected, stays valid for its lifetime.
     pub async fn rotate(&mut self) -> Result<()> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -4891,6 +3501,14 @@ impl<P: CryptoProvider> Client<P> {
         }
         self.party = next;
         self.sessions.clear();
+        // The new identity is bound now: save it (decision 0153). If the save
+        // fails, the next poll or send saves again before going on.
+        self.save_due = true;
+        if let Some(sink) = self.state_sink.clone() {
+            let state = self.state_for_sink().await?;
+            sink.save(&state).map_err(Error::StateSink)?;
+            self.saved();
+        }
         Ok(())
     }
 
@@ -4926,7 +3544,7 @@ impl<P: CryptoProvider> Client<P> {
                 "client is not under a tenant handle",
             ))?;
         let address = DeviceAddr::new(format!("{tenant}/{username}"), 1);
-        match self.directory.lookup(&address).await? {
+        match self.lookup_peer(&address).await? {
             DirResponse::Found { .. } => Ok(Some(Contact { address })),
             DirResponse::NotFound => Ok(None),
             other => Err(Error::Directory(other)),
@@ -5064,6 +3682,9 @@ impl<P: CryptoProvider> Client<P> {
             .await?;
         client.restore = RestoreOutcome::Resumed;
         client.state_generation = split.generation;
+        client.handed = split.handed.unwrap_or_default();
+        client.undelivered = split.inbox.clone();
+        client.delivery = split.delivery.clone();
         // Anchor A (0078) is deliberately NOT auto-invoked here. Its detection
         // is defeatable by a file-rewriter, so this unsealed default path
         // makes no rollback claim and adds no exposure; `checkpoint` is public
@@ -5083,6 +3704,10 @@ impl<P: CryptoProvider> Client<P> {
     /// is caught by the store counter, and the generation is witnessed to the
     /// directory — closing the rollback gap against a file-rewriter given a
     /// rollback-resistant store.
+    ///
+    /// Decision 0078 3b's order and outcomes apply as for the connect path.
+    /// This form dials without TLS, so the directory's answer is not
+    /// authenticated on the way; the `_tls` form is for an untrusted network.
     pub async fn sign_in_with_state_sealed(
         config: &AccountConfig,
         state: &[u8],
@@ -5112,6 +3737,13 @@ impl<P: CryptoProvider> Client<P> {
     /// [`sign_in_with_state_sealed`](Client::sign_in_with_state_sealed) and
     /// its TLS sibling in one, keyed on the dialer. The tenant handle calls
     /// this.
+    ///
+    /// Decision 0078 3b's order on the account path: open the seal (counter
+    /// verdict), sign in for a token, dial the directory and witness the
+    /// address the state was sealed for (directory verdict), and only then
+    /// provision. A v5 state names no address, so it is witnessed after
+    /// provisioning; an older answer then drops the prekeys and provisions
+    /// again with the same token, before anything is decrypted.
     pub(crate) async fn sign_in_with_state_sealed_trusting(
         config: &AccountConfig,
         dialer: &Dialer,
@@ -5122,25 +3754,68 @@ impl<P: CryptoProvider> Client<P> {
         // Before sign-in only the username and device are known; the exact
         // address (with its tenant) is checked once the server has said it.
         opened.expect_user(&config.identifier, u32::from(config.device))?;
-        let split = split_state(&opened.body)?;
+        let mut split = split_state(&opened.body)?;
+        split.handed = opened.handed;
+        split.inbox = opened.inbox.clone();
+        split.delivery = opened.delivery.clone();
         let mut party =
             P::from_identity(&config.identifier, config.device, split.identity).map_err(crypto)?;
-        restore_prekeys_into(&mut party, &split)?;
-        let mut client = Self::sign_in_with_party(config, party, dialer).await?;
-        opened.expect_address(&client.me)?;
-        client
-            .restore_sessions(split.provider, split.sessions)
-            .await?;
-        client.restore = RestoreOutcome::Resumed;
-        client.state_generation = opened.generation;
-        // Hold the store for the restored client's life (per-send commits
-        // on), then act on any rollback the counter caught, before the
-        // witness: the order is load-bearing.
-        client.attach_secure_store(store)?;
-        if opened.stale {
-            client.discard_sessions();
+        let token = Self::account_token(config, dialer).await?;
+        let mut legacy = false;
+        let mut directory = dialer.directory(config.directory).await?;
+        let mut verdict = match &opened.bound {
+            Some(bound) => {
+                witness_generation(
+                    &party,
+                    bound,
+                    opened.generation,
+                    &mut directory,
+                    dialer,
+                    config.directory,
+                    &mut legacy,
+                )
+                .await?
+            }
+            None => Witnessed::NoVerdict(DirResponse::Unregistered),
+        };
+        let mut older = opened.stale || verdict.rolled_back().is_some();
+        if !older {
+            restore_prekeys_into(&mut party, &split)?;
         }
-        let _ = client.checkpoint().await;
+        let mut me = Self::provision(config, &mut party, dialer, &token).await?;
+        if matches!(verdict, Witnessed::NoVerdict(_)) {
+            // A new connection, so the witness is its first request (the
+            // fallback's trigger, decision 0078 3b rule 4).
+            directory = dialer.directory(config.directory).await?;
+            let late = witness_generation(
+                &party,
+                &me,
+                opened.generation,
+                &mut directory,
+                dialer,
+                config.directory,
+                &mut legacy,
+            )
+            .await?;
+            if late.rolled_back().is_some() && !older {
+                // The restored store was provisioned before the answer came:
+                // drop it and provision a new one with the same token. Nothing
+                // has been decrypted yet.
+                party.discard_prekeys();
+                older = true;
+                me = Self::provision(config, &mut party, dialer, &token).await?;
+            }
+            verdict = late;
+        }
+        opened.expect_address(&me)?;
+        let mut client = Self::account_client(config, party, dialer, directory, me).await?;
+        client.legacy_witness = legacy;
+        client
+            .adopt_restore(older, &verdict, opened.generation, &split)
+            .await?;
+        // Hold the store for the restored client's life (per-send commits
+        // on).
+        client.attach_secure_store(store)?;
         Ok(client)
     }
 
@@ -5154,28 +3829,45 @@ impl<P: CryptoProvider> Client<P> {
         mut party: P,
         dialer: &Dialer,
     ) -> Result<Self> {
-        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let token = Self::account_token(config, dialer).await?;
+        let me = Self::provision(config, &mut party, dialer, &token).await?;
+        let directory = dialer.directory(config.directory).await?;
+        Self::account_client(config, party, dialer, directory, me).await
+    }
 
-        // Sign in for a session token.
+    /// Sign in for a session token.
+    async fn account_token(
+        config: &AccountConfig,
+        dialer: &Dialer,
+    ) -> Result<zeroize::Zeroizing<String>> {
         let mut accounts = dialer.accounts(config.accounts).await?;
-        let token = match accounts
+        match accounts
             .sign_in(&config.api_key, &config.identifier, &config.password)
             .await?
         {
-            AccountResponse::SignedIn { token, .. } => token,
+            AccountResponse::SignedIn { token, .. } => Ok(zeroize::Zeroizing::new(token)),
             AccountResponse::TenantCreated { .. } | AccountResponse::UserCreated { .. } => {
-                return Err(Error::Protocol("unexpected account response"));
+                Err(Error::Protocol("unexpected account response"))
             }
-            other => return Err(Error::Account(other)),
-        };
+            other => Err(Error::Account(other)),
+        }
+    }
 
-        // Provision this device's identity under the account handle.
+    /// Publish `party`'s bundle and provision this device's identity under
+    /// the account handle, returning the device's address.
+    async fn provision(
+        config: &AccountConfig,
+        party: &mut P,
+        dialer: &Dialer,
+        token: &str,
+    ) -> Result<DeviceAddr> {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
         let bundle_bytes = party.publish_bundle(&mut rng).await.map_err(crypto)?;
         let identity = party.identity_key();
         let mut provisioning = dialer.provisioning(config.provisioning).await?;
         let handle = match provisioning
             .provision(
-                &token,
+                token,
                 u32::from(config.device),
                 identity,
                 bundle_bytes,
@@ -5186,11 +3878,18 @@ impl<P: CryptoProvider> Client<P> {
             ProvisionOutcome::Provisioned { handle } => handle,
             other => return Err(Error::Provision(other)),
         };
-        let me = DeviceAddr::new(handle, u32::from(config.device));
+        Ok(DeviceAddr::new(handle, u32::from(config.device)))
+    }
 
-        // Connect the directory (peer lookups) and authenticate to the relay
-        // as the provisioned handle.
-        let directory = dialer.directory(config.directory).await?;
+    /// Authenticate to the relay as the provisioned handle and build the
+    /// client around `directory` (peer lookups).
+    async fn account_client(
+        config: &AccountConfig,
+        party: P,
+        dialer: &Dialer,
+        directory: DirConnection,
+        me: DeviceAddr,
+    ) -> Result<Self> {
         let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
         let mail = Arc::new(tokio::sync::Notify::new());
         let relay = dialer.relay(config.relay, &me, sign, mail.clone()).await?;
@@ -5207,11 +3906,27 @@ impl<P: CryptoProvider> Client<P> {
             secure_store: None,
             restore: RestoreOutcome::Fresh,
             counter_seen: std::sync::atomic::AtomicU64::new(0),
+            undelivered: Vec::new(),
             endpoints: Dialed {
                 directory: config.directory,
                 relay: config.relay,
                 dialer: dialer.clone(),
             },
+            origin: Origin::Account,
+            republish_pending: false,
+            sign_in_required: false,
+            legacy_witness: false,
+            legacy_lookup: false,
+            delivery: delivery::Delivery::default(),
+            unreadable_from: HashSet::new(),
+            host_saves: false,
+            ack_due: None,
+            receive_advance_due: false,
+            handed: (0, 0),
+            undecryptable: Vec::new(),
+            unconfirmed: Vec::new(),
+            state_sink: None,
+            save_due: false,
         })
     }
 }
@@ -5224,3 +3939,43 @@ async fn sleep(d: std::time::Duration) {
     #[cfg(target_arch = "wasm32")]
     gloo_timers::future::sleep(d).await;
 }
+
+#[cfg(test)]
+mod message_id_tests {
+    use super::*;
+
+    /// The id is stable for one device, differs between devices, and is not
+    /// a hash anyone holding the sender and ciphertext can compute.
+    #[test]
+    fn a_message_id_is_keyed_to_the_device() {
+        use sha2::Digest as _;
+        let from = DeviceAddr::new("+alice", 1);
+        let ciphertext = b"the relay holds these bytes";
+        let bob = message_id_key(b"bob's identity");
+        let carol = message_id_key(b"carol's identity");
+        let id = message_id(&bob, &from, ciphertext);
+        assert_eq!(id.len(), 32);
+        assert_eq!(id, message_id(&bob, &from, ciphertext), "stable");
+        assert_ne!(id, message_id(&carol, &from, ciphertext), "per device");
+        assert_ne!(
+            id,
+            message_id(&bob, &DeviceAddr::new("+alice", 2), ciphertext),
+            "per sender"
+        );
+        // What the relay could compute without the key.
+        let mut h = sha2::Sha256::new();
+        h.update((from.user.len() as u32).to_be_bytes());
+        h.update(from.user.as_bytes());
+        h.update(from.device.to_be_bytes());
+        h.update(ciphertext);
+        let unkeyed: String = h.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(id, unkeyed);
+    }
+}
+
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
+#[path = "file_state_sink_owner_only_tests.rs"]
+mod file_state_sink_owner_only_tests;

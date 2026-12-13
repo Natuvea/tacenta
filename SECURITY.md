@@ -24,9 +24,10 @@ policy.
 ## What is in scope
 
 This repository is **pre-release**. The crates are not published to a registry
-(`publish = false`), there is no supported-version policy yet, and it has not
-been independently audited. Read that as the current state, not as a
-disclaimer against reports.
+(`publish = false`), there is no supported-version policy yet, and nothing here
+has been independently audited: the engineering reviews this tree cites were
+commissioned by the project and are not an independent audit. Read that as the
+current state, not as a disclaimer against reports.
 
 In scope:
 
@@ -39,38 +40,18 @@ In scope:
 
 Out of scope, because they do not exist rather than because we do not care:
 
-- **Group messaging as a product** (sender keys, more than eight members, more
-  than one device per person, a production membership authority) and **Sesame /
-  multi-device session management**. Not implemented. The tree holds a bounded
-  experimental group profile (eight members, one device each, one authority;
-  `docs/claims.md`); no SDK head, the CLI or the server exposes a group API
-  (a head's plain `receive` still returns a peer's group message to the
-  application with no group handling, as `docs/claims.md` says), and it is not a
-  supported feature. Because it is in the tree, what `docs/claims.md`
-  says about that profile is in scope like any other claim: a defect against it,
-  or a claim it overstates, is a finding.
-- **Message-layer interoperability with other implementations** is out of
-  scope.
+- **Group messaging (sender keys)** and **Sesame / multi-device session
+  management**. Not implemented.
+- **Message-layer interoperability with libsignal.** Deliberately out of scope.
 
-## Known limitations
+## Known open issues
 
 We publish what we already know rather than letting a reporter spend time
-rediscovering it. At the time of writing:
+rediscovering it. The items open at the time of writing:
 
 - XEdDSA is a custom implementation with no published known-answer vectors.
-- The decoder's 32-bit behaviour is checked by reading and by 64-bit tests;
-  there is no 32-bit runtime regression test.
-- The bounded experimental group profile has the gaps its section of
-  `docs/claims.md` lists, among them: a roster control that never arrives leaves
-  a member behind (there is no catch-up request); the operation snapshot is
-  unsealed, has no rollback detection across coordinators (a running coordinator
-  refuses to recover from a store behind what it committed) and assumes one
-  writer per store; two registered peers that are not in the group, and that know
-  the group ID and the recipient's route, can take the two deferral slots a
-  just-admitted member's first message needs (one such peer takes one); accepted
-  group plaintext stays in that snapshot until the caller acknowledges it; a
-  direct message received under `GroupClient` has an at-most-once window; and its
-  Lean model, vectors and theorems have had no human review.
+- The 32-bit decoder fix is verified by reading and by 64-bit tests; no 32-bit
+  runtime regression exists.
 
 Reporting a sharper version of any of these — in particular a concrete exploit
 path — is genuinely useful and welcome.

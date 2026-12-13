@@ -15,13 +15,13 @@
 //! ```json
 //! {
 //!   "version": 1,
-//!   "server_name": "tacenta.example",
-//!   "directory": "tacenta.example:4720",
-//!   "relay": "tacenta.example:4721",
-//!   "accounts": "tacenta.example:4722",
-//!   "provisioning": "tacenta.example:4723",
+//!   "server_name": "tacenta.com",
+//!   "directory": "tacenta.com:4720",
+//!   "relay": "tacenta.com:4721",
+//!   "accounts": "tacenta.com:4722",
+//!   "provisioning": "tacenta.com:4723",
 //!   "tls": "web-pki",
-//!   "ws": "wss://tacenta.example/v1/ws"
+//!   "ws": "wss://tacenta.com/v1/ws"
 //! }
 //! ```
 //!

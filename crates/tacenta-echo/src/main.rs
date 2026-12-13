@@ -37,11 +37,14 @@ fn env_or(key: &str, default: &str) -> String {
 /// The bytes carry a private key, so the file is created with mode `0600` in
 /// the `open` call itself (on Unix, whatever the umask): there is no moment at
 /// which it exists with wider access. It must not already exist; a file or a
-/// symbolic link found at `path` is an error rather than something to write
-/// through. On other platforms the file gets the platform's default access.
+/// symbolic link found at `path` (dangling or not) is an error rather than
+/// something to write through. On other platforms the file gets the
+/// platform's default access.
 fn write_secret(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    create_secret_file(path)?.write_all(bytes)
+    use std::io::Write as _;
+    let mut f = create_secret_file(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 /// Create `path` as a new, empty file that only its owner can open.
@@ -50,7 +53,7 @@ fn create_secret_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
     options.open(path)
@@ -119,8 +122,8 @@ async fn run_account_mode(api_key: String) -> Result<(), Box<dyn std::error::Err
     };
 
     // With TACENTA_SERVER_NAME set, connect over TLS validating that name (the
-    // server's certificate), even though the address resolves to an internal
-    // host — rustls checks the certificate against the name, not the IP.
+    // server's certificate), even though the address resolves to the internal
+    // container — rustls checks the certificate against the name, not the IP.
     let tls = std::env::var("TACENTA_SERVER_NAME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -165,7 +168,7 @@ async fn run_account_mode(api_key: String) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Resolve a `host:port` (an internal host name, or an IP) to a socket
+/// Resolve a `host:port` (a container name in compose, or an IP) to a socket
 /// address.
 fn resolve(host_port: &str) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     host_port

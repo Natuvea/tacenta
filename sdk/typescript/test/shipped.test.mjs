@@ -27,3 +27,27 @@ test("the package carries no harness file", { skip: !shipped }, () => {
   assert.ok(files.length > 0, "npm pack lists files");
   assert.deepEqual(files.filter((f) => /harness/.test(f)), [], "no harness file in the tarball");
 });
+
+test("the shipped module has no harness-only client call", { skip: !shipped }, async () => {
+  const { Client } = await import("../wasm/tacenta.js");
+  assert.equal(Client.prototype.awaitingReceipt, undefined, "awaitingReceipt is the harness's, not the package's");
+});
+
+test("every module the package imports is in the package", { skip: !shipped }, async () => {
+  const { readFile } = await import("node:fs/promises");
+  const out = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+    cwd: path.join(here, ".."),
+    encoding: "utf8",
+  });
+  const files = new Set(JSON.parse(out)[0].files.map((f) => f.path));
+  const missing = [];
+  for (const f of files) {
+    if (!f.startsWith("dist/") || !f.endsWith(".js")) continue;
+    const source = await readFile(path.join(here, "..", f), "utf8");
+    for (const [, spec] of source.matchAll(/from\s+"(\.{1,2}\/[^"]+)"/g)) {
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(f), spec));
+      if (!files.has(target)) missing.push(`${f} imports ${spec}`);
+    }
+  }
+  assert.deepEqual(missing, [], "an import the tarball does not carry");
+});

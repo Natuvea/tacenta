@@ -1,5 +1,6 @@
-//! The relay's whole-node memory ceiling is reachable from server `Config`,
-//! so a deployment can set it without patching the relay. This exercises the `Config::relay_max_total_bytes` wiring end to
+//! The relay's whole-node memory ceiling is reachable from server `Config`
+//! (auditor finding: the cap existed in the relay but had no product/deploy
+//! config path). This exercises the `Config::relay_max_total_bytes` wiring end to
 //! end: a server built with a configured ceiling comes up and routes a message.
 //!
 //! It does *not* re-prove enforcement — driving total memory to the ceiling would
@@ -34,6 +35,7 @@ async fn a_configured_relay_ceiling_is_applied_and_the_server_serves() {
         relay_max_total_bytes: Some(MAX_USER_BYTES as u64),
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     };
     let server = Server::bind(&config).await.unwrap();

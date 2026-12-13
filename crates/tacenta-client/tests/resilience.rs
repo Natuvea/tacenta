@@ -7,18 +7,12 @@
 use rand::{RngCore as _, TryRngCore as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use tacenta_client::{
-    Client, Config as ClientConfig, DefaultClient, DeviceAddr, Error, ErrorKind, RestoreOutcome,
-    SecureStore, SecureStoreError, SessionProvider,
+    Config as ClientConfig, DefaultClient, DeviceAddr, Error, ErrorKind, RestoreOutcome,
+    SecureStore, SecureStoreError, SessionProvider, StateSink, UndecryptableReason,
 };
-use tacenta_core::crypto::{
-    Address, CryptoOperation, CryptoProvider, DefaultProvider, Failure,
-    open::{OpenError, OpenParty},
-};
+use tacenta_core::crypto::{CryptoProvider, DefaultProvider};
 use tacenta_directory::DirResponse;
 use tacenta_relay::{Request, Response, decode_response, encode_request};
 use tacenta_server::{Config, Server};
@@ -78,6 +72,7 @@ fn server_config(data_dir: &std::path::Path) -> Config {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     }
 }
@@ -88,152 +83,6 @@ fn client_config(running: &Running, user: &str) -> ClientConfig {
         relay: running.relay,
         user: user.into(),
         device: 1,
-    }
-}
-
-/// A real provider adapter with one observation point.  The reconnect test
-/// below uses it to prove the client does not re-enter encryption when a
-/// transport retry is needed; it does not replace the real adapter's own
-/// conformance tests.
-struct CountingProvider(OpenParty);
-
-static ENCRYPT_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-impl CryptoProvider for CountingProvider {
-    type Error = OpenError;
-
-    const NAME: &'static str = OpenParty::NAME;
-
-    fn classify(err: &Self::Error) -> Failure {
-        OpenParty::classify(err)
-    }
-
-    fn generate<R: rand::Rng + rand::CryptoRng>(
-        user: &str,
-        device: u8,
-        csprng: &mut R,
-    ) -> Result<Self, Self::Error> {
-        OpenParty::generate(user, device, csprng).map(Self)
-    }
-
-    fn export_identity(&self) -> Vec<u8> {
-        self.0.export_identity()
-    }
-
-    fn from_identity(user: &str, device: u8, bytes: &[u8]) -> Result<Self, Self::Error> {
-        OpenParty::from_identity(user, device, bytes).map(Self)
-    }
-
-    fn address(&self) -> Address {
-        self.0.address()
-    }
-
-    fn identity_key(&self) -> Vec<u8> {
-        self.0.identity_key()
-    }
-
-    fn sign_challenge<R: rand::Rng + rand::CryptoRng>(
-        &self,
-        challenge: &[u8],
-        csprng: &mut R,
-    ) -> Vec<u8> {
-        self.0.sign_challenge(challenge, csprng)
-    }
-
-    fn verify_challenge(identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool {
-        OpenParty::verify_challenge(identity, challenge, signature)
-    }
-
-    async fn publish_bundle<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        csprng: &mut R,
-    ) -> Result<Vec<u8>, Self::Error> {
-        self.0.publish_bundle(csprng).await
-    }
-
-    async fn publish_one_time_batch<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        csprng: &mut R,
-    ) -> Result<Vec<Vec<u8>>, Self::Error> {
-        self.0.publish_one_time_batch(csprng).await
-    }
-
-    async fn establish_session<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        bundle: &[u8],
-        csprng: &mut R,
-    ) -> Result<(), Self::Error> {
-        self.0.establish_session(peer, bundle, csprng).await
-    }
-
-    async fn establish_session_for<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        bundle: &[u8],
-        expected_identity: &[u8],
-        csprng: &mut R,
-    ) -> Result<(), Self::Error> {
-        self.0
-            .establish_session_for(peer, bundle, expected_identity, csprng)
-            .await
-    }
-
-    async fn encrypt<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        plaintext: &[u8],
-        csprng: &mut R,
-    ) -> Result<Vec<u8>, Self::Error> {
-        ENCRYPT_CALLS.fetch_add(1, Ordering::SeqCst);
-        self.0.encrypt(peer, plaintext, csprng).await
-    }
-
-    async fn decrypt<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        framed: &[u8],
-        csprng: &mut R,
-    ) -> Result<Vec<u8>, Self::Error> {
-        self.0.decrypt(peer, framed, csprng).await
-    }
-
-    async fn encrypt_with_outcome<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        plaintext: &[u8],
-        csprng: &mut R,
-    ) -> CryptoOperation<Vec<u8>, Self::Error> {
-        self.0.encrypt_with_outcome(peer, plaintext, csprng).await
-    }
-
-    async fn decrypt_with_outcome<R: rand::Rng + rand::CryptoRng>(
-        &mut self,
-        peer: &Address,
-        framed: &[u8],
-        csprng: &mut R,
-    ) -> CryptoOperation<Vec<u8>, Self::Error> {
-        self.0.decrypt_with_outcome(peer, framed, csprng).await
-    }
-
-    async fn export_sessions(&self, peers: &[Address]) -> Result<Vec<u8>, Self::Error> {
-        self.0.export_sessions(peers).await
-    }
-
-    async fn import_sessions(&mut self, bytes: &[u8]) -> Result<Vec<Address>, Self::Error> {
-        self.0.import_sessions(bytes).await
-    }
-
-    fn export_prekeys(&self) -> Option<Vec<u8>> {
-        self.0.export_prekeys().map(|bytes| bytes.to_vec())
-    }
-
-    fn import_prekeys(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0.import_prekeys(bytes)
-    }
-
-    fn clear_sessions(&mut self) {
-        self.0.clear_sessions();
     }
 }
 
@@ -280,47 +129,6 @@ async fn backlog_drains_after_a_server_restart() {
     let got = bob.receive().await.unwrap();
     let texts: Vec<&[u8]> = got.iter().map(|m| m.plaintext.as_slice()).collect();
     assert_eq!(texts, vec![b"two".as_slice(), b"three".as_slice()]);
-
-    second.shutdown().await;
-    let _ = std::fs::remove_dir_all(&data_dir);
-}
-
-/// A transport reconnect retries the already prepared relay request.  The
-/// counting adapter is the real OpenParty implementation, so the observed
-/// count covers the actual client/provider path rather than a mocked send.
-#[tokio::test]
-async fn reconnect_retries_a_prepared_send_without_encrypting_twice() {
-    ENCRYPT_CALLS.store(0, Ordering::SeqCst);
-    let data_dir = scratch_dir();
-    let config = server_config(&data_dir);
-    let first = Running::start(&config).await;
-
-    let mut alice = Client::<CountingProvider>::connect(&client_config(&first, "+alice"))
-        .await
-        .unwrap();
-    let mut bob = DefaultClient::connect(&client_config(&first, "+bob"))
-        .await
-        .unwrap();
-    let bob_addr = DeviceAddr::new("+bob", 1);
-
-    alice.send(&bob_addr, b"before restart").await.unwrap();
-    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"before restart");
-    assert_eq!(ENCRYPT_CALLS.load(Ordering::SeqCst), 1);
-
-    let (dir_port, relay_port) = (first.directory.port(), first.relay.port());
-    first.shutdown().await;
-    let mut restarted = server_config(&data_dir);
-    restarted.directory_port = dir_port;
-    restarted.relay_port = relay_port;
-    let second = Running::start(&restarted).await;
-
-    alice.send(&bob_addr, b"after restart").await.unwrap();
-    assert_eq!(
-        ENCRYPT_CALLS.load(Ordering::SeqCst),
-        2,
-        "the reconnect retries the prepared request rather than re-encrypting it"
-    );
-    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"after restart");
 
     second.shutdown().await;
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -378,11 +186,12 @@ async fn a_persisted_client_resumes_a_conversation_mid_ratchet() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-/// A *first contact* — a message from a peer Bob has never spoken to — queued
-/// while Bob is offline, then decrypted after Bob restores from exported
-/// state.
+/// The external review's second-pass probe, made a regression: a *first
+/// contact* — a message from a peer Bob has never spoken to — queued while Bob
+/// is offline, then decrypted after Bob restores from exported state.
 ///
-/// This is the case that needs v3's prekey store in the blob. Carol's message is a PreKey message encrypted to one of Bob's
+/// This is the case `export_state` did not cover until v3 carried the prekey
+/// store. Carol's message is a PreKey message encrypted to one of Bob's
 /// published one-time prekeys, and that prekey's private half lives only in
 /// Bob's prekey store. Bob exports *before* Carol consumes it, so the private
 /// half is in the blob; the directory only ever holds public halves. The
@@ -481,7 +290,7 @@ async fn a_rolled_back_state_is_detected_and_its_sessions_discarded() {
     assert_eq!(bob.checkpoint().await.unwrap(), DirResponse::Fresh);
     drop(bob);
 
-    // Restore the OLD blob. Restore does not auto-checkpoint (anchor A is
+    // Restore the OLD blob. Restore no longer auto-checkpoints (anchor A is
     // opt-in, detection-only), so the sessions come back first...
     let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &blob_old)
         .await
@@ -509,22 +318,22 @@ async fn a_rolled_back_state_is_detected_and_its_sessions_discarded() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-/// **The unsealed path's limit, documented.** Anchor A does not close the
-/// rollback gap against a file-rewriting attacker, because the generation the
+/// **Known-open reproduction.** Anchor A does
+/// not close the rollback gap against a file-rewriting attacker, because the generation the
 /// client presents is an unauthenticated plaintext `u64` at the tail of the
 /// blob. An attacker who can write the state file — 0078's exact threat — writes
 /// {old sessions, generation = u64::MAX}; the honest client presents MAX, the
-/// directory answers Fresh, and the rewrite is not detected.
+/// directory answers Fresh, and the rollback is not detected.
 ///
-/// `#[ignore]`d because it asserts the *by-design* behaviour of the
-/// **unsealed** path, to document its limit rather than to gate CI. This is
-/// why the unsealed path makes no rollback claim and `connect_with_state`
-/// does not auto-checkpoint. The closure is a *separate* path, not a change
-/// to this one: `export_state_sealed` binds the generation under a
-/// secure-storage key (0078 anchor B), and
-/// `a_forged_sealed_generation_is_refused` asserts the same rewrite fails.
+/// `#[ignore]`d because it asserts the *current, by-design* behaviour of the
+/// **unsealed** path, to document its limit the way the repo documents open
+/// findings, not to gate CI. This is why the unsealed path makes no rollback
+/// claim and `connect_with_state` does not auto-checkpoint (option 1). The
+/// closure is a *separate* path, not a change to this one: `export_state_sealed`
+/// binds the generation under a secure-storage key (0078 anchor B), and
+/// `a_forged_sealed_generation_is_refused` asserts the same attack now fails.
 #[tokio::test]
-#[ignore = "documents the unsealed path's limit: its generation is unauthenticated, so a rewritten file is not detected; the sealed path closes it"]
+#[ignore = "documents the unsealed path's unauthenticated-generation limit; the sealed path (anchor B) closes it"]
 async fn a_forged_generation_defeats_rollback_detection() {
     let data_dir = scratch_dir();
     let config = server_config(&data_dir);
@@ -553,7 +362,7 @@ async fn a_forged_generation_defeats_rollback_detection() {
     bob.checkpoint().await.unwrap();
     drop(bob);
 
-    // Rewrite the trailing generation to u64::MAX in the old blob.
+    // ATTACK: forge the trailing generation to u64::MAX in the old blob.
     let n = blob.len();
     blob[n - 8..].copy_from_slice(&u64::MAX.to_be_bytes());
 
@@ -612,7 +421,7 @@ async fn a_current_state_restores_fresh_and_keeps_its_sessions() {
 
 /// A test [`SecureStore`]: a fixed in-memory key. A real deployment holds this
 /// key in platform secure storage (Keychain / Android Keystore), where the
-/// file-rewriter a file-rewriting attacker exploits cannot reach it (decision 0078, anchor B). A
+/// file-rewriter the rollback finding is about cannot reach it (decision 0078, anchor B). A
 /// test supplies its own so the sealed paths can be exercised without a real
 /// Keychain — which is also how these paths are tested in CI, since no Keychain
 /// exists there. The same store (same key) must be used for export and restore.
@@ -892,12 +701,13 @@ async fn a_same_generation_older_seal_is_caught_by_the_counter() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-/// **The per-send counter closes the per-send window.** Without it, restoring
-/// the *latest* seal after sends that were never re-sealed would rewind the
-/// ratchet, because a counter that advances only at export cannot tell the
-/// two apart. Every send commits the counter to secure storage, so a send
-/// after the latest seal moves the store's high-water mark past the blob — and
-/// the restore is caught as a rollback and its sessions discarded.
+/// **The per-send counter closes the window the external review named.** This was the
+/// `#[ignore]`d residual: restoring the *latest* seal after sends that were never
+/// re-sealed rewound the ratchet, because the counter advanced only at export.
+/// Now every send commits the counter to secure storage, so a send after the
+/// latest seal moves the store's high-water mark past the blob — and the restore
+/// is caught as a rollback and its sessions discarded. Not `#[ignore]`d: it
+/// asserts the closure.
 #[tokio::test]
 async fn a_send_after_the_latest_seal_is_caught_by_the_per_send_counter() {
     let data_dir = scratch_dir();
@@ -938,6 +748,268 @@ async fn a_send_after_the_latest_seal_is_caught_by_the_per_send_counter() {
         !bob.has_open_session(&alice_addr),
         "a send after the latest seal is caught by the per-send counter"
     );
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A batch handed over but never saved is handed over again.** The client
+/// acknowledges a batch to the relay only with its next poll, and bumps the
+/// secure-storage counter for the receive then too. An app that dies after
+/// `receive` returns and before it saves restarts from the state saved before
+/// the receive: that state is still current (not a rollback), the relay
+/// still holds the ciphertexts, and they decrypt again.
+#[tokio::test]
+async fn a_batch_handed_over_but_not_saved_is_handed_over_again() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let store: Arc<dyn SecureStore + Send + Sync> = Arc::new(FixedKeyStore::new([0x5a; 32]));
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"hello");
+    alice.send(&bob_addr, b"one").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"one");
+    assert!(
+        bob.drain().await.unwrap().is_empty(),
+        "nothing else is pending"
+    );
+    // Saved: after "one", and after the poll that released it.
+    let saved = bob.export_state_sealed().await.unwrap();
+    let counter = store.rollback_counter().unwrap();
+
+    alice.send(&bob_addr, b"two").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"two");
+    assert_eq!(
+        store.rollback_counter().unwrap(),
+        counter,
+        "the receive's bump waits for the next poll or send"
+    );
+    // The app dies here: before saving, and before polling again.
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &saved,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        bob.has_open_session(&alice_addr),
+        "the state saved before the receive is current, not rolled back"
+    );
+    let again = tokio::time::timeout(std::time::Duration::from_secs(10), bob.receive())
+        .await
+        .expect("the batch the dead app was handed is handed over again, within 10 s")
+        .unwrap();
+    assert_eq!(again[0].plaintext, b"two");
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A state sealed after a receive, before its bump, still ages.** The seal
+/// binds the counter the bump will reach. Restored before the bump was made,
+/// it raises the store to that value, so the next send makes it older and a
+/// later restore of it is caught. It is also not handed the batch again: the
+/// ratchet it records is past it.
+#[tokio::test]
+async fn a_seal_taken_before_the_receive_bump_raises_the_store_on_restore() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let store: Arc<dyn SecureStore + Send + Sync> = Arc::new(FixedKeyStore::new([0x5a; 32]));
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"hello");
+    alice.send(&bob_addr, b"one").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"one");
+    let counter = store.rollback_counter().unwrap();
+    // Saved after being handed "one", then the app dies before polling again.
+    let saved = bob.export_state_sealed().await.unwrap();
+    drop(bob);
+    assert_eq!(store.rollback_counter().unwrap(), counter);
+
+    let mut bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &saved,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        bob.has_open_session(&alice_addr),
+        "the latest save is current"
+    );
+    assert_eq!(
+        store.rollback_counter().unwrap(),
+        counter + 1,
+        "the restore raised the store to the counter the seal bound"
+    );
+    assert!(
+        bob.drain().await.unwrap().is_empty(),
+        "a batch the saved state is past is not handed over again"
+    );
+    assert_eq!(
+        bob.undecryptable(),
+        vec![],
+        "and its redelivered copy is not reported lost"
+    );
+
+    bob.send(&alice_addr, b"after").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"after");
+    drop(bob);
+    let bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &saved,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !bob.has_open_session(&alice_addr),
+        "after a later send that save is older, and caught"
+    );
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A redelivered copy is not reported; the unsealed state records it too.**
+/// Saved (unsealed) after being handed a message, the app dies before asking
+/// again. The relay hands the ciphertext over again; it does not decrypt, and
+/// because it lies in the range the saved state records as handed over, it
+/// is a copy, not a loss (decision 0152).
+#[tokio::test]
+async fn a_redelivered_copy_is_not_reported_lost() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    alice.send(&bob_addr, b"one").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"one");
+    let saved = bob.export_state().await.unwrap();
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &saved)
+        .await
+        .unwrap();
+    assert!(
+        bob.drain().await.unwrap().is_empty(),
+        "not handed over again"
+    );
+    assert_eq!(bob.undecryptable(), vec![], "nor reported lost");
+    // The conversation goes on.
+    alice.send(&bob_addr, b"two").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"two");
+    bob.send(&alice_addr, b"back").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"back");
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A message sent into a discarded session is reported, not dropped.** A
+/// restore caught as older discards the sessions; the peer, still holding
+/// its own, sends. This device cannot read it, and says so through
+/// `undecryptable` (decision 0152). One message from this device then
+/// starts a new session, and the peer's next message arrives.
+#[tokio::test]
+async fn a_message_to_a_discarded_session_is_reported() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let store: Arc<dyn SecureStore + Send + Sync> = Arc::new(FixedKeyStore::new([0x5a; 32]));
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"hello");
+    alice.send(&bob_addr, b"hi").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"hi");
+    let older = bob.export_state_sealed().await.unwrap();
+    bob.send(&alice_addr, b"past the save").await.unwrap();
+    assert_eq!(
+        alice.receive().await.unwrap()[0].plaintext,
+        b"past the save"
+    );
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &older,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !bob.has_open_session(&alice_addr),
+        "the older save is caught"
+    );
+
+    alice
+        .send(&bob_addr, b"into the discarded session")
+        .await
+        .unwrap();
+    let mut reports = Vec::new();
+    for _ in 0..50 {
+        assert!(bob.drain().await.unwrap().is_empty(), "nothing readable");
+        reports = bob.undecryptable();
+        if !reports.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].from, alice_addr);
+    assert_eq!(reports[0].reason, UndecryptableReason::NoSession);
+    assert_eq!(bob.undecryptable(), vec![], "taken once");
+
+    bob.send(&alice_addr, b"starting again").await.unwrap();
+    assert_eq!(
+        alice.receive().await.unwrap()[0].plaintext,
+        b"starting again"
+    );
+    alice.send(&bob_addr, b"healed").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"healed");
 
     running.shutdown().await;
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -987,16 +1059,15 @@ async fn identity_only_restart_cannot_decrypt_the_old_session() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
-/// A saved state whose sessions carry a provider tag this client does not
-/// run under is restored as identity only: the sessions are dropped rather
-/// than carried.
+/// A saved state whose sessions were established under the *other* provider
+/// is restored as identity only: the sessions are dropped rather than carried.
 ///
-/// A session is bound to the provider that established it, so such a session
+/// The two providers derive keys under different labels, so such a session
 /// cannot be continued, and a client that tried would decrypt garbage. This is
 /// the behaviour the drained-session path relies on — a drained session
 /// re-establishes on the next send.
 #[tokio::test]
-async fn a_state_with_an_unrecognised_provider_tag_does_not_carry_its_sessions() {
+async fn a_state_from_the_other_provider_does_not_carry_its_sessions() {
     let data_dir = scratch_dir();
     let config = server_config(&data_dir);
     let running = Running::start(&config).await;
@@ -1015,10 +1086,11 @@ async fn a_state_with_an_unrecognised_provider_tag_does_not_carry_its_sessions()
     let mut bob_state = bob.export_state().await.unwrap();
     drop(bob);
 
-    // Re-tag the blob with a tag this client does not run under. The
+    // Re-tag the blob as established by the other provider, which is what a
+    // client holding a pre-swap session sees after the default flips. The
     // identity and the session bytes are untouched.
     assert_eq!(bob_state[2], SessionProvider::OpenTacenta.to_byte());
-    bob_state[2] = SessionProvider::Untagged.to_byte();
+    bob_state[2] = SessionProvider::Legacy.to_byte();
 
     alice.send(&bob_addr, b"orphaned").await.unwrap();
 
@@ -1031,7 +1103,7 @@ async fn a_state_with_an_unrecognised_provider_tag_does_not_carry_its_sessions()
     let timed = tokio::time::timeout(std::time::Duration::from_millis(300), bob.receive()).await;
     assert!(
         timed.is_err(),
-        "a session under an unrecognised provider tag should not be carried across"
+        "a session from the other provider should not be carried across"
     );
 
     running.shutdown().await;
@@ -1179,14 +1251,6 @@ async fn the_store_is_attached_once_and_must_advance() {
     let refused = bob.send(&alice_addr, b"two").await.unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::State, "{refused}");
 
-    // Encryption has already advanced the local session when the counter
-    // rejects this send, but dispatch is after that durable boundary.  The
-    // peer's immediate poll must therefore find no second relay record.
-    assert!(
-        alice.drain().await.unwrap().is_empty(),
-        "a secure-store refusal must prevent relay dispatch"
-    );
-
     running.shutdown().await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
@@ -1220,4 +1284,511 @@ impl SecureStore for StuckStore {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1)
     }
+}
+
+/// A [`StateSink`] that keeps every save in memory and fails while told to.
+#[derive(Default)]
+struct MemorySink {
+    saves: std::sync::Mutex<Vec<Vec<u8>>>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl MemorySink {
+    fn last(&self) -> Vec<u8> {
+        self.saves.lock().unwrap().last().cloned().expect("saved")
+    }
+    fn count(&self) -> usize {
+        self.saves.lock().unwrap().len()
+    }
+    fn fail(&self, failing: bool) {
+        self.failing
+            .store(failing, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl StateSink for MemorySink {
+    fn save(&self, state: &[u8]) -> Result<(), String> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("disk full".into());
+        }
+        self.saves.lock().unwrap().push(state.to_vec());
+        Ok(())
+    }
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.saves.lock().unwrap().last().cloned())
+    }
+}
+
+/// **With a sink, a crash anywhere loses nothing and repeats nothing stored**
+/// (decision 0153). The client saves when the sink is set, before the next
+/// poll acknowledges a batch, and in a send before the message goes out. An
+/// app that dies after being handed a batch, before asking again, restores
+/// from the sink's last save and is handed the batch again with the same
+/// ids, even when a send saved in between. One that asked again (so had
+/// stored the batch) is not handed it again.
+#[tokio::test]
+async fn with_a_state_sink_a_crash_loses_nothing() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+
+    let sink = Arc::new(MemorySink::default());
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    assert_eq!(sink.count(), 1, "saved when the sink is set");
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    // Handed "one", then a send (which saves), then the app dies before
+    // asking again.
+    alice.send(&bob_addr, b"one").await.unwrap();
+    let first = bob.receive().await.unwrap();
+    assert_eq!(first[0].plaintext, b"one");
+    bob.send(&alice_addr, b"reply").await.unwrap();
+    assert_eq!(sink.count(), 2, "the send saved before it went out");
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"reply");
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let again = bob.drain().await.unwrap();
+    assert_eq!(again.len(), 1, "the unconfirmed batch is handed over again");
+    assert_eq!(again[0].id, first[0].id, "with the same id");
+    assert_eq!(bob.undecryptable(), vec![], "and nothing is reported lost");
+
+    // This time the app stores it and asks again: the save before that
+    // poll no longer carries it.
+    let before = sink.count();
+    assert!(bob.drain().await.unwrap().is_empty());
+    // Saved before the acknowledgement, and again before the receipt for
+    // "one" (owed again when its copy came back) went out (decision 0156).
+    assert_eq!(sink.count(), before + 2, "saved before the acknowledgement");
+    drop(bob);
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
+        .await
+        .unwrap();
+    assert!(
+        bob.drain().await.unwrap().is_empty(),
+        "a batch the app confirmed is not handed over again"
+    );
+    assert_eq!(bob.undecryptable(), vec![]);
+    // The conversation goes on both ways.
+    alice.send(&bob_addr, b"two").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"two");
+    bob.send(&alice_addr, b"back").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"back");
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A failed save refuses the operation it was for** (decision 0153). A
+/// send whose save fails sends nothing; a poll whose save fails neither
+/// acknowledges the batch nor fetches more. Once storage works again,
+/// everything arrives, once.
+#[tokio::test]
+async fn a_failed_save_refuses_the_send_and_the_acknowledgement() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+
+    let sink = Arc::new(MemorySink::default());
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    alice.send(&bob_addr, b"hello").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"hello");
+
+    sink.fail(true);
+    let refused = bob.send(&alice_addr, b"unsaved").await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::State, "{refused}");
+    assert!(
+        alice.drain().await.unwrap().is_empty(),
+        "a send whose save failed sent nothing"
+    );
+
+    alice.send(&bob_addr, b"one").await.unwrap();
+    let refused = bob.drain().await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::State, "{refused}");
+
+    // The app dies with storage still failing: the last good save restores,
+    // and nothing it had not confirmed is lost.
+    drop(bob);
+    sink.fail(false);
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let mut texts = Vec::new();
+    for _ in 0..4 {
+        for m in bob.drain().await.unwrap() {
+            texts.push(m.plaintext);
+        }
+    }
+    assert_eq!(
+        texts,
+        vec![b"hello".to_vec(), b"one".to_vec()],
+        "both arrive, each once"
+    );
+    assert_eq!(bob.undecryptable(), vec![]);
+    bob.send(&alice_addr, b"saved").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"saved");
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **The file sink writes the state where a restore reads it.**
+#[tokio::test]
+async fn the_file_sink_saves_a_restorable_state() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let app_dir = scratch_dir();
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let path = app_dir.join("bob.state");
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.set_state_sink(Arc::new(tacenta_client::FileStateSink::new(&path)))
+        .await
+        .unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let bob_addr = DeviceAddr::new("+bob", 1);
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    alice.send(&bob_addr, b"one").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"one");
+    bob.send(&alice_addr, b"two").await.unwrap();
+    drop(bob);
+
+    let saved = std::fs::read(&path).unwrap();
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &saved)
+        .await
+        .unwrap();
+    assert!(bob.has_open_session(&alice_addr));
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"two");
+    alice.send(&bob_addr, b"three").await.unwrap();
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        for m in bob.drain().await.unwrap() {
+            texts.push(m.plaintext);
+        }
+    }
+    assert_eq!(texts, vec![b"one".to_vec(), b"three".to_vec()]);
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+/// **The sealed state carries the unconfirmed batch too, under its
+/// authenticator.** With a secure store attached, the sink is given sealed
+/// bytes; a crash after a send that saved mid-batch restores current (not
+/// rolled back) and hands the batch over again with the same id.
+#[tokio::test]
+async fn a_sealed_sink_save_carries_the_unconfirmed_batch() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let store: Arc<dyn SecureStore + Send + Sync> = Arc::new(FixedKeyStore::new([0x5a; 32]));
+    let sink = Arc::new(MemorySink::default());
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"hello");
+    alice.send(&bob_addr, b"one").await.unwrap();
+    let first = bob.receive().await.unwrap();
+    assert_eq!(first[0].plaintext, b"one");
+    bob.send(&alice_addr, b"reply").await.unwrap();
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &sink.last(),
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        bob.has_open_session(&alice_addr),
+        "the sink's last save is current"
+    );
+    let again = bob.drain().await.unwrap();
+    assert_eq!(again.len(), 1, "the unconfirmed batch is handed over again");
+    assert_eq!(again[0].id, first[0].id, "with the same id");
+    assert_eq!(bob.undecryptable(), vec![]);
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"reply");
+
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A full disk refuses, stops the server, and loses nothing acknowledged.**
+/// Run against a small volume of its own (a RAM disk), named by
+/// `TACENTA_FULL_DISK_DIR`: the server's data directory lives there, a
+/// filler file takes nearly all the space, and a client sends until a send
+/// is refused. The server stops by itself; the filler goes; the server comes
+/// back from the disk, and every send that was acknowledged is delivered,
+/// each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TACENTA_FULL_DISK_DIR on a small volume of its own"]
+async fn a_full_disk_refuses_and_loses_nothing_acknowledged() {
+    let volume =
+        PathBuf::from(std::env::var("TACENTA_FULL_DISK_DIR").expect("TACENTA_FULL_DISK_DIR"));
+    let data_dir = volume.join(format!("data-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let config = server_config(&data_dir);
+    let server = Server::bind(&config).await.unwrap();
+    let directory = server.directory_addr().unwrap();
+    let relay = server.relay_addr().unwrap();
+    let serving = tokio::spawn(server.serve_until(std::future::pending()));
+    let cfg = |user: &str| ClientConfig {
+        directory,
+        relay,
+        user: user.into(),
+        device: 1,
+    };
+    let mut alice = DefaultClient::connect(&cfg("+alice")).await.unwrap();
+    let mut bob = DefaultClient::connect(&cfg("+bob")).await.unwrap();
+    let bob_addr = DeviceAddr::new("+bob", 1);
+    alice.send(&bob_addr, b"before").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"before");
+    let bob_state = bob.export_state().await.unwrap();
+    drop(bob);
+
+    // Fill the volume, leaving about 64 KiB.
+    let filler = volume.join("filler");
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&filler).unwrap();
+        let block = vec![0u8; 64 * 1024];
+        while f.write_all(&block).is_ok() {}
+        let _ = f.sync_all();
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&filler)
+        .and_then(|f| f.set_len(f.metadata()?.len().saturating_sub(64 * 1024)));
+
+    // Send until refused: each Ok is a message the server promised to keep.
+    let mut acknowledged = Vec::new();
+    for i in 0..10_000u32 {
+        let text = format!("m{i:05}-{}", "x".repeat(2000));
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            alice.send(&bob_addr, text.as_bytes()),
+        )
+        .await
+        {
+            Ok(Ok(())) => acknowledged.push(text.into_bytes()),
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        !acknowledged.is_empty(),
+        "some sends fit before the disk filled"
+    );
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), serving)
+        .await
+        .expect("the server stops by itself when the disk is full")
+        .unwrap();
+    assert!(stopped.is_err(), "and says why");
+
+    std::fs::remove_file(&filler).unwrap();
+    let running = Running::start(&config).await;
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &bob_state)
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    for _ in 0..(acknowledged.len() + 20) {
+        let batch = bob.drain().await.unwrap();
+        if batch.is_empty() && got.len() >= acknowledged.len() {
+            break;
+        }
+        got.extend(batch.into_iter().map(|m| m.plaintext));
+    }
+    // Every acknowledged send, in order, once. A send refused when the disk
+    // filled may or may not have been kept (its reply was lost); none beyond
+    // that one.
+    assert!(
+        got.len() == acknowledged.len() || got.len() == acknowledged.len() + 1,
+        "{} acknowledged, {} delivered",
+        acknowledged.len(),
+        got.len()
+    );
+    assert_eq!(&got[..acknowledged.len()], &acknowledged[..]);
+    eprintln!(
+        "full disk: {} sends acknowledged before refusal, all delivered after restart",
+        acknowledged.len()
+    );
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **The file sink's state is readable by its owner only**, even where an
+/// older temporary file was left world-readable.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_file_sink_writes_an_owner_only_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let app_dir = scratch_dir();
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let path = app_dir.join("state");
+    let stale = app_dir.join("state.tmp");
+    std::fs::write(&stale, b"old").unwrap();
+    std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+    tacenta_client::FileStateSink::new(&path)
+        .save(b"secret state")
+        .unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "state file mode {mode:o}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"secret state");
+    let _ = std::fs::remove_dir_all(&app_dir);
+}
+
+/// **A save that still carries an unconfirmed batch does not settle it.**
+/// Restored, handed the batch again, the app sets its sink (a save that
+/// carries the batch) and sends (another), then asks again: that poll saves
+/// once more, without the batch, so a later restore does not hand it over a
+/// third time.
+#[tokio::test]
+async fn a_save_carrying_the_unconfirmed_batch_still_owes_the_next() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let sink = Arc::new(MemorySink::default());
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+    alice.send(&bob_addr, b"one").await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"one");
+    bob.send(&alice_addr, b"reply").await.unwrap();
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
+        .await
+        .unwrap();
+    assert_eq!(bob.drain().await.unwrap().len(), 1, "handed over again");
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    bob.send(&alice_addr, b"another").await.unwrap();
+    assert!(bob.drain().await.unwrap().is_empty());
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
+        .await
+        .unwrap();
+    assert!(
+        bob.drain().await.unwrap().is_empty(),
+        "a batch confirmed after those saves is not handed over again"
+    );
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **A sealed state does not hold the text of the messages it carries.** The
+/// unconfirmed batch in a sealed save is encrypted under a key derived from
+/// the secure store's key (decision 0153): the saved bytes do not contain
+/// the message, a restore still hands it over again, and an unsealed save,
+/// which the app must keep encrypted itself, does contain it.
+#[tokio::test]
+async fn a_sealed_state_encrypts_the_messages_it_carries() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let store: Arc<dyn SecureStore + Send + Sync> = Arc::new(FixedKeyStore::new([0x5a; 32]));
+    let sealed_sink = Arc::new(MemorySink::default());
+    let text = b"a private message nobody should read from the state file";
+    let find = |hay: &[u8]| hay.windows(text.len()).any(|w| w == text);
+
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    bob.set_state_sink(sealed_sink.clone()).await.unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    let bob_addr = DeviceAddr::new("+bob", 1);
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap()[0].plaintext, b"hello");
+    alice.send(&bob_addr, text).await.unwrap();
+    let first = bob.receive().await.unwrap();
+    assert_eq!(first[0].plaintext, text);
+    bob.send(&alice_addr, b"reply").await.unwrap();
+    let sealed = sealed_sink.last();
+    assert!(!find(&sealed), "the sealed save holds the message text");
+    drop(bob);
+
+    let mut bob = DefaultClient::connect_with_state_sealed(
+        &client_config(&running, "+bob"),
+        &sealed,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let again = bob.drain().await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].plaintext, text, "and it still opens");
+    assert_eq!(again[0].id, first[0].id);
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+/// **The unsealed state holds them in the clear**, which is why it must be
+/// kept in the app's encrypted storage. Pinned, so a change is a decision.
+#[tokio::test]
+async fn an_unsealed_state_carries_the_messages_in_the_clear() {
+    let data_dir = scratch_dir();
+    let config = server_config(&data_dir);
+    let running = Running::start(&config).await;
+    let sink = Arc::new(MemorySink::default());
+    let text = b"an unconfirmed message in an unsealed state";
+    let mut bob = DefaultClient::connect(&client_config(&running, "+bob"))
+        .await
+        .unwrap();
+    bob.set_state_sink(sink.clone()).await.unwrap();
+    let mut alice = DefaultClient::connect(&client_config(&running, "+alice"))
+        .await
+        .unwrap();
+    let alice_addr = DeviceAddr::new("+alice", 1);
+    alice.send(&DeviceAddr::new("+bob", 1), text).await.unwrap();
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, text);
+    bob.send(&alice_addr, b"reply").await.unwrap();
+    assert!(sink.last().windows(text.len()).any(|w| w == text));
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

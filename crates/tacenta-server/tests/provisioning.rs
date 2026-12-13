@@ -41,6 +41,7 @@ async fn a_signed_in_user_provisions_a_device_under_its_handle() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -48,6 +49,7 @@ async fn a_signed_in_user_provisions_a_device_under_its_handle() {
     let accounts_addr = server.accounts_addr().unwrap();
     let provisioning_addr = server.provisioning_addr().unwrap();
     let directory_addr = server.directory_addr().unwrap();
+    let state = server.directory_for_test();
     tokio::spawn(server.serve());
 
     // Sign up a tenant and a user, then sign in for a session token.
@@ -86,15 +88,24 @@ async fn a_signed_in_user_provisions_a_device_under_its_handle() {
         },
     );
 
-    // The directory now resolves the account's handle to that identity.
+    // The directory now binds the account's handle to that identity, and
+    // refuses an anonymous lookup of it (the default; a caller in the tenant
+    // finds it with the authenticated lookup).
+    let found = state
+        .lock()
+        .unwrap()
+        .identity(&DeviceAddr::new("acme/alice", 1))
+        .map(<[u8]>::to_vec);
+    assert_eq!(
+        found,
+        Some(identity),
+        "the handle holds the provisioned identity"
+    );
     let mut dir = DirConnection::connect(directory_addr).await.unwrap();
-    let DirResponse::Found {
-        identity: found, ..
-    } = dir.lookup(&DeviceAddr::new("acme/alice", 1)).await.unwrap()
-    else {
-        panic!("the handle should be bound");
-    };
-    assert_eq!(found, identity, "the handle holds the provisioned identity");
+    assert_eq!(
+        dir.lookup(&DeviceAddr::new("acme/alice", 1)).await.unwrap(),
+        DirResponse::Unauthorized
+    );
 
     // A bad session token cannot provision (checked before anything else).
     let mut prov2 = ProvisionConnection::connect(provisioning_addr)

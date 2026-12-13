@@ -1,40 +1,35 @@
 /**
- * @tacenta/sdk: end-to-end encrypted messaging for your app, in browsers
- * and Node (decision record 0090, step 4).
+ * @tacenta/sdk: end-to-end encrypted messaging for your app, on Node. It
+ * does not run in a browser, a Chrome extension included: a browser can
+ * neither protect keys at rest from the page's scripts nor keep a counter
+ * that a rewrite of the site's data cannot roll back, so it refuses there.
  *
- * The protocol, the sessions and the persisted state are the same Rust the
- * native clients run, compiled to WebAssembly. This file is the head: it
- * fetches the server's service document, opens one WebSocket per service
- * when the client asks, and gives the Rust facade a JavaScript shape.
+ * The protocol, the sessions and the kept state are the same Rust the
+ * native clients run, compiled to WebAssembly; the calls are the same five
+ * as on every head (decision 0157).
  *
- *     const tenant = await Tacenta.connect("tct_your_api_key");
+ *     const tenant = await Tenant.connect("tct_your_api_key");
  *     await tenant.signUp("alice", "correct horse");
- *     const alice = await tenant.signIn("alice", "correct horse");
+ *     const alice = await tenant.signIn("alice", "correct horse", {
+ *       sink: fileStateSink("alice.state"),
+ *       store: osKeychainStore("com.example.alice"),
+ *     });
  *     const bob = await alice.find("bob");
  *     if (bob) await alice.send(bob, "hello");
- *     for await (const m of alice.inbound()) console.log(m.from, m.text());
+ *     for await (const item of alice.messages()) {
+ *       if (item.kind === "message") console.log(item.message.from, item.message.content);
+ *       else console.log(`a message from ${item.from} could not be read`);
+ *     }
  */
 
 import { TacentaHandle, Client as WasmClient } from "../wasm/tacenta.js";
-import { openSocket, ready } from "./socket.js";
+import { documentUrl, openSocket, ready } from "./socket.js";
 
 /** Where the document that names the services lives on a server. */
 export const WELL_KNOWN_PATH = "/.well-known/tacenta";
 
 /** The hosted service. */
 export const DEFAULT_SERVER = "tacenta.com";
-
-/** The service document a server publishes; `ws` is what this head uses. */
-export interface ServiceDocument {
-  version: number;
-  server_name: string;
-  directory: string;
-  relay: string;
-  accounts: string;
-  provisioning: string;
-  tls: "none" | "web-pki" | { "private-ca": { trust_anchors_pem: string } };
-  ws?: string;
-}
 
 /**
  * The kinds of `TacentaError`, the same on every head (decision record
@@ -56,13 +51,10 @@ export const ERROR_KINDS = [
   "serverFailure",
   "state",
   "storeUnavailable",
+  "unsupportedPlatform",
   "invalidArgument",
   "internal",
 ] as const;
-
-/** What a sign-in found; see `Client.restoreOutcome`. */
-export const RESTORE_OUTCOMES = ["fresh", "resumed", "sessionsDiscarded"] as const;
-export type RestoreOutcome = (typeof RESTORE_OUTCOMES)[number];
 
 /** What an app can branch on: the kind of a `TacentaError`. */
 export type ErrorKind = (typeof ERROR_KINDS)[number];
@@ -100,142 +92,315 @@ async function wrap<T>(call: () => T | Promise<T>): Promise<T> {
   }
 }
 
-/** A message received by a client. */
+/**
+ * What a message carries (decision 0159). `send` also takes a string, as
+ * text.
+ *
+ * - `text`: the size limit only.
+ * - `location`: a place for the app to show on a map. Degrees, carried to
+ *   1e-7 degree; latitude -90 to 90, longitude -180 to 180; the label at
+ *   most 256 bytes.
+ * - `paymentRequest`: data only; the SDK moves no money. The amount is in
+ *   the currency's minor unit (cents), a whole number from 1 to
+ *   `Number.MAX_SAFE_INTEGER`; the currency three letters A to Z; the memo
+ *   at most 1024 bytes and the reference 256.
+ * - `custom`: an app's own kind of message, under a name of 1 to 64 bytes
+ *   of a to z, 0 to 9, `.`, `-` and `_`.
+ * - `unsupported`: content this version cannot read; show it as a message
+ *   this version cannot display. Never sent.
+ *
+ * Content that breaks a rule is refused with `invalidArgument`.
+ */
+export type Content =
+  | { kind: "text"; text: string }
+  | {
+      kind: "location";
+      latitude: number;
+      longitude: number;
+      accuracyMeters?: number;
+      label?: string;
+    }
+  | {
+      kind: "paymentRequest";
+      amount: number;
+      currency: string;
+      memo?: string;
+      reference?: string;
+    }
+  | { kind: "custom"; name: string; data: Uint8Array }
+  | { kind: "unsupported" };
+
+/** A message, decrypted. */
 export class Message {
   constructor(
     /** The sender, `user/device`. */
     public readonly from: string,
-    /** The decrypted bytes. */
-    public readonly plaintext: Uint8Array,
+    /** What it carries. */
+    public readonly content: Content,
+    /**
+     * Stable across redelivery: a message handed over again after a crash
+     * has the same id, so an app that stores by id stores it once.
+     */
+    public readonly id: string,
   ) {}
+}
 
-  /** The plaintext as UTF-8 text. */
-  text(): string {
-    return new TextDecoder().decode(this.plaintext);
+const toHex = (bytes: Uint8Array): string =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
+const fromHex = (hex: string): Uint8Array =>
+  Uint8Array.from(hex.match(/../g) ?? [], (b) => parseInt(b, 16));
+
+/** Content as the client reads it: JSON, with custom data in hex. */
+function contentJson(content: Content | string): string {
+  if (typeof content === "string") return JSON.stringify({ kind: "text", text: content });
+  if (content === null || typeof content !== "object") {
+    throw new TacentaError("invalidArgument", "content must be a string or a Content");
+  }
+  if (content.kind === "custom") {
+    if (!(content.data instanceof Uint8Array)) {
+      throw new TacentaError("invalidArgument", "a custom content's data must be a Uint8Array");
+    }
+    return JSON.stringify({ ...content, data: toHex(content.data) });
+  }
+  return JSON.stringify(content);
+}
+
+/** Content from the client's JSON. Absent optional fields are left out. */
+function contentOf(json: string): Content {
+  const raw = JSON.parse(json);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) if (v !== null) out[k] = v;
+  if (out.kind === "custom") out.data = fromHex(String(out.data));
+  return out as Content;
+}
+
+/**
+ * What arrives, in order: a message, or notice that a message from `from`
+ * arrived and could not be read (its content is lost to this device, for
+ * instance after an older backup was restored; given once per sender until
+ * one of their messages reads again), or notice that this device's sessions
+ * were discarded at sign-in (`sessionsReset`: its saved state was found
+ * older than one already seen, by the secure store's counter or by the
+ * server; contacts' next messages start new sessions and what they sent
+ * under the old ones is lost; tell the user, since the server alone can
+ * cause this). Within one delivery, notices come before the messages that
+ * arrived with them.
+ */
+export type Incoming =
+  | { kind: "message"; message: Message }
+  | { kind: "unreadable"; from: string }
+  | { kind: "sessionsReset" };
+
+/**
+ * The store that makes sealed state rollback-resistant: a 32-byte key and a
+ * counter that only goes up, both kept in the operating system's secure
+ * storage (a keychain), never beside the state.
+ *
+ * Throw an error whose `kind` is `"storeUnavailable"` when the storage exists
+ * but cannot be reached now (a locked keychain); the client reports that kind
+ * so the app can retry. Anything else thrown is reported as `"state"`.
+ */
+export interface SecureStore {
+  /** The wrapping key: 32 bytes, created on first use, the same on every run. */
+  wrapKey(): Promise<Uint8Array>;
+  /** The highest counter value committed, or `0n` if none has been. */
+  rollbackCounter(): Promise<bigint>;
+  /**
+   * Store `value` as the counter if it is higher than the one held, durably,
+   * before the promise resolves. Never lower it.
+   */
+  commitRollbackCounter(value: bigint): Promise<void>;
+}
+
+/**
+ * Where a client's state is saved. The client calls `save` with the full
+ * sealed state at sign-in and whenever it changes, and `load` once, at
+ * sign-in. Resolve `save` once the bytes are durable; reject to refuse the
+ * operation the save was for. `load` resolves to what was saved last, or
+ * null if nothing was; reject if it cannot tell, which stops the sign-in
+ * rather than start a new identity over the saved one. The seal
+ * authenticates the device's keys but does not encrypt them, so keep the
+ * bytes private. `fileStateSink` is ready made.
+ */
+export interface StateSink {
+  save(state: Uint8Array): Promise<void>;
+  load(): Promise<Uint8Array | null>;
+}
+
+/**
+ * How a signed-in client keeps its state: where it is saved, and the secure
+ * store it is sealed under (`osKeychainStore`). Without it nothing is kept,
+ * and the next sign-in is a new device identity, which suits a bot or a
+ * test, not a person.
+ */
+export interface KeepState {
+  sink: StateSink;
+  store: SecureStore;
+}
+
+/**
+ * A `StateSink` that keeps the state in one file at `path`, written
+ * atomically: a temporary file beside it, fsync, rename, then fsync of the
+ * directory (skipped on Windows, where a directory cannot be opened for it).
+ * On Unix the file is readable by its owner only (mode 0600) from the moment
+ * it exists, and a file saved over is replaced by an owner-only one. The
+ * temporary file has a fresh random name each time and is created
+ * exclusively, so a file or link already at that name is never opened; it is
+ * removed if the save fails. The directory must exist; put the file where
+ * only the app can read it.
+ */
+export function fileStateSink(path: string): StateSink {
+  return {
+    async save(state: Uint8Array): Promise<void> {
+      const { open, rename, unlink } = await import("node:fs/promises");
+      const { constants } = await import("node:fs");
+      const { randomBytes } = await import("node:crypto");
+      const { dirname } = await import("node:path");
+      // O_EXCL fails on anything already at the name, a link included, dangling
+      // or not; O_NOFOLLOW is added where the platform has it.
+      const flags =
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+      let temp = "";
+      let file: import("node:fs/promises").FileHandle | undefined;
+      for (let attempt = 1; file === undefined; attempt++) {
+        temp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+        try {
+          file = await open(temp, flags, 0o600);
+        } catch (e) {
+          if ((e as { code?: string }).code !== "EEXIST" || attempt >= 8) throw e;
+        }
+      }
+      try {
+        try {
+          await file.writeFile(state);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(temp, path);
+      } catch (e) {
+        // The temporary file was created here, exclusively, so removing it
+        // touches nothing else.
+        await unlink(temp).catch(() => {});
+        throw e;
+      }
+      if (process.platform === "win32") return;
+      const dir = await open(dirname(path), "r");
+      try {
+        await dir.sync();
+      } finally {
+        await dir.close();
+      }
+    },
+    async load(): Promise<Uint8Array | null> {
+      const { readFile } = await import("node:fs/promises");
+      try {
+        return new Uint8Array(await readFile(path));
+      } catch (e) {
+        if ((e as { code?: string }).code === "ENOENT") return null;
+        throw e;
+      }
+    },
+  };
+}
+
+/**
+ * This head runs on Node only. A browser (a Chrome extension included) has
+ * no storage that protects keys from the page's scripts or resists rollback,
+ * so the head refuses there rather than offer weaker protection.
+ */
+function requireNode(): void {
+  const g = globalThis as { process?: { versions?: { node?: string } }; window?: unknown; document?: unknown; chrome?: { runtime?: unknown } };
+  const browser = g.window !== undefined || g.document !== undefined || g.chrome?.runtime !== undefined;
+  if (browser || !g.process?.versions?.node) {
+    throw new TacentaError(
+      "unsupportedPlatform",
+      "the Tacenta TypeScript SDK runs on Node only: a browser cannot keep keys or the rollback counter safe",
+    );
   }
 }
 
-export interface ConnectOptions {
-  /** The server's host name; the document is fetched from `https://{server}/.well-known/tacenta`. */
-  server?: string;
-  /** The document's URL, for a local development gateway (`http://127.0.0.1:4780/.well-known/tacenta`). */
-  documentUrl?: string;
-  /**
-   * A document already in hand; skips the fetch and the origin check, so
-   * the caller vouches for it. A plaintext (`ws://`) carriage is still
-   * refused unless it is on loopback or `allowPlaintext` is set.
-   */
-  document?: ServiceDocument;
-  /** Accept a plaintext carriage off loopback in `document`: a LAN test rig, never production. */
-  allowPlaintext?: boolean;
-}
-
-/** A signed-in client: one user on one device. */
+/** One user signed in on one device. */
 export class Client {
   /** @internal */
   constructor(private readonly inner: WasmClient) {}
 
-  /** This client's address, `user/device`. */
+  /** This device's address, `user/device`. */
   get address(): string {
     return this.inner.address();
   }
 
-  /**
-   * What the sign-in found: `"fresh"` (no sessions restored), `"resumed"`,
-   * or `"sessionsDiscarded"` (a restored state was older than one already
-   * seen, so its sessions were dropped and the identity kept). This head
-   * has no sealed restore, so it reports the first two.
-   */
-  async restoreOutcome(): Promise<RestoreOutcome> {
-    const raw = await wrap(() => this.inner.restoreOutcome());
-    return (RESTORE_OUTCOMES as readonly string[]).includes(raw) ? (raw as RestoreOutcome) : "sessionsDiscarded";
-  }
-
-  /** Look a username up in the tenant; the address to send to, or undefined. */
+  /** Look a username up in this tenant: its address, or undefined. */
   async find(username: string): Promise<string | undefined> {
     return await wrap(() => this.inner.find(username));
   }
 
-  /** Send to an address (`user/device`): bytes, or text encoded as UTF-8. */
-  async send(to: string, plaintext: Uint8Array | string): Promise<void> {
-    if (typeof plaintext !== "string" && !(plaintext instanceof Uint8Array)) {
-      // An ArrayBuffer or a DataView has no `length`, and the module would
-      // copy nothing and send an empty message without a word.
-      throw new TacentaError("invalidArgument", "plaintext must be a string or a Uint8Array");
+  /**
+   * Send content to an address (`user/device`): a string is text. Content
+   * that breaks a rule is refused with `invalidArgument` and nothing is
+   * sent. Kept and resent until the recipient's device confirms it: once this
+   * resolves, do not send it again, even after a network failure.
+   */
+  async send(to: string, content: Content | string): Promise<void> {
+    if (typeof to !== "string") {
+      throw new TacentaError("invalidArgument", "to must be an address, user/device");
     }
-    const bytes = typeof plaintext === "string" ? new TextEncoder().encode(plaintext) : plaintext;
-    await wrap(() => this.inner.send(to, bytes));
+    const json = contentJson(content);
+    await wrap(() => this.inner.send(to, json));
   }
 
-  /** Fetch and decrypt what is waiting. */
-  async receive(): Promise<Message[]> {
-    const raw = await wrap(() => this.inner.receive());
-    return raw.map((m) => new Message(m.from, m.plaintext));
-  }
 
   /**
-   * Inbound messages one at a time, as they arrive: `receive` flattened,
-   * for `for await (const m of client.inbound())`. A message goes to
-   * whichever loop is running, so run one per client. It ends only by
-   * throwing.
+   * What arrives, one at a time, in order, for
+   * `for await (const item of client.messages())`. It ends once the client
+   * is shut down. Run one loop per client; a send goes through while it
+   * waits.
    */
-  async *inbound(): AsyncGenerator<Message, void, void> {
+  async *messages(): AsyncGenerator<Incoming, void, void> {
     for (;;) {
-      for (const m of await this.receive()) yield m;
+      const item = await wrap(() => this.inner.next());
+      if (item === undefined) return;
+      if (item.kind === "message") {
+        yield { kind: "message", message: new Message(item.from, contentOf(item.content!), item.id!) };
+      } else if (item.kind === "sessionsReset") {
+        yield { kind: "sessionsReset" };
+      } else {
+        yield { kind: "unreadable", from: item.from };
+      }
     }
   }
 
   /**
-   * The identity and live sessions, to persist and resume with
-   * `Tacenta.signInWithState`. Keeping the same identity across runs is
-   * what lets conversations continue.
-   *
-   * The bytes carry private keys: keep them app-private and encrypted at
-   * rest (IndexedDB is neither on its own), store only the latest copy,
-   * and export again after every send and receive, since a restore of an
-   * older copy rewinds sessions.
+   * Stop: a `messages` loop that is waiting ends, and later calls are
+   * refused. Resolves once nothing more can be taken from the server.
    */
-  async exportState(): Promise<Uint8Array> {
-    return await wrap(() => this.inner.exportState());
+  async shutdown(): Promise<void> {
+    await this.inner.shutdown();
   }
 }
 
-/** One tenant's handle: build it once, sign users up and in through it. */
-export class Tacenta {
+/** One tenant on one server, from its API key: signs users up and in. */
+export class Tenant {
   /** @internal */
-  private constructor(
-    private readonly handle: TacentaHandle,
-    /** The document the handle was built from. */
-    public readonly document: ServiceDocument,
-  ) {}
+  private constructor(private readonly handle: TacentaHandle) {}
 
   /**
-   * Connect to a server: fetch its service document and prepare to reach
-   * its services over the WebSocket carriage the document names.
+   * Connect with the tenant's API key to hosted Tacenta, or to the
+   * self-hosted server named by `server`, or to a development server on this
+   * machine (`localhost:4780`).
    */
-  static async connect(apiKey: string, options: ConnectOptions = {}): Promise<Tacenta> {
+  static async connect(apiKey: string, server: string = DEFAULT_SERVER): Promise<Tenant> {
+    requireNode();
     await wrap(ready);
-    if (options.document) {
-      // A document the caller vouches for: no origin check, like the native
-      // client's from_document.
-      const handle = await wrap(() =>
-        TacentaHandle.fromDocument(
-          apiKey,
-          JSON.stringify(options.document),
-          openSocket,
-          options.allowPlaintext ?? false,
-        ),
-      );
-      return new Tacenta(handle, options.document);
-    }
-    const url = documentUrl(options);
+    const url = documentUrl(server);
     const document = await fetchDocument(url);
-    // The guarded path: the Rust side holds the document to what a document
-    // from that origin may say, with the native client's rule and tests.
+    // The Rust side holds the document to what a document from that origin
+    // may say, with the native client's rule and tests.
     const handle = await wrap(() =>
       TacentaHandle.connect(apiKey, url, JSON.stringify(document), openSocket),
     );
-    return new Tacenta(handle, document);
+    return new Tenant(handle);
   }
 
   /** Create a user in this tenant. */
@@ -243,37 +408,14 @@ export class Tacenta {
     await wrap(() => this.handle.signUp(username, password));
   }
 
-  /** Sign a user in on `device` with a fresh device identity. */
-  async signIn(username: string, password: string, device = 1): Promise<Client> {
-    checkDevice(device);
-    return new Client(await wrap(() => this.handle.signIn(username, password, device)));
-  }
-
-  /** Sign in resuming state from `Client.exportState`. */
-  async signInWithState(
-    username: string,
-    password: string,
-    state: Uint8Array,
-    device = 1,
-  ): Promise<Client> {
-    checkDevice(device);
-    if (!(state instanceof Uint8Array)) {
-      throw new TacentaError("invalidArgument", "state must be the Uint8Array exportState returned");
+  /** Sign a user in on this device, keeping its state as `keep` says. */
+  async signIn(username: string, password: string, keep?: KeepState): Promise<Client> {
+    if (keep !== undefined && (!keep?.sink || !keep?.store)) {
+      throw new TacentaError("invalidArgument", "keeping state takes both a sink and a store");
     }
     return new Client(
-      await wrap(() => this.handle.signInWithState(username, password, device, state)),
+      await wrap(() => this.handle.signIn(username, password, keep?.sink, keep?.store)),
     );
-  }
-
-}
-
-/**
- * A device number is one byte on the wire and 1 is the first; the module
- * would otherwise take the value modulo 256 and sign in the wrong device.
- */
-function checkDevice(device: number): void {
-  if (!Number.isInteger(device) || device < 1 || device > 255) {
-    throw new TacentaError("invalidArgument", `device must be an integer from 1 to 255, not ${device}`);
   }
 }
 
@@ -289,9 +431,11 @@ function shown(url: string): string {
   }
 }
 
-function documentUrl(options: ConnectOptions): string {
-  if (options.documentUrl) return options.documentUrl;
-  return `https://${options.server ?? DEFAULT_SERVER}${WELL_KNOWN_PATH}`;
+
+/** The service document a server publishes; `ws` is what this head uses. */
+interface ServiceDocument {
+  version: number;
+  ws?: string;
 }
 
 async function fetchDocument(url: string): Promise<ServiceDocument> {
@@ -316,3 +460,5 @@ async function fetchDocument(url: string): Promise<ServiceDocument> {
     throw new TacentaError("discovery", `service discovery failed: ${shown(url)}: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
+
+export { osKeychainStore } from "./keychain.js";

@@ -67,8 +67,8 @@ recorded, not silent.
 - **An async store trait + server wiring.** To let the server run on Postgres,
   the account operations become an async trait both stores implement, and the
   transport handler and server construction select one. That is the next slice.
-- **A CI Postgres.** A service container so the DB integration tests run in
-  CI, not only locally.
+- **A CI Postgres.** A service container (or a provisioned database on the
+  self-hosted runner) so the DB integration tests run in CI, not only locally.
 - **Directory and relay on Postgres.** Accounts are the relational, uniqueness-
   heavy store; the directory (identity/prekey bindings) and the relay (the
   message queue) get their own Postgres stores next, replacing their snapshots.

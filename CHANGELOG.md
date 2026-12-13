@@ -3,200 +3,235 @@
 One section per release tag, newest first; the section for the next tag
 sits at the top under its version before the tag exists, and
 `tooling/check-versions.sh` refuses a tag without one (`docs/releasing.md` has
-the order of a release). Dates are the day the tag was pushed. Release tags are
-cut in the release pipeline, not in this repository. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
+the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
-**Versions and this tree.** The manifests in this tree (`Cargo.toml`,
-`sdk/typescript/package.json` and its lockfile,
-`bindings/android/lib/build.gradle.kts`) say 1.11.5, and have since the first
-commit. The sections below for v1.11.6, v1.12.0 and v1.12.1 record releases
-whose version bump is not in this tree, so
-`tooling/check-versions.sh --tag v1.12.1` fails here: the tree is 1.11.5. Later
-releases exist (the conformance transcripts under `tacenta.com/dl/conformance/`
-include v1.12.2 and v1.12.3) and have no section in this file. This repository
-states no versioning policy. Read the 1.x numbers as release labels and not as a
-compatibility promise: v1.7.0 and v1.8.0 changed the public API of the heads in
-minor releases.
+## v1.13.1 (2026-12-13)
 
-## Unreleased
-
-The changes on this tree's `main` after the v1.12.1 release of 2026-09-11.
-Which of them a later release carries is not recorded here.
-
-- tacenta-core moves from `fb89b15` to `e06f8f4`, in four steps: `c7499a9`
-  (pinned 2026-09-14), `b8c924d` (2026-09-20), `5a8f90c` (2026-09-29, a
-  tacenta-core commit of 2026-09-28) and `e06f8f4` (2026-09-30, #29).
-  `b8c924d` is the session lifecycle carve-out and the Session L4 stack.
-  - Prekey stores are saved in format `0x05`. Formats `0x01` to `0x04` are
-    still read, and a store saved in `0x05` cannot be read by 1.12.1 or earlier,
-    which refuse its version byte. A store in format `0x02`, `0x03` or `0x04`
-    whose last-resort replay record is not empty loads with its live last-resort
-    keys closed: a last-resort handshake that names one is refused until the key
-    is rotated, and nothing in this SDK rotates it. A format `0x01` store has no
-    record and loads with none remembered. The session format is unchanged.
-    This qualifies the v1.12.0 line "Stores saved by earlier releases still
-    load": they load, and one whose record was not empty loads with its live
-    last-resort keys closed.
-  - The last-resort replay record identifies a handshake by the shared secret it
-    derives, so two spellings of one ephemeral key are one entry.
-  - Where the published advisories' fixes are in these revisions, checked
-    against their history: the fix for GHSA-cgvw-9r5f-xrxp (`36b5db2`) is in all
-    four of `fb89b15`, `c7499a9`, `b8c924d` and `5a8f90c`. The fix for
-    GHSA-v95x-f6p3-4qxg (`ca3eba85`) is in `b8c924d` and `5a8f90c` and not in
-    `c7499a9`. GHSA-9hv6-fr6w-9758 was fixed in three changes (`ca3eba85`,
-    `b856b40`, `fa7cd1bd`): `b8c924d` has the first and `5a8f90c` has all three.
-    The fix for GHSA-r8w8-4rg9-mxhm (`e06f8f41`, merged 2026-09-29) is in none of
-    the first three and is in `e06f8f4`, the revision this tree pins now.
-- `CryptoProvider`, the seam a crypto backend implements, has three new
-  required methods, `establish_session_for`, `encrypt_with_outcome` and
-  `decrypt_with_outcome`, with the public types `CryptoOperation` and
-  `CryptoStateEffect` for their results; a provider implemented outside this
-  repository must add them. `Client::send` opens a session with
-  `establish_session_for`, passing the identity the directory returned for the
-  peer, so a bundle whose identity key differs from it is refused and no session
-  is created.
-- In Rust, `Received` has a new public field `kind`, a `MessageKind` (`Direct`,
-  `Group` or `Receipt`): the relay envelope class, chosen by the sender and not
-  authenticated (decision 0116). Code that builds a `Received` must set it. The
-  Swift, Kotlin and TypeScript `Message` values do not carry it.
-- A bounded experimental group profile is in the tree for tests and the group
-  demo: the `tacenta-group` crate and, in `tacenta-client`, the experimental
-  `GroupClient` with its group-operation modules. It is not a supported
-  feature. What a reader of the tree should know:
-  - Limits: eight members, one device per person, one authority (the group's
-    creator, whose leave closes the group), application payloads of at most
-    1,024 bytes, one group per client and per store.
-  - Reach: no SDK head, the CLI or the server exposes a group API, and
-    `GroupClient` is outside the SDK surface manifest. The group crate is linked
-    into every head, because `tacenta-client` depends on it. A group message
-    sent by a peer's `GroupClient` reaches a head's plain `receive`, `drain` and
-    `inbound`: they decrypt it, acknowledge it before any disposition exists and
-    return its bytes, which the Swift, Kotlin and TypeScript heads and the CLI
-    show as an ordinary message (`docs/claims.md`, decisions 0116 and 0131).
-    Those calls are otherwise unchanged.
-  - `GroupClient` acknowledges group traffic only after its disposition is
-    committed.
-  - Cost: every commit rewrites the whole operation snapshot. Counted on one
-    host, a steady-state send of 1,000 bytes to seven recipients offers about
-    38.9 MB to the file system in 22 commits (`docs/claims.md`,
-    `docs/reproduce.md`). These are development figures, not budgets.
-  - Review: the Lean model, the vectors generated from it and the decision
-    records have had no human review, and the word "reviewed" in the merge
-    commit of the profile meant agent-assisted review passes (`docs/claims.md`,
-    "Review status"). `docs/claims.md` states the limits and what the profile
-    does not yet do.
-  - The experimental API: `GroupClient::open` refuses a client whose state is
-    not the snapshot's (`GroupError::StateMismatch`); the `OperationStore` port
-    has `durable_generation` and `commit_after`, and a coordinator's commit is
-    refused when the store holds a snapshot it has not seen, and `recover`
-    refuses a store that holds an older snapshot than the coordinator committed
-    (`GroupError::Rollback`); `receive` offers a committed group event again,
-    with its event ID, until the caller has acknowledged it: the next `receive`,
-    or `acknowledge_delivery`, acknowledges what the previous call handed over
-    (`Inbound::redelivered`, `Inbound::lost_events`, which the call that finds a
-    loss reports and the next call clears, `GroupClient::delivery_cursor`);
-    `install_roster` tells the member it removes wherever it is listed and
-    reports `Install::unprepared`; a roster control that arrives ahead of its
-    predecessor is kept (`GroupOutcome::RosterDeferred`,
-    `GroupClient::held_roster_controls`; a coordinator with no roster view keeps
-    the four lowest revisions it is sent, and a sender the roster does not list
-    holds one deferred context per identity); `GroupReceiver::events_issued`
-    exists.
-- `Connection::request` in `tacenta-transport` no longer answers a request with
-  the response of one whose future was dropped, and refuses further requests
-  once one was dropped half way through its frame (`BrokenPipe`).
-- Client export order is now a function of the state (`export_state` writes the
-  peer sessions in address order).
-- `write_atomically` no longer fails a write on Windows whose atomic rename had
-  completed. It does not synchronise the directory there, so the power-loss
-  guarantee after it returns holds only where a directory can be synchronised
-  (decision 0077). CI now runs the workspace tests on Windows.
-- `rustls` 0.23.45 and `rustls-webpki` 0.103.15, for RUSTSEC-2026-0285.
-- `rustls` 0.23.46, `rustls-webpki` 0.103.16 and `webpki-roots` 1.0.10, for
-  RUSTSEC-2026-0346 to 0349, 0381 and 0382. `quinn-proto` 0.11.19, for
-  RUSTSEC-2026-0338 to 0342: it is a `Cargo.lock` entry that no workspace
-  crate's dependency tree reaches, so it fails the advisory check without
-  being compiled. Each is a patch-level update, and only `Cargo.lock` changes.
-- The CLI prints the site's canonical URLs, with the trailing slash.
 - `tacenta-transport`: a `Connection` queues at most two response frames that
   no request has taken. The next one ends the connection: the request that is
   waiting, and every later one, fails with an `InvalidData` error carrying the
   new `UnmatchedResponses` type, and the caller reconnects as it does after any
   other I/O error. A relay that answers each request once never has more than
-  one response on its way to a connection, so traffic that worked before is
-  unaffected. The relay server's request loop reads each frame through a reader
-  that keeps a partly read frame when the loop stops to write a push
-  notification, so a push that arrives in the middle of a client's request
-  frame no longer loses the part already read. Nothing on the wire changes.
-- Files the Rust crates write are now created owner-only: the server's snapshot
-  files (`0600`, in a data directory it creates as `0700`), the durable store's
-  files, the group operation store's file and lock file, the echo bot's
-  identity file and the CLI's config file. Files made by earlier versions keep
-  their mode until they are written again, and an existing directory is not
-  changed, so run `chmod 700` on the server's data directory. The temporary
-  file of an atomic write now has a fresh name each time; one left by an
-  interrupted write is safe to delete.
-- The byte layouts of the peer-exchanged group formats (the group payload and its
-  five tags, the roster preimage, the application context, the invitation
-  bootstrap, acceptance and revocation, and the logical-send intent) are
-  specified in `spec/group-wire-formats.md`, with byte vectors in
-  `contracts/vectors/group-wire-v1.json` (decision 0149). The page lists eight
-  open points where the code had no stated reason or disagreed with a decision
-  record; four were decided on 2026-09-30 and four remain open. No byte of a
-  value that a decoder accepts changed. The experimental encoders now refuse what
-  their decoders refuse, with the reason the decoder gives, so a value the crate
-  writes is a value it reads back: `InvitationBootstrap::encode` refuses a target
-  identity above 256 bytes or device above 64 and names a reserved source revision
-  or a wrong policy version as such (it wrote the first and reported the second as
-  `Conflict`); `LogicalSend::encode_intent` checks a member's size, the number of
-  recipients and its own payload and revision; `InvitationBook::encode_state` and
-  `GroupReceiver::encode_state` check a record's fields and the local member.
-  Decisions 0092 and 0105 are amended: the roster's authority and the intent's
-  sender are one member entry (two length-prefixed fields), as the code always
-  wrote them. The page states the order in which each encoder refuses a value with
-  several faults. It is the order of the encoder's validation steps, which for the
-  roster, the application context and the source roster of a bootstrap differs
-  from the order in which their decoders meet the same faults, and the vectors pin
-  both.
-- tacenta-core moves to `dea57eaf`, the current core main. It has the acceptance
-  checks for a hosted inventory statement (core #200) and holds identity keys to
-  one rule at the session boundaries, in stored session state and in signature
-  verification (core #205; `identities-and-devices.md`, "Identity keys"). A key
-  an honest device publishes is never refused. Against `e06f8f4`, the pin `main`
-  now carries, only the core's attestation manifests differ.
-- Experimental, not wired to any client, server route or SDK surface: hosted
-  device-inventory storage and signing (decision 0140).
-  - `tacenta-accounts` stores a per-account device inventory (in memory, and in
-    Postgres behind the `postgres` feature with migrations 0005 and 0006),
-    with exact-predecessor generations and idempotent retries.
-  - `tacenta-server` gains an inventory issuer, whose signing key file is
-    created owner-only and once and is refused if others can read it, and a
-    service that signs the committed current state and refuses a superseded
-    retry. On Windows the key file's permissions are not enforced.
-  - Before it commits, the store applies the core's identity-key rule (check 6
-    of "Accepting a signed statement") to every binding a link, a replacement or
-    a revocation names, and refuses one that fails it
-    (`InventoryError::IdentityKey`); nothing is stored or signed. A plain link
-    may not carry a replacement predecessor
-    (`InventoryError::UnexpectedReplacementPredecessor`); a replacement must
-    carry the commitment of the exact binding it retires.
-  - The in-memory accounts snapshot starts with an eight-byte header and holds
-    seven sections, all required (the four servers wrote before, then device
-    inventories and two kinds of retry record). A snapshot cut at any point,
-    including exactly between two sections, is refused rather than restored
-    with the later sections empty (`Accounts::try_restore`,
-    `RestoreError::Truncated`), and so is one with a user, API key or session
-    that names a tenant or user it does not hold (`RestoreError::Orphan`).
-    Snapshots that earlier servers wrote still restore; a snapshot written by
-    this version is not readable by an earlier release. An inventory call for a
-    user whose tenant is missing returns `InventoryError::UnknownUser` instead
-    of panicking under the store's lock.
-  - The directory handle of an account is now built from its normalized
-    username; `handle` used to echo the spelling it was given.
-  - CI compile-checks and lints the `postgres` feature. The database tests
-    still do not run in CI.
+  one response on its way to a connection whose requests run to completion,
+  so traffic that worked before is unaffected. The relay server's request loop
+  reads each frame through a reader that keeps a partly read frame when the
+  loop stops to write a push notification, so a push that arrives in the
+  middle of a client's request frame no longer loses the part already read.
+  Nothing on the wire changes.
+- `tacenta-transport`: a `Connection::request` that is cancelled after its
+  frame was written no longer leaves its response behind: the next request
+  takes and discards it before it writes, so it gets its own answer, and the
+  discarded response does not count toward the two-frame bound. A request
+  cancelled while its frame was being written ends the connection, and every
+  later request fails with `BrokenPipe` so the caller reconnects.
+- Files the Rust crates write are now created owner-only: the server's
+  snapshot files (`state.snapshot` and the others) and journal segments
+  (`0600`, in a data directory it creates as `0700`), `FileStateSink`'s state
+  file, the durable store's files, the echo bot's identity file and the CLI's
+  config file. Files made by earlier versions keep their mode until they are
+  written again, and an existing directory is not changed, so run `chmod 700`
+  on the server's data directory. The temporary file of an atomic write now
+  has a fresh name each time; one left by an interrupted write is safe to
+  delete. The echo bot no longer writes its identity through a file or link
+  already at that path, and the CLI reports a failure to restrict its config
+  file instead of ignoring it.
+- The TypeScript, Swift and Kotlin file savers (`fileStateSink`) create
+  their files owner-only and never follow a link at the temporary name. The
+  TypeScript one now stages each save in a new file under a random name,
+  created exclusively with mode 0600 and removed if the save fails; the Swift
+  and Kotlin ones are the Rust `FileStateSink` through the FFI and share its
+  writer.
+
+## v1.13.0 (2026-12-12)
+
+This release changes the SDK surface in every head; apps written against
+v1.12 need updating. Clients and CLIs from v1.12 cannot look up a tenant's
+users against this server.
+
+**A small app surface (decision 0157).** An app uses eight calls:
+`Tenant.connect(apiKey, server)`, `signUp`, `signIn(user, password, keep)`,
+and on the client `address`, `find`, `send`, `messages()` and `shutdown()`.
+- `keep` is a sink for the state and a secure store for its key. The client
+  resumes from the sink, saves whenever it must (at sign-in, before each
+  send goes out, before a receipt goes out, and before a delivered batch is
+  released on the server), and recovers by itself from an older copy put
+  back. Each head ships an atomic file sink (`FileStateSink`,
+  `fileStateSink`) that creates the file readable by its owner only. A
+  state saved by this release cannot be read by an earlier one.
+- `messages()` yields each message, in order, with an `id` that stays the
+  same if the message is handed over again after a crash, so an app that
+  stores by `id` stores it once. It also yields a notice when a message from
+  someone arrived and could not be read, once per sender until one of their
+  messages reads again.
+- When signing in discards this device's conversations, because its saved
+  state was found older than one already seen (by the secure store's
+  counter or by the server), `messages()` first yields `sessionsReset`
+  (`Incoming::SessionsReset`, `.sessionsReset`, `Incoming.SessionsReset`).
+  Tell the user: contacts' earlier messages are lost and their next ones
+  start new conversations.
+- The earlier calls (`receive`, `inbound`, `exportState`,
+  `signInWithState`, `attachSecureStore`, `setStateSink`, `undecryptable`,
+  `unconfirmedSends` and the rest) are gone from the bindings and hidden in
+  Rust. In Rust, `Tacenta` is now `Tenant`.
+- A `send` refused because the recipient's published identity key is not
+  one the client accepts for that address fails with `identityMismatch`.
+
+**Typed content (decision 0159).** `send` takes text, a location, a payment
+request or an app's own named data (`custom`), and `Message.content` holds
+what arrived, or `unsupported` for content this version cannot read. The
+kind travels inside the encryption. Content that breaks a rule is refused
+with `invalidArgument`. A payment request is data only; the SDK moves no
+money. A string passed to `send` is text in TypeScript and Rust.
+
+**Delivery (decisions 0155, 0156 and 0158).**
+- Every message carries an id inside the encryption and is kept until the
+  recipient's device confirms it, resent until then, including after a
+  restore, and stored once by the recipient. Once `send` succeeds, do not
+  send again, even after a network failure.
+- The relay stores a message resent after a lost reply once.
+- When two people message each other for the first time at the same
+  moment, every message now reads; before, one could be lost and later
+  messages in one direction stopped arriving.
+
+**Ready-made secure stores.** `KeychainSecureStore` (Swift, the Keychain),
+`com.tacenta.sdk.KeystoreSecureStore` (Android, the Android Keystore),
+`OsKeychainStore` (Rust, macOS and Linux) and `osKeychainStore` (TypeScript,
+macOS and Linux, through the tools the system ships). A machine with no
+keychain running reports `storeUnavailable`.
+
+**Server.**
+- Every change to the relay and the directory is journalled and fsynced
+  before the client is told it succeeded, and replayed on startup, so a
+  server stopped without warning loses nothing it acknowledged. A poll
+  delivers a message only once it is on disk. The directory and relay
+  snapshot is one file, `state.snapshot`.
+- Directory lookups of a tenant's users are authenticated, and answered
+  only within the tenant. `TACENTA_DIRECTORY_TENANT_LOOKUP=open` restores
+  the anonymous lookup for clients from v1.12.
+- The gateway closes a directory connection over its hourly limit with code
+  4429, and every head reports `rateLimited`
+  (`GATEWAY_DIRECTORY_UPGRADES_PER_HOUR`, 120 by default).
+
+**Operations.** Encrypted backups of the server's state and accounts
+database every fifteen minutes, a restore script, and a drill that destroys
+a server and restores it from its backup (decision 0154; the deploy README
+has the setup). The CLI and the echo bot create their key files readable by
+their owner only.
+
+## v1.12.7 (2026-12-12)
+
+- Server: the relay checks the recipient of every message more strictly
+  before accepting it. Clients and the CLI need no update.
+
+## v1.12.6 (2026-12-12)
+
+- Carries everything listed under v1.12.5, which was tagged but not deployed
+  or published: the deploy's build-record check refused the gateway binary.
+- Release tooling: the build-record check accepts a binary that does not link
+  curve25519-dalek (the gateway) and records it as not linking it. Such a
+  binary is refused if the artifact names the crate anyway, or if the build
+  shows any other trace of the crate without its library.
+
+## v1.12.5 (2026-12-12)
+
+- A sealed restore checks the state's freshness with the secure store's
+  counter and with the directory. When a restore is detected as older than the
+  last save, the client keeps its identity and starts new sessions; a later
+  older verdict from `checkpoint` does the same (decision 0078, 3b). Save a new state after a
+  `SessionsDiscarded` outcome (`sessionsDiscarded` in the Swift and TypeScript
+  heads), and after every send and receive.
+- `reconnect` and `checkpoint` report a failed republish after a later older
+  verdict as their error.
+- After a relay error, `receive` and `drain` return a batch's messages,
+  oldest first, from the next call that succeeds, and a caller waiting on
+  `mail` is woken for them.
+- With a secure store attached, `receive` returns its messages even if the
+  counter commit fails; `send` still fails if its commit fails. Seal the
+  state again after each receive: a state from before the last receive
+  restores as older.
+- CLI and echo bot: improved handling of delivered batches.
+- tacenta-core is pinned to `f9225cd8`, which hardens session setup. State
+  and queued messages carry over in both directions between this pin and
+  the previous one.
+- Dependencies: `url` 2.5.9 and `serde_json` 1.0.157. `cargo audit` keeps
+  three exceptions with checked premises: two packages that are in
+  `Cargo.lock` but in no build graph (RUSTSEC-2026-0459, RUSTSEC-2026-0538),
+  and `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620), whose affected backend is
+  compiled only by a nightly compiler; every release artifact is built with a
+  stable one, and the release workflows refuse a build that is not.
+- TypeScript: the SDK runs on Node only (22 or later) and refuses in a
+  browser, a Chrome extension included (`Tacenta.connect` throws
+  `unsupportedPlatform`); decision 0150. Sealed state is now on this head too:
+  `Client.attachSecureStore`, `Client.exportStateSealed` and
+  `Tacenta.signInWithStateSealed`, with a `SecureStore` the app supplies (a
+  32-byte key and a counter kept in the operating system's keychain).
+- `Client.shutdown()` (TypeScript, Swift, Kotlin): a receive waiting for
+  mail ends without taking anything, a receive already taking a batch
+  returns it, and later calls are refused. Call it before letting a client
+  go while a receive may be pending, for example when replacing it with one
+  restored from a saved state. A Rust client is shut down by dropping it.
+- Release builds record their provenance, and the publish and deploy
+  workflows bind each artifact to its build record. macOS builds use Rust
+  1.98.1, with a separate build folder for each target.
+
+API changes. Code that implements or matches on these types needs a change:
+
+- `CryptoProvider` gains a required method, `discard_prekeys`, with no default.
+  An external implementor must add it; the implementation in this repository
+  (`OpenParty`) does.
+- The conformance run's conversation, the same in TypeScript, Swift and
+  Kotlin, gains a sealed-state step: a store is attached, an older sealed
+  export restores as `sessionsDiscarded` and the latest as `resumed`.
+- Every head gains an error kind, `unsupportedPlatform`
+  (`ErrorKind::UnsupportedPlatform`, `ClientError.UnsupportedPlatform`,
+  `ClientException.UnsupportedPlatform`): the TypeScript head raises it in a
+  browser; no native head does. A Swift `switch` over `ClientError` without a
+  `default` needs a new case.
+- `DirRequest` gains a variant, `WitnessAnchor`, and `DirResponse` gains a
+  variant, `Witnessed`. An exhaustive `match` on either needs a new arm. Neither
+  enum is marked `non_exhaustive`, and this release does not change that.
+- The directory answers `WitnessAnchor` with the verdict and its highest
+  generation; a client falls back to `Witness` against a directory without it.
+  Upgrade the directory server before the clients.
+
+What this change does not do:
+
+- Detection covers restores that the secure store's counter or the directory
+  identifies as older.
+- The directory's answer is authenticated only over TLS; use the TLS
+  constructors (`connect_with_state_sealed_tls`, `sign_in_with_state_sealed_tls`,
+  or a `Tenant` whose service document names TLS). The counter check does not
+  depend on the connection.
+- While a republish after a later older verdict is pending, each `send` and
+  each `drain` (and so each wake-up of `receive`) runs it, which makes up to two
+  additional directory round trips (register, then deposit), under the existing
+  transport error policy. A call that also reconnects runs it again, for up to
+  four additional round trips. There is no retry loop beyond that, no latency
+  guarantee, and a failure does not stop traffic.
+- That pending state has no public accessor or outcome value. `send`, `drain`
+  and `receive` do not report a failed republish; `reconnect` and `checkpoint`
+  do. An account-path client in this state returns the existing
+  `Error::Directory(DirResponse::RolledBack)` from `send`, `drain` and
+  `receive` until it signs in again; no separate error identifies the
+  state.
+
+## v1.12.4 (2026-10-22)
+
+- Updates rustls, rustls-webpki and webpki-roots for published advisories.
 - Hardens session handling.
+
+## v1.12.3 (2026-09-30)
+
+- tacenta-core moves to `e06f8f41cd26e33bf34436a99d4b8f2669150371`.
+
+## v1.12.2 (2026-09-27)
+
+- tacenta-core moves to the signed, green `tacenta-assurance-v0.4.2` commit
+  `d072ef2e85628ed8a9916d42aae1222c8f24c9a0`. This carries the published
+  torsion replay fix and the current attestation set.
+- Release packaging keeps the Android and Swift build outputs available for
+  seven days so the exact release artifacts can be inspected before promotion.
 
 ## v1.12.1 (2026-09-11)
 
@@ -217,8 +252,7 @@ Which of them a later release carries is not recorded here.
   it bundles: the npm package, the Android `.aar`, the Swift xcframework and
   the CLI download.
 - tacenta-core moves to `e1537e6`, which carries its September review. v1.11.6
-  carried only the fix for GHSA-cgvw-9r5f-xrxp, on the older tacenta-core
-  revision that v1.11.5 used.
+  carried only the fix for GHSA-cgvw-9r5f-xrxp, on the older `970af90`.
   - Decoding refuses a curve key without its type byte, a KEM prekey of the
     wrong length, and any curve public key that is not its canonical
     encoding.
@@ -235,35 +269,49 @@ Which of them a later release carries is not recorded here.
 
 ## v1.11.6 (2026-09-11)
 
-- Takes a tacenta-core hotfix to session-establishment decoding, the fix for
-  GHSA-cgvw-9r5f-xrxp: the core pin moves to the revision v1.11.5 used with
-  that one change. No API change. The same fix is `36b5db2` on tacenta-core's
-  `main`.
+- Takes a tacenta-core hotfix to session-establishment decoding: the core
+  pin moves from `970af90` to `5d2af97`, which is `970af90` with that one
+  change. No API change.
 
 ## v1.11.5 (2026-09-05)
 
-- The Swift DocC reference is published at `tacenta.com/dl/reference/swift/`.
+- The Swift DocC reference finally publishes. DocC names operator pages with
+  colons (`!=(_:_:).json`), which `upload-artifact` rejects, so the
+  reference-swift artifact was never created; it now travels between the
+  build and publish jobs as a tarball, which the server's filesystem accepts.
   No SDK change.
 
 ## v1.11.4 (2026-09-05)
 
-- Release plumbing for the Swift DocC reference. No SDK change.
+- The Swift DocC reference is now uploaded and published: v1.11.3 rendered
+  it under `bindings/swift/`, but the release step looks for it at the repo
+  root, so it uploaded nothing. `build-reference.sh` resolves its output
+  path against the caller's directory before it descends into the package.
+  No SDK change.
 
 ## v1.11.3 (2026-09-05)
 
-- Release plumbing for the Swift DocC reference. No SDK change.
+- The Swift DocC reference now renders on the release runner: docc writes
+  into a staging directory it creates itself, since the runner's docc
+  refused an `--output-path` whose parent did not yet exist (v1.11.2's
+  reference 404'd for that reason). No SDK change.
 
 ## v1.11.2 (2026-09-05)
 
-- The Swift head's generated reference (DocC) is built from the module's
-  symbol graph with `docc` directly. No SDK change.
+- The Swift head's generated reference (DocC) now publishes. It is built
+  from the module's symbol graph with `docc` directly, rather than
+  `xcodebuild docbuild -scheme`, which failed on the release runner
+  ("Supported platforms ... empty"); the reference is at
+  `tacenta.com/dl/reference/swift/`. No SDK change.
 
 ## v1.11.1 (2026-09-05)
 
 - Release plumbing only, no SDK change: the generated Swift DocC and Kotlin
   Dokka references are best-effort, so a documentation-tool failure on a
-  runner does not block publishing the binaries or running the conformance
-  suite. Carries the same SDK as v1.11.0.
+  runner no longer blocks publishing the binaries or running the
+  conformance suite. v1.11.0 deployed the server but its binaries and
+  surface manifest did not publish because the DocC step failed the job;
+  v1.11.1 carries the same SDK and publishes it.
 
 ## v1.11.0 (2026-09-05)
 
@@ -283,16 +331,16 @@ Which of them a later release carries is not recorded here.
   and TypeDoc.
 - The packages are built to ship (`docs/artifacts.md`): one release profile
   with LTO, and the xcframework's slices without their bitcode and symbols,
-  9.8 MB each against 49 (the xcframework 28 MB against 140, its zip 10 MB);
-  the bindgen tool is kept out of the library; the xcframework zip, its SwiftPM checksum, and `SHA256SUMS` for
+  9.8 MB each against 49 (the xcframework 28 MB against 140, its zip 10 MB); the bindgen tool is no longer compiled into the
+  library; the xcframework zip, its SwiftPM checksum, and `SHA256SUMS` for
   it and the `.aar` are produced on every build, with a GPG signature when
   the key is configured. The bindgen entrypoint is
   `cargo run -p tacenta-uniffi-bindgen`.
 - Every crate is `publish = false` through the workspace, and the
   workspace's own dependencies carry version requirements, ready for the
   day one is published.
-- On every head: `restoreOutcome` after a sign-in says whether restored
-  sessions are in
+- Four of the boundary review's open findings, on every head:
+  `restoreOutcome` after a sign-in says whether restored sessions are in
   use or were discarded as a rollback; a sealed state is bound to
   the address it was sealed for and refused, as `identityMismatch`, for
   another (the format is v6, v5 still opens); a secure store that
@@ -306,18 +354,19 @@ Which of them a later release carries is not recorded here.
 
 ## v1.10.0 (2026-09-05)
 
-- A message over the relay's limit is refused before any ratchet step as
-  `InvalidArgument`, as is a device number the protocol cannot carry; a
-  rewritten state blob is refused rather than trusted for its own count;
-  the account config and the account service's replies redact their
-  secrets when printed; discovery errors carry neither credentials nor
-  unbounded document text; the document fetch follows no redirect and
-  sends no cookie; a vouched-for document with a plaintext carriage off
-  loopback is refused unless the caller allows it; the TypeScript head
-  validates the device number and the message type; the test harness is
-  kept out of the package; a cancelled or released receive ends with the
-  call, and a blocking secure-store callback does not stall the process.
-  The READMEs say where state lives, that it is exported after
+- The SDK boundary review and its
+  fixes: a message over the relay's limit is refused before any ratchet
+  step as `InvalidArgument`, as is a device number the protocol cannot
+  carry; a rewritten state blob can no longer make the process abort on
+  its own count; the account config and the account service's replies
+  redact their secrets when printed; discovery errors no longer echo
+  credentials or unbounded document text; the document fetch follows no
+  redirect and sends no cookie; a vouched-for document with a plaintext
+  carriage off loopback is refused unless the caller allows it; the
+  TypeScript head validates the device number and the message type; the
+  test harness cannot ship; a cancelled or released receive no longer
+  lives on, and a blocking secure-store callback no longer stalls the
+  process. The READMEs say where state lives, that it is exported after
   every send and receive, what to do on `State`, and what the Android
   sample's counter does and does not defend against.
 
@@ -396,3 +445,6 @@ Which of them a later release carries is not recorded here.
 - The server publishes a service document at `/.well-known/tacenta` and the
   client's `Tacenta` handle discovers the four services from it; the CLI's
   `try` and `chat` go through the handle.
+- Scanner noise is cut at Caddy, the funnel's top-of-funnel count is made
+  honest, and the deploy validates the Caddyfile and recreates Caddy when
+  it changed.

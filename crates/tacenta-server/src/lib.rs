@@ -22,19 +22,24 @@
 //! **That last point is load-bearing rather than tidy.** A corrupt snapshot is
 //! deliberately fatal at startup (see `load`), so a torn write would not
 //! degrade the server, it would stop the server booting until an operator
-//! deleted the file by hand. A plain `fs::write` here would trade "a restart
-//! loses state" for "a crash during a snapshot may prevent the next start".
-//! The atomic write is what makes a data directory safe to turn on.
+//! deleted the file by hand. Plain `fs::write` was used here until 2026-08-06,
+//! which meant enabling persistence traded "a restart loses state" for "a crash
+//! during a snapshot may prevent the next start". The atomic write is what
+//! makes a data directory safe to turn on.
 //!
-//! The snapshots hold account records and key material, so each is written
-//! owner-only (`0600` on Unix) and a data directory the server creates is
-//! `0700`. A directory that already exists keeps the mode it has.
+//! The snapshots and the journal hold account records and key material, so
+//! each file is created owner-only (`0600` on Unix) and a data directory the
+//! server creates is `0700`. A directory that already exists keeps the mode it
+//! has.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+
+mod journal;
+use journal::FileJournal;
 
 use rand::{RngCore as _, TryRngCore as _};
 use tacenta_accounts::{AccountStore, Accounts};
@@ -51,9 +56,6 @@ use tacenta_transport::{
 };
 use tokio::net::TcpListener;
 
-pub mod inventory_issuer;
-pub mod inventory_service;
-
 /// Re-exported so a caller configuring [`Config::registration_policy`] can name
 /// the policy without depending on `tacenta-transport` directly.
 pub use tacenta_transport::RegistrationPolicy;
@@ -63,6 +65,44 @@ type ServiceFuture = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 const DIRECTORY_SNAPSHOT: &str = "directory.snapshot";
 const RELAY_SNAPSHOT: &str = "relay.snapshot";
 const ACCOUNTS_SNAPSHOT: &str = "accounts.snapshot";
+/// The directory and relay together, with the journal position they cover:
+/// written as one file, so they always come back from the same moment.
+/// The two files above are still written beside it, for an older server.
+const STATE_SNAPSHOT: &str = "state.snapshot";
+const STATE_MAGIC: &[u8; 4] = b"TSS1";
+
+fn encode_state(next_seq: u64, directory: &[u8], relay: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + directory.len() + relay.len());
+    out.extend_from_slice(STATE_MAGIC);
+    out.extend_from_slice(&next_seq.to_be_bytes());
+    for part in [directory, relay] {
+        out.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// The state snapshot: the first journal seq it does not cover, the
+/// directory and the relay.
+fn decode_state(bytes: &[u8]) -> Option<(u64, Directory, Relay)> {
+    let rest = bytes.strip_prefix(STATE_MAGIC.as_slice())?;
+    let next_seq = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    let mut rest = &rest[8..];
+    let mut parts = Vec::new();
+    for _ in 0..2 {
+        let n = usize::try_from(u64::from_be_bytes(rest.get(..8)?.try_into().ok()?)).ok()?;
+        parts.push(rest.get(8..8 + n)?);
+        rest = &rest[8 + n..];
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((
+        next_seq,
+        Directory::restore(parts[0])?,
+        Relay::restore(parts[1])?,
+    ))
+}
 
 /// A fresh 32-byte challenge for one connection.
 fn fresh_challenge() -> Vec<u8> {
@@ -146,6 +186,7 @@ impl Possession for PossessionCheck {
 pub struct AccountProvisioner {
     accounts: Arc<AccountStore>,
     directory: Arc<Mutex<Directory>>,
+    journal: Option<Arc<FileJournal>>,
 }
 
 impl AccountProvisioner {
@@ -156,6 +197,7 @@ impl AccountProvisioner {
         AccountProvisioner {
             accounts,
             directory,
+            journal: None,
         }
     }
 }
@@ -185,11 +227,21 @@ impl Provisioner for AccountProvisioner {
         // The client chose neither the handle (it comes from the session) nor
         // gets to overwrite a binding it does not own.
         let addr = DeviceAddr::new(handle.clone(), request.device);
+        tacenta_transport::journal::take_noted();
         let outcome = self
             .directory
             .lock()
             .expect("directory mutex poisoned")
             .register(&addr, request.identity.clone(), request.bundle.clone());
+        // Durable before the reply, as on the directory service.
+        if let (Some(seq), Some(journal)) =
+            (tacenta_transport::journal::take_noted(), &self.journal)
+        {
+            use tacenta_transport::journal::Journal as _;
+            if journal.durable(seq).await.is_err() {
+                return ProvisionOutcome::ServerError;
+            }
+        }
         match outcome {
             Registration::Registered | Registration::Refreshed => {
                 ProvisionOutcome::Provisioned { handle }
@@ -235,16 +287,22 @@ pub struct Config {
     /// since the ceiling is node configuration, not persisted state.
     pub relay_max_total_bytes: Option<u64>,
     /// New handle registrations allowed per source IP per hour on the directory
-    /// (decision 0079). `None` uses the built-in default
+    /// (RA-1, decision 0079). `None` uses the built-in default
     /// ([`tacenta_directory::DEFAULT_MAX_PER_WINDOW`]). Only *new* bindings are
     /// throttled; a returning client re-confirming its handle is never limited.
     /// Raise it for NAT headroom on a shared-address deployment.
     pub registration_max_per_hour: Option<usize>,
-    /// How new raw-handle registration is admitted (layer 2, decision 0080).
+    /// How new raw-handle registration is admitted (RA-1 layer 2, decision 0080).
     /// `None` uses [`RegistrationPolicy::Open`]. Set `AccountsOnly` to close
     /// unauthenticated self-registration so handles come only through account
     /// provisioning — the absolute-bound layer for a public deployment.
     pub registration_policy: Option<RegistrationPolicy>,
+    /// Refuse a plain directory `Lookup` of a tenant handle, so a tenant's
+    /// users are found only by callers proven to be in that tenant. On by
+    /// default; `TACENTA_DIRECTORY_TENANT_LOOKUP=open` turns it off for
+    /// clients from v1.12 and older, which look tenant users up only that
+    /// way. Messaging between tenants is refused by the relay either way.
+    pub close_tenant_lookup: bool,
     /// The most connections any one of the four listeners will serve at
     /// once. `None` uses the transport's built-in
     /// default ([`ServeLimits`]); past the cap a new connection is closed at
@@ -270,6 +328,7 @@ impl Default for Config {
             relay_max_total_bytes: None,
             registration_max_per_hour: None,
             registration_policy: None,
+            close_tenant_lookup: true,
             max_connections: None,
         }
     }
@@ -328,10 +387,14 @@ pub struct Server {
     accounts_listener: TcpListener,
     provisioning_listener: TcpListener,
     data_dir: Option<PathBuf>,
+    /// With a data directory: every change is journaled and durable before
+    /// its reply (see `journal`).
+    journal: Option<Arc<FileJournal>>,
     tls: Option<ServerTls>,
     snapshot_interval: Option<std::time::Duration>,
     registration_max_per_hour: usize,
     registration_policy: RegistrationPolicy,
+    close_tenant_lookup: bool,
     limits: ServeLimits,
 }
 
@@ -340,19 +403,75 @@ impl Server {
     /// `config.data_dir` set, load both snapshots (creating the directory
     /// if needed); otherwise start empty.
     pub async fn bind(config: &Config) -> std::io::Result<Server> {
-        let (directory, relay) = match &config.data_dir {
+        let (directory, relay, journal) = match &config.data_dir {
             Some(dir) => {
                 create_dir_all_private(dir)?;
-                (
-                    load(
-                        &dir.join(DIRECTORY_SNAPSHOT),
-                        Directory::restore,
-                        Directory::new,
-                    )?,
-                    load(&dir.join(RELAY_SNAPSHOT), Relay::restore, Relay::new)?,
-                )
+                // The combined snapshot if there is one; else the separate
+                // files an older server wrote, which no journal follows.
+                let (next_seq, mut directory, mut relay) =
+                    match std::fs::read(dir.join(STATE_SNAPSHOT)) {
+                        Ok(bytes) => decode_state(&bytes).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "corrupt snapshot at {}",
+                                    dir.join(STATE_SNAPSHOT).display()
+                                ),
+                            )
+                        })?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                            0,
+                            load(
+                                &dir.join(DIRECTORY_SNAPSHOT),
+                                Directory::restore,
+                                Directory::new,
+                            )?,
+                            load(&dir.join(RELAY_SNAPSHOT), Relay::restore, Relay::new)?,
+                        ),
+                        Err(e) => return Err(e),
+                    };
+                // Replay what happened after the snapshot, in order.
+                let (records, dropped) = journal::replay(dir, next_seq)?;
+                if dropped > 0 {
+                    eprintln!(
+                        "tacenta-server: dropped {dropped} bytes of a journal record cut short by a stop (never acknowledged)"
+                    );
+                }
+                let mut next = next_seq;
+                for (seq, record) in records {
+                    match record {
+                        journal::Record::Relay { device, request } => {
+                            let request =
+                                tacenta_relay::decode_request(&request).ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("journal record {seq} is not a relay request"),
+                                    )
+                                })?;
+                            relay.handle(&device, request);
+                        }
+                        journal::Record::Directory(change) => directory.apply(change),
+                    }
+                    next = seq + 1;
+                }
+                if next > next_seq {
+                    eprintln!(
+                        "tacenta-server: replayed {} journal records",
+                        next - next_seq
+                    );
+                }
+                // Compact: one snapshot at the replayed position, then a
+                // fresh journal, then the old segments go.
+                let old = journal::segments(dir)?;
+                write_state(dir, next, &directory.snapshot(), &relay.snapshot())?;
+                for (_, path) in old {
+                    std::fs::remove_file(path)?;
+                }
+                let journal = FileJournal::start(dir, next)?;
+                directory.record_changes(journal.clone());
+                (directory, relay, Some(journal))
             }
-            None => (Directory::new(), Relay::new()),
+            None => (Directory::new(), Relay::new(), None),
         };
 
         // The whole-node memory ceiling is deployment configuration, not
@@ -374,6 +493,9 @@ impl Server {
 
         let directory = Arc::new(Mutex::new(directory));
         let relay = server(relay, IdentityAuth::new(directory.clone()));
+        if let Some(journal) = &journal {
+            relay.set_journal(journal.clone());
+        }
         // Accounts snapshot alongside the directory and relay (decision record
         // 0022): loaded on bind, saved on shutdown and on the periodic tick, so
         // tenants, users, API keys, and sessions survive a restart. The durable
@@ -405,12 +527,14 @@ impl Server {
             accounts_listener,
             provisioning_listener,
             data_dir: config.data_dir.clone(),
+            journal,
             tls,
             snapshot_interval: config.snapshot_interval,
             registration_max_per_hour: config
                 .registration_max_per_hour
                 .unwrap_or(DEFAULT_MAX_PER_WINDOW),
             registration_policy: config.registration_policy.unwrap_or_default(),
+            close_tenant_lookup: config.close_tenant_lookup,
             limits: ServeLimits {
                 max_connections: config
                     .max_connections
@@ -418,6 +542,32 @@ impl Server {
                 ..ServeLimits::default()
             },
         })
+    }
+
+    /// The server's directory, to observe or bind in tests what only an
+    /// authenticated path could (a tenant handle is bound by provisioning
+    /// and looked up only from inside its tenant). Not an API.
+    #[doc(hidden)]
+    pub fn directory_for_test(&self) -> Arc<Mutex<Directory>> {
+        self.directory.clone()
+    }
+
+    /// Change the directory directly and wait until the changes are durable,
+    /// as a request would. For tests of crash durability; not an API.
+    #[doc(hidden)]
+    pub async fn directory_changes_for_test(
+        &self,
+        f: impl FnOnce(&mut Directory),
+    ) -> std::io::Result<()> {
+        tacenta_transport::journal::take_noted();
+        f(&mut self.directory.lock().expect("directory mutex poisoned"));
+        if let (Some(seq), Some(journal)) =
+            (tacenta_transport::journal::take_noted(), &self.journal)
+        {
+            use tacenta_transport::journal::Journal as _;
+            journal.durable(seq).await?;
+        }
+        Ok(())
     }
 
     /// Whether this server is serving TLS.
@@ -464,6 +614,12 @@ impl Server {
             self.registration_policy,
         );
         let relay_hub = self.relay.clone();
+        if let Some(journal) = &self.journal {
+            dir_hub.set_journal(journal.clone());
+        }
+        if self.close_tenant_lookup {
+            dir_hub.close_anonymous_tenant_lookup();
+        }
 
         // The framed protocol is identical over TCP and TLS; only the accept
         // wrapper differs. Box the two so the branch does not leak into the
@@ -506,10 +662,10 @@ impl Server {
                 limits,
             )),
         };
-        let provisioner = Arc::new(AccountProvisioner::new(
-            self.accounts.clone(),
-            self.directory.clone(),
-        ));
+        let provisioner = Arc::new(AccountProvisioner {
+            journal: self.journal.clone(),
+            ..AccountProvisioner::new(self.accounts.clone(), self.directory.clone())
+        });
         let mut provisioning_service: ServiceFuture = match self.tls.clone() {
             Some(tls) => Box::pin(serve_provisioning_tls_with_limits(
                 self.provisioning_listener,
@@ -526,6 +682,25 @@ impl Server {
         tokio::pin!(shutdown);
         let sig = shutdown_signal();
         tokio::pin!(sig);
+        // **A failed journal stops the server.** After a failed write or
+        // fsync every change is refused, but memory may already hold changes
+        // the disk does not. Stopping (and being restarted by the
+        // supervisor) serves exactly what the disk holds, which is exactly
+        // what was acknowledged; the shutdown save below refuses to write a
+        // snapshot of the drifted memory.
+        let failed_journal = self.journal.clone();
+        let journal_failed = async move {
+            match failed_journal {
+                Some(journal) => journal.failure().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(journal_failed);
+        let stopped = || {
+            Err(std::io::Error::other(
+                "the journal failed: stopping, so that a restart serves only what is on disk",
+            ))
+        };
 
         let outcome = match self.snapshot_interval {
             Some(period) => {
@@ -539,6 +714,7 @@ impl Server {
                         r = &mut provisioning_service => break r,
                         _ = &mut shutdown => break Ok(()),
                         _ = &mut sig => break Ok(()),
+                        _ = &mut journal_failed => break stopped(),
                         _ = ticker.tick() => {
                             // Housekeeping first: drop expired sessions so the
                             // store does not grow without bound. Best-effort —
@@ -546,7 +722,7 @@ impl Server {
                             let _ = self.accounts.sweep_expired_sessions().await;
                             // A write error ends serving so the operator
                             // notices, rather than silently drifting.
-                            persist_state(&self.data_dir, &self.directory, &self.relay, &self.accounts)?;
+                            persist_state(&self.data_dir, &self.journal, &self.directory, &self.relay, &self.accounts)?;
                         }
                     }
                 }
@@ -558,13 +734,20 @@ impl Server {
                 r = &mut provisioning_service => r,
                 _ = &mut shutdown => Ok(()),
                 _ = &mut sig => Ok(()),
+                _ = &mut journal_failed => stopped(),
             },
         };
 
         // Persist on the way out regardless of why we stopped; a snapshot of
         // consistent in-memory state is worth writing even after an accept
         // error. Surface an accept error after saving.
-        let persisted = persist_state(&self.data_dir, &self.directory, &self.relay, &self.accounts);
+        let persisted = persist_state(
+            &self.data_dir,
+            &self.journal,
+            &self.directory,
+            &self.relay,
+            &self.accounts,
+        );
         outcome.and(persisted)
     }
 
@@ -572,7 +755,13 @@ impl Server {
     /// now. A no-op when no data directory is configured. Useful for a
     /// periodic snapshot alongside the shutdown save.
     pub fn persist(&self) -> std::io::Result<()> {
-        persist_state(&self.data_dir, &self.directory, &self.relay, &self.accounts)
+        persist_state(
+            &self.data_dir,
+            &self.journal,
+            &self.directory,
+            &self.relay,
+            &self.accounts,
+        )
     }
 }
 
@@ -595,6 +784,7 @@ impl Server {
 /// done here.
 fn persist_state(
     data_dir: &Option<PathBuf>,
+    journal: &Option<Arc<FileJournal>>,
     directory: &Arc<Mutex<Directory>>,
     relay: &Arc<RelayServer<IdentityAuth>>,
     accounts: &Arc<AccountStore>,
@@ -602,6 +792,26 @@ fn persist_state(
     let Some(dir) = data_dir else {
         return Ok(());
     };
+    if let Some(journal) = journal {
+        // Directory, then relay, then the journal: the order every change
+        // takes them in. Under all three, nothing is recorded, so the
+        // snapshot is exactly the journal up to the cut.
+        let (cut, old, directory_bytes, relay_bytes) = {
+            let directory = directory.lock().expect("directory mutex poisoned");
+            relay.with_relay(|relay| -> std::io::Result<_> {
+                let (cut, old) = journal.cut()?;
+                Ok((cut, old, directory.snapshot(), relay.snapshot()))
+            })?
+        };
+        write_state(dir, cut, &directory_bytes, &relay_bytes)?;
+        for path in old {
+            std::fs::remove_file(path)?;
+        }
+        if let Some(accounts_bytes) = accounts.snapshot() {
+            write_atomically(&dir.join(ACCOUNTS_SNAPSHOT), &accounts_bytes)?;
+        }
+        return Ok(());
+    }
     let directory_bytes = directory
         .lock()
         .expect("directory mutex poisoned")
@@ -615,14 +825,31 @@ fn persist_state(
     Ok(())
 }
 
+/// Write the combined snapshot, and the two separate files an older server
+/// reads, durably.
+fn write_state(dir: &Path, next_seq: u64, directory: &[u8], relay: &[u8]) -> std::io::Result<()> {
+    write_atomically(
+        &dir.join(STATE_SNAPSHOT),
+        &encode_state(next_seq, directory, relay),
+    )?;
+    write_atomically(&dir.join(DIRECTORY_SNAPSHOT), directory)?;
+    write_atomically(&dir.join(RELAY_SNAPSHOT), relay)
+}
+
 /// Resolve when the process is asked to stop: SIGINT (Ctrl-C) or SIGTERM.
 ///
-/// **SIGTERM is the one that matters in production.** `ctrl_c()` on Unix is
-/// SIGINT only, while a container runtime or service manager stops a process
-/// with SIGTERM; waiting on SIGINT alone would leave the graceful path, and
-/// the shutdown snapshot, unreached under a normal stop. So both are waited
-/// on. Every in-process test drives shutdown through `serve_until` and never
-/// goes near a signal, which is why `tests/sigterm.rs` signals a real process.
+/// **SIGTERM is the one that matters in production and it was missing.** This
+/// waited on `ctrl_c()` alone until 2026-08-06, which on Unix is SIGINT only,
+/// while Docker stops a container with SIGTERM. So under `docker compose
+/// restart`, `stop`, or `down` the graceful path never ran: the process was
+/// terminated by the default disposition and the shutdown snapshot was never
+/// written. The startup banner said "persisting state ... and on Ctrl-C" and
+/// was, read strictly, telling the truth about a signal nobody sends.
+///
+/// Found by restarting the real deployment and looking at an empty volume,
+/// rather than by reading this function -- which is the only way it could have
+/// been found, because every in-process test drives shutdown through
+/// `serve_until` and never goes near a signal.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -634,8 +861,9 @@ async fn shutdown_signal() {
                     _ = term.recv() => {}
                 }
             }
-            // Registration can only fail on a broken platform; fall back to
-            // SIGINT alone rather than refuse to start.
+            // Registration can only fail on a broken platform. Falling back to
+            // SIGINT alone is worse than nothing here, but it is what the
+            // process could do before, so it is not a regression.
             Err(_) => {
                 let _ = tokio::signal::ctrl_c().await;
             }
@@ -644,5 +872,101 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tacenta_relay::DeviceAddr;
+
+    fn config(data_dir: PathBuf) -> Config {
+        Config {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            directory_port: 0,
+            relay_port: 0,
+            accounts_port: 0,
+            provisioning_port: 0,
+            database_url: None,
+            data_dir: Some(data_dir),
+            tls: None,
+            snapshot_interval: None,
+            relay_max_total_bytes: None,
+            registration_max_per_hour: None,
+            registration_policy: None,
+            close_tenant_lookup: false,
+            max_connections: None,
+        }
+    }
+
+    /// **A failed journal write refuses the change and stops the server; a
+    /// restart serves what the disk holds.** A disk that fills (or an fsync
+    /// that fails) mid-run: the change being written is not acknowledged,
+    /// the server stops instead of serving on with memory the disk does not
+    /// match, the shutdown save does not write that memory over the
+    /// snapshot, and the server comes back with every acknowledged change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_journal_write_refuses_and_stops() {
+        failed_write_refuses_and_stops(None).await;
+    }
+
+    /// The same, for a server that also snapshots on a schedule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_journal_write_stops_a_snapshotting_server() {
+        failed_write_refuses_and_stops(Some(std::time::Duration::from_secs(3600))).await;
+    }
+
+    async fn failed_write_refuses_and_stops(snapshot_interval: Option<std::time::Duration>) {
+        let dir = std::env::temp_dir().join(format!("tacenta-disk-fail-{}", rand::random::<u64>()));
+        let a = DeviceAddr::new("alice", 1);
+        let b = DeviceAddr::new("bob", 1);
+
+        let server = Server::bind(&Config {
+            snapshot_interval,
+            ..config(dir.clone())
+        })
+        .await
+        .unwrap();
+        server
+            .directory_changes_for_test(|d| {
+                d.register(&a, b"a-id".to_vec(), b"a-fb".to_vec());
+            })
+            .await
+            .expect("acknowledged while the disk works");
+        server.journal.as_ref().unwrap().fail_next_write();
+        let refused = server
+            .directory_changes_for_test(|d| {
+                d.register(&b, b"b-id".to_vec(), b"b-fb".to_vec());
+            })
+            .await;
+        assert!(
+            refused.is_err(),
+            "a change the disk did not take is not acknowledged"
+        );
+
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.serve_until(std::future::pending()),
+        )
+        .await
+        .expect("the server stops by itself");
+        let err = stopped.unwrap_err();
+        assert!(err.to_string().contains("stopping"), "{err}");
+
+        let server = Server::bind(&config(dir.clone())).await.unwrap();
+        server
+            .directory_changes_for_test(|d| {
+                assert_eq!(
+                    d.identity(&a),
+                    Some(&b"a-id"[..]),
+                    "the acknowledged change is kept"
+                );
+                assert_eq!(d.identity(&b), None, "the refused one is not");
+            })
+            .await
+            .unwrap();
+        drop(server);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -21,17 +21,18 @@ x86_64, x86), generates the Kotlin bindings, and assembles
 
 Built and checked. `build-aar.sh` produces a `dist/tacenta.aar` of about 7.8 MB
 containing the compiled Kotlin (`classes.jar`) and `libtacenta_ffi.so` for all
-four ABIs. The release pipeline builds it on every push and asserts each ABI
-and the compiled bindings are present, so the packaging cannot rot.
+four ABIs. The `android-package` job in the project's private CI builds it on
+every push and asserts each
+ABI and the compiled bindings are present, so the packaging cannot rot.
 
-Two conventions worth knowing:
+Two things had to be fixed to get there, both worth knowing:
 
-- The FFI error field is `reason`, on both bindings: UniFFI maps an error enum
-  to a Kotlin exception, where the name `message` would collide with
-  `Throwable.message`.
-- The Kotlin bindings are generated with `--no-format`, since formatting is
-  cosmetic and ktlint is not always installed. The recipe is
-  `generate-kotlin.sh`, shared with the conformance run.
+- The FFI error field was called `message`. UniFFI maps an error enum to a
+  Kotlin exception, where that name collides with `Throwable.message` and the
+  generated bindings do not compile. It is `reason` now, on both bindings.
+- The Kotlin bindings are generated with `--no-format`, since ktlint is only
+  cosmetic and is not always installed. The recipe is `generate-kotlin.sh`,
+  shared with the conformance run.
 
 `conformance/` is the release conformance run's Kotlin head (decision 0090): a JVM program over the same generated Kotlin, bound through JNA to
 the FFI library built for the host, so it needs no emulator. From this
@@ -42,25 +43,39 @@ root:
 TACENTA_API_KEY=tct_your_key_here ./gradlew -p conformance -q run
 ```
 
-`TACENTA_DOCUMENT_URL` points it at another server. The release pipeline compiles it against the `.aar`'s Kotlin on every push.
+`TACENTA_SERVER` points it at another server. The `android-package` job in
+the project's private CI compiles it against the `.aar`'s Kotlin on every push.
 
 ## Use it
 
-Once built, an app declares the `.aar` and uses the same surface the Swift SDK
-exposes: a `Tenant` handle per tenant (`connect`, `signUp`, `signIn`,
-`signInWithState`, `signInWithStateSealed`), and the `Client` it hands out
-(`find`, `send`, `receive`, `inbound`, `exportState`). The generated Kotlin mirrors the
-Swift naming. No host or port appears in an app: the handle discovers the
-services from the server's document (decision 0090).
+Once built, an app declares the `.aar` and uses the same surface the other
+heads expose (decision 0157): a `Tenant` per tenant (`connect`, `signUp`,
+`signIn`), and the `Client` it hands out (`address`, `find`, `send`,
+`messages`, `shutdown`). Delivery, resends, reconnecting, saving the state
+and recovering from an older copy of it happen inside. No host or port
+appears in an app: the tenant discovers the services from the server's
+document (decision 0090).
 
 ```kotlin
 // Every call that touches the network is a suspend fun.
 val tenant = Tenant.connect(apiKey)
 tenant.signUp("alice", password)
-val client = tenant.signIn("alice", password)
+val keep = KeepState(fileStateSink(File(context.filesDir, "alice.state").path),
+                     KeystoreSecureStore(context, "alice"))
+val client = tenant.signIn("alice", password, keep)
 
 client.find("bob")?.let { bob ->
-    client.send(bob.address, "hello".toByteArray())
+    client.send(bob, Content.Text("hello"))
+}
+
+scope.launch {
+    client.messages().asFlow().collect { item ->
+        when (item) {
+            is Incoming.Message -> store(item.id, item.from, item.content)
+            is Incoming.Unreadable -> tellUser("a message from ${item.from.user} could not be read")
+            is Incoming.SessionsReset -> tellUser("this device's conversations were reset")
+        }
+    }
 }
 ```
 
@@ -74,26 +89,105 @@ accepted from:
 for p in 4780 4720 4721 4722 4723; do adb reverse tcp:$p tcp:$p; done
 ```
 
-then `Tenant.connectVia(apiKey, "http://127.0.0.1:4780/.well-known/tacenta")`.
-The `AccountConfig` constructors on `Client` remain for callers that know
-their addresses.
+then `Tenant.connect(apiKey, "127.0.0.1:4780")`. Every call is a
+`suspend fun`, and the work runs on the SDK's own threads, so any dispatcher
+will do.
 
-Every call is a `suspend fun`, and the work runs on the SDK's own threads,
-so any dispatcher will do. `receive()` suspends until the next message; a
-coroutine can sit in it while another sends on the same client.
-`inbound()` is the same one message at a time, collected as a `Flow`:
+## Keeping state
+
+Give `signIn` a `KeepState` and the device is kept: its identity, its
+sessions, and what it has received but not yet confirmed. The state is saved
+at sign-in, before every send goes out, and before what you were handed is
+released on the server; a later `signIn` with the same pair resumes it. A
+save that fails refuses that call. Without a `KeepState`, the device lasts as
+long as the client. A sink of your own (the generated `StateSink` interface)
+can write the state in the same transaction as your messages.
+
+The saved state is sealed: authenticated under the store's key and bound to
+its counter, so an older copy put back is caught and recovered from. It is
+not encrypted as a whole (the messages it carries are), so keep it in
+`filesDir`, excluded from backup; never external storage.
+
+The library ships `com.tacenta.sdk.KeystoreSecureStore(context, name)`, a
+`SecureStore` on the Android Keystore with no other dependency: an AES-256-GCM
+key that never leaves the Keystore (StrongBox where the device has it) seals a
+32-byte wrapping key and the rollback counter, each in its own file under
+`noBackupFilesDir`, so neither is backed up. Once the key exists a missing or
+altered counter file is refused (`ClientException.State`), never read as zero;
+a Keystore that needs the user is `ClientException.StoreUnavailable`: retry
+after unlock. On `State`, do not delete the state file. Use one `name` per
+account on the device and one process at a time. Its on-device tests run with
+`./gradlew -p lib connectedAndroidTest` against an emulator or a device. You
+can still implement the generated `SecureStore` interface yourself.
+
+What this store does and does not defend against, stated plainly: the
+sealed files live in app-private storage, in the same class as the state file
+they guard. It defeats a rewrite or rollback of the state file alone, which
+is the common case (a backup restored, a sync tool, a copied directory). An
+attacker with full write access to the app's private storage can put back
+older copies of these files together with an older state; Android gives apps
+no hardware rollback-resistant counter to close that. Decision 0078's status
+records the same limit.
+
+## What a message carries
+
+A message carries one kind of content (decision 0159), and the server cannot
+see which: it travels inside the encryption.
+
+| Kind | Fields | Rules |
+|---|---|---|
+| text | the text | the size limit |
+| location | latitude, longitude (degrees), accuracy in metres, a label | latitude -90 to 90, longitude -180 to 180; carried to 1e-7 degree (about 1 cm); label at most 256 bytes |
+| payment request | amount in minor units (cents), currency, memo, reference | amount 1 to 2^53 - 1; currency three letters A to Z, such as EUR; memo at most 1024 bytes, reference 256 |
+| custom | a name and bytes | the name is 1 to 64 bytes of a to z, 0 to 9, `.`, `-` and `_`, such as `com.example.poll` |
+| unsupported | none | arrives for content this version cannot read; show it as a message this version cannot display |
+
+Content that breaks a rule is refused at `send` with `invalidArgument`, and
+nothing is sent. The SDK draws no map and moves no money: a location is for
+the app to show, and a payment request is data the app acts on itself. The
+accuracy, label, memo and reference may be left out.
 
 ```kotlin
-scope.launch {
-    client.inbound().asFlow().collect { message ->
-        show(message.from, message.plaintext.decodeToString())
-    }
+client.send(bob, Content.Location(51.5007, -0.1246, null, "Westminster"))
+client.send(bob, Content.PaymentRequest(1250uL, "EUR", "dinner", null))
+
+when (val content = message.content) {
+    is Content.Text -> showText(content.text)
+    is Content.Location -> showMap(content.latitude, content.longitude, content.label)
+    is Content.PaymentRequest -> showRequest(content.amount, content.currency, content.memo)
+    is Content.Custom -> showCustom(content.name, content.data)
+    is Content.Unsupported -> showText("a message this version cannot display")
 }
 ```
 
-Run one such collector per client: a message goes to whichever `next` is
-waiting. The flow ends only by throwing or when its collector is
-cancelled, and it holds the client for as long as it runs.
+## What arrives
+
+`messages()` yields, in order, each message (`Incoming.Message`, with `from`,
+`content` and `id`) and a notice (`Incoming.Unreadable`, with `from`) when a
+message from someone reached this device but cannot be read here, for
+example after an older copy of the state was put back. The notice comes
+once per sender until one of their messages reads again; tell the user, and
+the conversation goes on with the next message either way.
+
+`Incoming.SessionsReset` comes first, before anything else, when signing in
+discarded this device's conversations: its saved state was found older than
+one already seen, by the secure store's counter or by the server. Messages
+contacts sent before it are lost, and their next ones start new
+conversations. Tell the user plainly; the server alone can cause it.
+
+A message counts as handled when the collector returns and the flow asks for
+the next one. Store it in the collector: the last message handed over before
+the app stopped comes again after the next `signIn`, with the same `id`, so
+store messages by `id`.
+
+Run one collector per client. A waiting collector does not hold the client:
+a `send` goes through meanwhile. `shutdown()` ends the flow and refuses later
+calls.
+
+Once `send` returns, the message is kept and resent until the recipient's
+device confirms it: do not send it again, even after a network error. A
+`send` the app cancels has an unknown outcome: the SDK finishes it, but the
+result is not delivered, and sending again may deliver it twice.
 
 ## Errors
 
@@ -107,120 +201,8 @@ Keystore cannot be reached yet; anything else it throws is reported as
 
 ```kotlin
 try {
-    tenant.signIn("alice", password)
+    tenant.signIn("alice", password, keep)
 } catch (e: ClientException.SignInRefused) {
     showPasswordPrompt()
 }
 ```
-
-## Rollback-resistant state (`SecureStore`)
-
-`exportState` / `connectWithState` persist a session, but their anti-rollback
-generation is plaintext an attacker who can rewrite the file could forge
-(decision 0078). The **sealed** pair — `exportStateSealed` /
-`connectWithStateSealed` / `signInWithStateSealed` — authenticates the state
-under a key you keep in the Android Keystore, so a rewritten file is refused on
-restore. That closure is only as strong as the key's hiding place: it must be
-Keystore-backed, never stored beside the state blob.
-
-You implement the generated `SecureStore` interface — a wrapping **key** and a
-monotonic **rollback counter**. The Keystore does not hand back raw symmetric key
-bytes, so the idiom is to store both in `EncryptedSharedPreferences`, whose master
-key *is* Keystore-held. **This is a starting point, not a finished
-implementation** — review the master-key scheme, backup rules
-(`android:allowBackup`, which must exclude these prefs so the counter cannot be
-restored to an older value) and threat model before shipping:
-
-```kotlin
-import android.content.Context
-import android.util.Base64
-import androidx.security.crypto.EncryptedSharedPreferences
-import androidx.security.crypto.MasterKey
-import java.security.SecureRandom
-
-class KeystoreSecureStore(context: Context) : SecureStore {
-    private val prefs = EncryptedSharedPreferences.create(
-        context,
-        "tacenta_secure",
-        MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build(),
-        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-    )
-
-    override fun wrapKey(): ByteArray {
-        prefs.getString(KEY, null)?.let { return Base64.decode(it, Base64.NO_WRAP) }
-        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        prefs.edit().putString(KEY, Base64.encodeToString(key, Base64.NO_WRAP)).apply()
-        return key
-    }
-
-    // The rollback counter: a Long that only increases, kept where a
-    // file-rewriter cannot lower it. This is what catches a same-generation
-    // rollback of an older sealed state.
-    override fun rollbackCounter(): ULong =
-        prefs.getLong(COUNTER, 0L).toULong()
-
-    override fun bumpRollbackCounter(): ULong {
-        val next = prefs.getLong(COUNTER, 0L) + 1L
-        prefs.edit().putLong(COUNTER, next).commit()
-        return next.toULong()
-    }
-
-    private companion object {
-        const val KEY = "state-wrap-key.v1"
-        const val COUNTER = "state-rollback-counter.v1"
-    }
-}
-```
-
-Attach the store once (turning on per-send rollback protection), then use the
-sealed pair with the same store instance across restarts:
-
-```kotlin
-val store = KeystoreSecureStore(context)
-// From a coroutine: these are suspend funs.
-client.attachSecureStore(store)                // every send now commits the counter
-val blob = client.exportStateSealed()          // persist `blob`
-// …later, on restart:
-val client = tenant.signInWithStateSealed("alice", password, blob, store)
-// (Client.connectWithStateSealed(config, blob, store) is the address-layer form.)
-```
-
-What this sample does and does not defend against, stated plainly: the
-counter lives in `EncryptedSharedPreferences`, app-private storage in the
-same class as the state file it guards. An attacker who can rewrite the
-state file can as easily keep an old copy of the preferences file alongside
-it, and restoring both together rolls the counter back with the blob. The
-sample therefore defeats a rewrite of the state file alone, which is the
-common case (a backup restored, a sync tool, a copied directory), and not an
-attacker with full write access to the app's private storage; that needs
-the hardware's rollback resistance (StrongBox, on devices that have it).
-Decision 0078's status records the same limit.
-
-Five rules that follow from how the seal works:
-
-- **Export after every send and receive**, and keep only the latest blob.
-  The store's counter moves on each; a restore of any older blob is refused
-  as a rollback, and the client then drops its sessions and starts them
-  afresh on next contact. Exporting once at launch is not enough.
-- **Where the blob lives**: it carries private keys, so `filesDir` through
-  `EncryptedFile`, excluded from backup; never external storage.
-- **On `State` from a restore, do not delete the blob.** Only a refused
-  authenticator means the file was altered, and the reason says so. A
-  Keystore that needs the user first is `StoreUnavailable`, a different
-  case: have your `SecureStore` throw `ClientException.StoreUnavailable`
-  for exactly that, and retry after unlock. A blob sealed on another
-  user's or device's behalf is refused as `IdentityMismatch` before its
-  identity can be registered under the wrong address.
-- **Read `restoreOutcome()` after a sealed sign-in.**
-  `RestoreOutcome.SESSIONS_DISCARDED` means the state was older than one
-  already seen: its sessions were dropped and the identity kept, so
-  conversations re-establish on next contact. Tell the user; the blob stays.
-- **One store per client.** A second `attachSecureStore` is refused, and a
-  store whose counter stops advancing fails the next send as `State`.
-
-A `send` the app cancels has an unknown outcome: the SDK finishes it, but
-the result is not delivered. Re-sending is safe; the peer may see the
-plaintext twice.

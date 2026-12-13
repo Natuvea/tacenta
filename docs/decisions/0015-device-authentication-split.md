@@ -16,7 +16,7 @@ split across three layers so each keeps its established property:
 - **Application (`Authenticator` impl).** Owns the crypto: an
   unpredictable challenge, and verifying the device's signature over it
   against the device's registered public identity key. In the test this
-  is a directory of identity keys, verified through `tacenta-core`.
+  is a libsignal-backed directory of identity keys.
 
 A client proves it is a device by signing the server's challenge with
 that device's **identity private key** (`Party::sign_challenge`); the
@@ -41,13 +41,13 @@ device.
 
 ## Why
 
-The split keeps every earlier decision true while ensuring no client
-can poll another device's queue. Enforcement is pure address
+The split keeps every earlier decision true while closing the hole that
+"any client could poll any device's queue." Enforcement is pure address
 comparison, so the relay stays blind and the check is trivially
 auditable. Verification is injected, so the transport stays a byte
 mover. The crypto lives in one small application-level component with a
 clear job: challenge, and verify a signature against a registered key.
-The capstone test (`e2ee_conversation_over_real_sockets`) runs the
+The capstone test (`e2ee_conversation_over_real_sockets`) now runs the
 full flow — both clients sign the server's challenge with their identity
 keys, are verified against a directory, and only then converse — and a
 transport test shows a bad signature is rejected at the handshake, and

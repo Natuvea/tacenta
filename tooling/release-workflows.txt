@@ -1,0 +1,10 @@
+# Workflows that build or publish release artifacts, one path per line.
+#
+# None. This repository builds no release artifacts; the product's are built
+# in the product repository.
+#
+# tooling/check-lock-only-exceptions.py reads this list for the premise of the
+# RUSTSEC-2026-0620 exception (.cargo/audit.toml). Because it is empty, any
+# workflow under .github/workflows/ that calls bind-build-records.py, runs a
+# release `cargo build` or `cargo install`, uses actions/upload-artifact or
+# runs `gh release` fails that check.

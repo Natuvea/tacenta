@@ -3,7 +3,7 @@ import PackageDescription
 
 // The Tacenta Swift SDK. Run `./build-xcframework.sh` first to produce
 // `dist/TacentaFFI.xcframework` and `dist/Sources/Tacenta/Tacenta.swift`
-// (with the hand-written `Sources/Tacenta/Inbound.swift` copied beside it);
+// (with the hand-written `Sources/Tacenta/Messages.swift` copied beside it);
 // this package wraps them so an app can depend on Tacenta with a single
 // Swift Package reference.
 //
@@ -17,6 +17,8 @@ let package = Package(
         .library(name: "Tacenta", targets: ["Tacenta"]),
         .executable(name: "quickstart", targets: ["quickstart"]),
         .executable(name: "conformance", targets: ["conformance"]),
+        .executable(name: "keychain-check", targets: ["keychain-check"]),
+        .executable(name: "harness-driver", targets: ["harness-driver"]),
     ],
     targets: [
         .binaryTarget(
@@ -41,6 +43,20 @@ let package = Package(
             name: "conformance",
             dependencies: ["Tacenta"],
             path: "conformance"
+        ),
+        // KeychainSecureStore against a real Keychain; needs an unlocked
+        // login session, so it is run by hand, not in CI.
+        .executableTarget(
+            name: "keychain-check",
+            dependencies: ["Tacenta"],
+            path: "checks/keychain"
+        ),
+        // The Swift head's driver for the cross-language delivery harness
+        // (harness/PROTOCOL.md at the repository root).
+        .executableTarget(
+            name: "harness-driver",
+            dependencies: ["Tacenta"],
+            path: "harness"
         ),
     ]
 )

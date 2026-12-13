@@ -1,14 +1,8 @@
 # 0082 — group chat v1: the recommended shape
 
-> Amended 2026-09-30: the v1 shape below is direction only, and none of it is
-> built. The group profile in the tree (decisions 0090 to 0148,
-> `docs/claims.md`) is the pairwise fan-out that choice 1 leaves for tiny groups
-> and the demo: eight members, one authority, no sender keys, no signed epochs,
-> no sequencer, no sealed sender and no franking.
-
 ## What this is
 
-Group chat plus the sealed-sender direction and member-enforced
+Group chat plus the sealed-sender direction (0058) and member-enforced
 moderation (0081) raise a handful of load-bearing design choices. This records the
 **recommended v1 shape** for each — the direction of record — with the trade that
 justified it and the residual it carries. It is not built; the crypto choices in
@@ -42,7 +36,7 @@ Each lists the options considered, the pick, why, and what it costs.
 - *Options:* **admin-signed epochs** · any-member commit (MLS-style) · server-serialized.
 - **Pick: admin-signed epochs, with authority stored as a policy field in the
   signed state** (not hardcoded), so multi-admin / any-member can come later without
-  a redesign. Maps 1:1 to the owner/admin/member model in 0081.
+  a redesign. Maps 1:1 to the owner/admin/member model kept from the predecessor (0081).
 - *Why not server-serialized:* it would make the server learn roster and roles —
   against the blind-server principle.
 - *Residual:* a compromised admin key is group takeover — mitigated by identity-key
@@ -62,8 +56,8 @@ Each lists the options considered, the pick, why, and what it costs.
 
 ### 4. Sealed sender
 - *Options:* **go blind** (sealed sender + delivery tokens) · keep sender known.
-- **Pick: go blind, sequenced sealed sender before group moderation.**
-  It is the product's design principle, and a sender-known moderation path
+- **Pick: go blind, sequenced per 0058 (sealed sender before group moderation).**
+  It is the operator's stated non-negotiable, and a sender-known moderation path
   would be built to be ripped out. The abuse-tooling loss is bought back with
   membership gating + franking (0081).
 - *Pragmatic alternative, taken consciously if needed:* ship 1:1 sender-known as a
@@ -89,16 +83,17 @@ Each lists the options considered, the pick, why, and what it costs.
   proving the *removal invariant* first** (a removed member cannot derive
   post-removal keys), since that is the security-load-bearing property.
 - *Residual:* a temporary "group layer is tested, not yet proved" caveat, which
-  **is stated in `docs/claims.md` from the day the layer lands**.
+  **must be stated in `claims.md` / the assurance page from day one** so it never
+  becomes an overclaim.
 
 ### 7. Developer try-it experience
 - **Pick: build both** `tacenta-group-demo` (scripted; doubles as the integration
-  test) and the interactive `echo-room`. Low cost, and
+  test) and the interactive `echo-room` (see the group-chat backlog row). Low cost, and
   the scripted one pays for itself as the test.
 
 ## Status
 
-Direction of record for group chat, sequenced after sealed sender. Choices 4–7 are stable
+Direction of record for group chat, sequenced after sealed sender per 0058. Choices 4–7 are stable
 postures we can commit to now; choices 1–3 (the crypto foundation, membership
 authority, and ordering) are the recommended defaults and should be **re-ratified
 at the moment group chat is scheduled**, against whatever the group security and scale

@@ -31,7 +31,9 @@
 //! # }
 //! ```
 
-use tacenta_client::{AccountConfig, Client, ClientTls, Config, DefaultClient, DeviceAddr, Result};
+use tacenta_client::{
+    AccountConfig, ClientTls, Config, DefaultClient, DeviceAddr, Engine as Client, Result,
+};
 
 /// An echo bot: a client that sends every message it receives back to whoever
 /// sent it.
@@ -51,7 +53,7 @@ impl EchoBot {
     }
 
     /// Connect a bot under a saved identity, so it keeps the same address and
-    /// bound key across restarts and peers see no key-fingerprint change.
+    /// bound key across restarts and peers see no safety-number change.
     pub async fn connect_with_identity(config: &Config, identity: &[u8]) -> Result<EchoBot> {
         Ok(EchoBot {
             client: DefaultClient::connect_with_identity(config, identity).await?,
@@ -136,13 +138,41 @@ impl EchoBot {
     /// Wait for the next batch of mail, echo each message back to its sender,
     /// and return how many were echoed. One step of [`serve`](EchoBot::serve),
     /// exposed so a caller (or a test) can drive the bot one batch at a time.
+    ///
+    /// A reply that fails to send does not stop the rest of the batch: every
+    /// message is answered if it can be, and the first error is returned
+    /// afterwards. The batch has already been acknowledged, so stopping early
+    /// would leave the later senders unanswered for good. The exceptions are a
+    /// dead connection, which the send has already tried to reconnect, and a
+    /// client that must sign in again: every later send would fail the same
+    /// way, so the batch stops there. On an error the number of replies that
+    /// did go out is not reported.
     pub async fn serve_once(&mut self) -> Result<usize> {
         let messages = self.client.receive().await?;
-        let echoed = messages.len();
+        let mut echoed = 0;
+        let mut first_error = None;
         for message in messages {
-            self.client.send(&message.from, &message.plaintext).await?;
+            match self.client.send(&message.from, &message.plaintext).await {
+                Ok(()) => echoed += 1,
+                Err(e) => {
+                    let fatal = matches!(
+                        e,
+                        tacenta_client::Error::Io(_)
+                            | tacenta_client::Error::Directory(
+                                tacenta_client::DirResponse::RolledBack
+                            )
+                    );
+                    first_error.get_or_insert(e);
+                    if fatal {
+                        break;
+                    }
+                }
+            }
         }
-        Ok(echoed)
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(echoed),
+        }
     }
 
     /// Echo forever, one batch at a time. The client reconnects with

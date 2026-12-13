@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use tacenta_client::{Client, Config, DefaultClient};
+use tacenta_client::{Config, DefaultClient, Engine as Client};
 use tacenta_server::{Config as ServerConfig, Server};
 
 async fn start_server() -> (std::net::SocketAddr, std::net::SocketAddr) {
@@ -21,6 +21,7 @@ async fn start_server() -> (std::net::SocketAddr, std::net::SocketAddr) {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -73,8 +74,9 @@ async fn a_client_rekeys_and_keeps_talking() {
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].plaintext, b"got it");
 
-    // Alice has received and acked exactly one message; her delivered-to-all
-    // watermark over her own device reflects it.
+    // Alice has received exactly one message; asking again acknowledges it
+    // (decision 0151), and her delivered-to-all watermark reflects it.
+    assert!(alice.drain().await.unwrap().is_empty());
     let watermark = alice.delivered_watermark(&[alice_addr]).await.unwrap();
     assert_eq!(watermark, 1);
 }
@@ -91,4 +93,45 @@ async fn rotation_is_rejected_without_the_current_key() {
     // A second rotation from the same client chains along the continuity
     // line: the (now-current) key authorizes the next.
     alice.rotate().await.unwrap();
+}
+
+/// The initiator's expectation (core #267): a first contact whose bundle
+/// carries the identity key of a contact this client already holds a session
+/// with is refused, and the existing conversation is unaffected.
+#[tokio::test]
+async fn a_new_address_presenting_a_known_contacts_key_is_refused() {
+    let (directory, relay) = start_server().await;
+    let mut alice = connect(directory, relay, "+alice-k").await;
+    let mut bob = connect(directory, relay, "+bob-k").await;
+    let alice_addr = alice.address().clone();
+
+    bob.send(&alice_addr, b"hello").await.unwrap();
+    assert_eq!(alice.receive().await.unwrap().len(), 1);
+
+    // A second address bound to Alice's identity key.
+    let twin = DefaultClient::connect_with_identity(
+        &Config {
+            directory,
+            relay,
+            user: "+twin-k".into(),
+            device: 1,
+        },
+        &alice.export_identity(),
+    )
+    .await
+    .unwrap();
+    let twin_addr = twin.address().clone();
+
+    let refused = bob.send(&twin_addr, b"to the twin").await.unwrap_err();
+    assert_eq!(
+        refused.kind(),
+        tacenta_client::ErrorKind::IdentityMismatch,
+        "a first contact under a held contact's key is refused as an identity mismatch: {refused}"
+    );
+
+    // The conversation with Alice goes on.
+    bob.send(&alice_addr, b"still you").await.unwrap();
+    let got = alice.receive().await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].plaintext, b"still you");
 }

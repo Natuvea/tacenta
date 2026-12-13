@@ -1,5 +1,6 @@
 //! The `tacenta` CLI.
 //!
+//! ```text
 //!   tacenta try [<api-key>]              send a test message round trip
 //!   tacenta chat [<api-key>]             echo chat, each step shown
 //!   tacenta chat --as <name> [--to <n>]  two-terminal chat between two users
@@ -7,6 +8,7 @@
 //!   tacenta context list|use|active|delete
 //!   tacenta keys create [--label <text>] mint a tenant API key
 //!   tacenta keys list|revoke <prefix>
+//! ```
 //!
 //! `try` signs up two throwaway users in your tenant, sends an end-to-end
 //! encrypted message from one to the other, and echoes it back — a full round
@@ -47,10 +49,11 @@ mod config;
 mod gateway;
 mod init;
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 
 use rand::{RngCore as _, TryRngCore as _};
-use tacenta_client::{Client, ClientTls, Tacenta};
+use tacenta_client::{ClientTls, Engine as Client, TenantHandle as Tacenta};
 
 const MESSAGE: &[u8] = b"hello from tacenta";
 
@@ -97,6 +100,7 @@ async fn try_cmd(explicit_key: Option<String>) -> Result<(), String> {
     );
     let mut you = provision(&tenant, &sender).await?;
     let mut echo = provision(&tenant, &responder).await?;
+    let (mut you_pending, mut echo_pending) = (VecDeque::new(), VecDeque::new());
 
     // The sender finds the responder in the tenant directory and sends. `find`
     // returns the responder's device address and primes the session.
@@ -113,14 +117,14 @@ async fn try_cmd(explicit_key: Option<String>) -> Result<(), String> {
     println!("  → {} sent \"{}\"", sender.name, text(MESSAGE));
 
     // The responder receives it and echoes it straight back on the same session.
-    let incoming = wait_for_message(&mut echo).await?;
+    let incoming = wait_for_message(&mut echo, &mut echo_pending).await?;
     echo.send(&incoming.from, &incoming.plaintext)
         .await
         .map_err(friendly)?;
     println!("  ↔ {} received it and echoed it back", responder.name);
 
     // The sender reads the reply — decrypted locally.
-    let reply = wait_for_message(&mut you).await?;
+    let reply = wait_for_message(&mut you, &mut you_pending).await?;
     println!(
         "  ← {} got \"{}\" back, decrypted on your device",
         sender.name,
@@ -256,6 +260,7 @@ async fn chat_echo(tenant: &Tacenta) -> Result<(), String> {
     );
     let mut you = provision(tenant, &sender).await?;
     let mut echo = provision(tenant, &responder).await?;
+    let (mut you_pending, mut echo_pending) = (VecDeque::new(), VecDeque::new());
     let target = you
         .find(&responder.name)
         .await
@@ -298,7 +303,7 @@ async fn chat_echo(tenant: &Tacenta) -> Result<(), String> {
             .map_err(friendly)?;
         println!("    encrypted →  sent as ciphertext (all the server sees)");
 
-        match wait_for_message(&mut echo).await {
+        match wait_for_message(&mut echo, &mut echo_pending).await {
             Ok(incoming) => {
                 if let Err(e) = echo.send(&incoming.from, &incoming.plaintext).await {
                     eprintln!("  ! the echo bot could not reply: {}", friendly(e));
@@ -311,7 +316,7 @@ async fn chat_echo(tenant: &Tacenta) -> Result<(), String> {
             }
         }
 
-        match wait_for_message(&mut you).await {
+        match wait_for_message(&mut you, &mut you_pending).await {
             Ok(reply) => {
                 println!("    received  ←  ciphertext came back");
                 println!("    decrypted    {}", text(&reply.plaintext));
@@ -325,7 +330,7 @@ async fn chat_echo(tenant: &Tacenta) -> Result<(), String> {
 
 /// A real two-terminal chat between two of your own users. `receive` blocks, so
 /// stdin is read on a side thread and fed through a channel while the main loop
-/// polls [`Client::drain`](tacenta_client::Client::drain) for incoming mail
+/// polls [`Engine::drain`](tacenta_client::Engine::drain) for incoming mail
 /// between sends — that is how one process both listens and lets you type.
 ///
 /// Terminal echo and incoming lines interleave without raw-mode terminal
@@ -757,15 +762,28 @@ async fn provision(tenant: &Tacenta, cred: &Cred) -> Result<Client, String> {
         .map_err(friendly)
 }
 
+/// The next message for `client`, waiting up to 15 s. A delivery can carry
+/// more than one message; the rest wait in `pending` for the next call rather
+/// than being dropped. (A late message can therefore show up under a later
+/// line of the chat, which is better than losing it.)
+///
 /// `receive` blocks until mail arrives, so bound it with a timeout — otherwise a
 /// message that never comes would hang the command forever.
-async fn wait_for_message(client: &mut Client) -> Result<tacenta_client::Received, String> {
+async fn wait_for_message(
+    client: &mut Client,
+    pending: &mut VecDeque<tacenta_client::Received>,
+) -> Result<tacenta_client::Received, String> {
+    if let Some(message) = pending.pop_front() {
+        return Ok(message);
+    }
     let wait = std::time::Duration::from_secs(15);
     match tokio::time::timeout(wait, client.receive()).await {
-        Ok(Ok(batch)) => batch
-            .into_iter()
-            .next()
-            .ok_or_else(|| "the delivery was empty".to_owned()),
+        Ok(Ok(batch)) => {
+            pending.extend(batch);
+            pending
+                .pop_front()
+                .ok_or_else(|| "the delivery was empty".to_owned())
+        }
         Ok(Err(e)) => Err(friendly(e)),
         Err(_) => Err("no message arrived within 15s".into()),
     }

@@ -25,6 +25,7 @@ async fn server() -> ServiceDocument {
         snapshot_interval: None,
         relay_max_total_bytes: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
         registration_max_per_hour: None,
     })

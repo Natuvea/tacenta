@@ -47,8 +47,8 @@ different amounts reads `min = 1`.
 
 ## Why
 
-The `User` machine is proven, and without a query nothing on the networked
-path would surface it. Wiring the proven `delivered`
+The `User` machine was proven early but never surfaced: the networked path
+computed nothing about per-user delivery. Wiring the proven `delivered`
 into a relay query connects the machine-checked abstraction to a real
 feature (a device knowing its family of devices has caught up) at the
 lowest cost — no new store, no directory coupling, the same authorization

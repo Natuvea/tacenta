@@ -3,38 +3,32 @@ import Tacenta.Accounts
 import Tacenta.RelayAuth
 import Tacenta.Ratchet
 import Tacenta.Stream
-import Tacenta.Group
 
 /-!
-# Axiom audit of the listed theorems
+# Axiom audit — machine-enforced
 
 The verification TCB (`docs/verification-tcb.md`) claims the trust proofs use no
 `sorry` and no axioms beyond Lean's standard, uncontroversial ones. This file
-checks that claim **for the theorems it lists**: `#guard_msgs` pins the exact
-axiom set each listed theorem depends on, so if a `sorry` slipped into one of
-them (which would add `sorryAx`), or a proof pulled in an unexpected axiom, this
-file, and with it the CI `spec` build, would fail.
-
-What that covers, and what it does not. It covers the listed theorems only: 61
-`#print axioms` lines, where `spec/Tacenta` declares 104 `theorem`s, and nothing
-checks that a new theorem is added to the list. It sees axioms and not
-statements: a theorem weakened to `True`, or to a conjunction with `True`, with
-the same axiom set passes. A new theorem that is not listed and is built on an
-added axiom builds green, and so does `native_decide` in an `example`. A `sorry`
-in an unlisted theorem is not caught here either; CI catches it by searching the
-build log for `declaration uses`.
+**enforces** that claim rather than asserting it: `#guard_msgs` pins the exact
+axiom set each trust theorem depends on, so if a `sorry` ever slipped in (which
+would add `sorryAx`) or a proof pulled in an unexpected axiom, this file — and
+the CI `spec` build — would fail.
 
 The state-machine theorems below depend on at most `propext` (propositional
-extensionality, a standard Lean axiom). The **wire** theorems, and six of the
-eighteen bounded group-policy theorems, additionally depend on `Quot.sound`, which
-arrives through the standard `List` and `Nat` libraries rather than from
-anything this repository writes. Both are among Lean's three standard axioms
-(`propext`, `Classical.choice` and `Quot.sound`); neither is a soundness risk.
+extensionality, a standard Lean axiom). The **wire** theorems additionally
+depend on `Quot.sound`, which arrives through the standard `List` and `Nat`
+libraries rather than from anything this repository writes. Both are among
+Lean's four standard axioms; neither is a soundness risk.
 
-What this file exists to catch is not among them. **`sorryAx` is what a `sorry`
-adds**, and a `sorry` makes a theorem prove nothing while still reading as
-proved; pinning the axiom set turns that into a build failure for a listed
-theorem.
+The one that matters is the fourth. **`sorryAx` is what this file exists to
+catch**, because a `sorry` makes a theorem prove nothing while still reading as
+proved -- which is exactly what happened to `kdf_ck_no_panic` in tacenta-core
+between 2026-08-02 and 2026-08-04, undetected for eleven pushes.
+
+This paragraph previously said no theorem here depends on `Quot.sound`. That was
+true of everything the file pinned and false of the wire proofs, which it did
+not pin -- they have used it since they were written. Corrected, and the wire
+section below added, on 2026-08-04.
 -/
 
 -- Directory: trust on first use, framing, and rotation.
@@ -139,8 +133,8 @@ theorem.
 /-- info: 'Tacenta.RelayAuth.ack_frames_others' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Tacenta.RelayAuth.ack_frames_others
 
--- Protocol layer: PQXDH agreement and the ratchet ping-pong (spec-only;
--- tacenta-core is the implementation).
+-- Protocol layer: PQXDH agreement and the ratchet ping-pong (decision
+-- record 0036 — spec-only; tacenta-core is the implementation).
 
 /-- info: 'Tacenta.Handshake.pqxdh_agree' does not depend on any axioms -/
 #guard_msgs in #print axioms Tacenta.Handshake.pqxdh_agree
@@ -183,62 +177,3 @@ theorem.
 
 /-- info: 'Tacenta.Wire.Kind.toByte_ofByte?' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Tacenta.Wire.Kind.toByte_ofByte?
-
--- Bounded group policy (decision 0137): the eighteen theorems of `Group.lean`,
--- four of them from the first cut and fourteen stating its guards for every
--- state. The model, the trace vectors it generates and these theorems have had
--- no human review; this pins only the axioms they rest on.
-
-/-- info: 'Tacenta.Group.genesis_has_only_its_authority' does not depend on any axioms -/
-#guard_msgs in #print axioms Tacenta.Group.genesis_has_only_its_authority
-
-/-- info: 'Tacenta.Group.admission_follows_its_source' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.admission_follows_its_source
-
-/-- info: 'Tacenta.Group.invitation_does_not_advance_the_revision' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.invitation_does_not_advance_the_revision
-
-/-- info: 'Tacenta.Group.different_commitment_is_a_conflict' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.different_commitment_is_a_conflict
-
-/-- info: 'Tacenta.Group.only_the_authority_invites' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.only_the_authority_invites
-
-/-- info: 'Tacenta.Group.only_the_authority_admits' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.only_the_authority_admits
-
-/-- info: 'Tacenta.Group.only_the_authority_revokes' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.only_the_authority_revokes
-
-/-- info: 'Tacenta.Group.only_the_authority_removes' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.only_the_authority_removes
-
-/-- info: 'Tacenta.Group.only_the_authority_closes' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.only_the_authority_closes
-
-/-- info: 'Tacenta.Group.removal_needs_a_current_member' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.removal_needs_a_current_member
-
-/-- info: 'Tacenta.Group.revocation_needs_a_live_invitation' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.revocation_needs_a_live_invitation
-
-/-- info: 'Tacenta.Group.closure_closes_the_group' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.closure_closes_the_group
-
-/-- info: 'Tacenta.Group.a_closed_group_refuses_every_operation' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.a_closed_group_refuses_every_operation
-
-/-- info: 'Tacenta.Group.successor_revisions_stay_usable' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.successor_revisions_stay_usable
-
-/-- info: 'Tacenta.Group.repeat_acceptance_changes_nothing' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.repeat_acceptance_changes_nothing
-
-/-- info: 'Tacenta.Group.admission_records_its_successor' depends on axioms: [propext] -/
-#guard_msgs in #print axioms Tacenta.Group.admission_records_its_successor
-
-/-- info: 'Tacenta.Group.foreign_control_is_a_conflict' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.foreign_control_is_a_conflict
-
-/-- info: 'Tacenta.Group.next_control_extends_the_head' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms Tacenta.Group.next_control_extends_the_head

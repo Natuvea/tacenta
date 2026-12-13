@@ -7,30 +7,33 @@
 //! most will reach for `fs::write`, which can tear and is not durable when it
 //! returns.
 //!
-//! The sequence lives here, over a path and a slice, rather than inside
-//! `DurableOpenParty` (a type the SDK's own client cannot construct), because
-//! the write is orthogonal to whatever produced the bytes and every caller
-//! has to be able to reach it.
+//! The sequence below used to live inside `DurableOpenParty`, a type the SDK's
+//! own client cannot construct. So the one piece of code in this repository
+//! that gets the write right was unreachable from the path that ships. It is
+//! here now, over a path and a slice, because the write is orthogonal to
+//! whatever produced the bytes.
 //!
 //! **Decision 0078 attaches the rollback anchor here**, for the same reason:
 //! so that an anchor can sit on every caller's path rather than inside one
 //! provider.
 //!
-//! **These are 0078's anchor B, reachable on the sealed path.** `seal`/`unseal`
-//! below authenticate a generation into the bytes;
+//! **These are 0078's anchor B, and B is now reachable on the sealed path.**
+//! `seal`/`unseal` below authenticate a generation into the bytes;
 //! `tacenta_client::Client::export_state_sealed` calls `seal`, and
 //! `connect_with_state_sealed` / `sign_in_with_state_sealed` call `unseal`,
-//! refusing a state whose authenticator does not verify. `freshness` is a
-//! statement of decisions 3/3a as a function; the running freshness check is
-//! the directory's `witness_core`, which the sealed restore reaches through
-//! `Client::checkpoint`.
+//! refusing a state whose authenticator does not verify. That call site is what
+//! answers the **remaining half of the persistence finding**: the code is no longer correct
+//! but unreachable. `freshness` remains a statement of decisions 3/3a as a
+//! function; the running freshness check is the directory's `witness_core`,
+//! which the sealed restore reaches through `Client::checkpoint`.
 //!
-//! **The key is the seam.** 0078 puts the wrapping key in platform secure
-//! storage; the client takes it through a `SecureStore` trait, so
-//! `seal`/`unseal` authenticate under whatever the platform binding supplies.
-//! The iOS Keychain / Android Keystore implementations of that trait are still
-//! to be written — until they are, the FFI ships the unsealed path — but the
-//! *authenticator* is wired and tested (under a mock key).
+//! **The key is the seam, not the blocker it was.** 0078 puts the wrapping key
+//! in platform secure storage; the client takes it through a `SecureStore`
+//! trait, so `seal`/`unseal` authenticate under whatever the platform binding
+//! supplies. The iOS Keychain / Android Keystore implementations of that trait
+//! are still to be written — until they are, the FFI ships the unsealed path —
+//! but the *authenticator* is wired, tested (under a mock key) and no longer
+//! dead code.
 //!
 //! **Anchor A alone is detection, not the full closure — and B is why.** The
 //! directory witnesses a monotone generation (`tacenta-directory`,
@@ -39,21 +42,19 @@
 //! whole-file replay — is caught and answered by discarding sessions (decision
 //! 3). But on the **unsealed** path the generation the client presents is
 //! *these very bytes* as plaintext: an attacker who can rewrite the file
-//! (the rollback threat) sets the generation high and A reports Fresh. The
-//! **sealed** path closes that — the generation is authenticated, so the
-//! forgery breaks the seal and the restore is refused — and a `SecureStore`
+//! (the rollback threat) sets the generation high and A reports Fresh (internal audit). The **sealed** path fixes that — the generation is authenticated, so
+//! the forgery breaks the seal and the restore is refused — and a `SecureStore`
 //! rollback counter additionally catches an older *saved* state. Together they
-//! narrow the rollback gap sharply, but do not fully close it: the per-send
-//! window remains (`docs/decisions/0078`).
+//! narrow the rollback gap sharply, but do not fully close it: the per-send window remains
+//! (external review, `docs/decisions/0078`).
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Write `bytes` to `path` so that a crash leaves `path` holding either its
-/// previous complete contents or these new complete contents, never a mix, and,
-/// on platforms that support directory synchronization, so that a successful
-/// return means the new contents survive a power loss.
+/// previous complete contents or these new complete contents, never a mix, and
+/// so that a successful return means the new contents survive a power loss.
 ///
 /// **Those are two separate guarantees and it is worth keeping them apart.**
 ///
@@ -62,15 +63,20 @@ use std::path::{Path, PathBuf};
 /// is never observed half-written. This is what the fault-injection tests
 /// exercise, by simulating a crash between the write and the rename.
 ///
-/// *Durability after return*: where the platform permits it, the containing
-/// directory is then `fsync`ed too. A rename is a directory modification and
-/// is not on disk until the directory is flushed. Without that step this
-/// function could return, the caller could treat the mutation as committed --
-/// advance a ratchet, drop a one-time prekey -- and a power loss could still
-/// leave the directory entry pointing at the old file. Atomicity would have
-/// held; durability would not. Windows does not expose a supported directory
-/// sync through Rust's standard library, so this helper preserves atomic
-/// replacement there but cannot make that durability claim.
+/// *Durability after return*: the containing directory is then `fsync`ed too. A
+/// rename is a directory modification and is not on disk until the directory
+/// is flushed. Without that step this function could return, the caller could
+/// treat the mutation as committed -- advance a ratchet, drop a one-time
+/// prekey -- and a power loss could still leave the directory entry pointing at
+/// the old file. Atomicity would have held; durability would not.
+///
+/// The second guarantee was missing until external review found it on
+/// 2026-08-05. The tests that existed then were not wrong; they were
+/// about the first.
+///
+/// Windows does not expose a supported directory sync through Rust's standard
+/// library, so there this keeps the atomic replacement but cannot make the
+/// durability claim.
 ///
 /// **The temp file is owner-only and is never reused.** The bytes written here
 /// are state and key material, so on Unix the temp file is created with mode
@@ -85,10 +91,6 @@ use std::path::{Path, PathBuf};
 /// leaves that file behind (owner-only, and safe to delete); the next write
 /// does not reuse it. On other platforms the file's access control is whatever
 /// the containing directory gives a new file, as before.
-///
-/// The tests below are split the same way: the fault-injection test covers
-/// the first guarantee, and a separate test covers the mechanism of the
-/// second.
 pub fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_via_temp(path, bytes, temp_path_beside)
 }
@@ -105,10 +107,13 @@ fn write_via_temp(
     bytes: &[u8],
     mut name_temp: impl FnMut(&Path) -> PathBuf,
 ) -> io::Result<()> {
-    let (tmp_path, mut f) = create_temp(path, &mut name_temp)?;
-    let staged = f.write_all(bytes).and_then(|()| f.sync_all());
-    // Closed before the rename: Windows will not rename an open file.
-    drop(f);
+    // The file is closed at the end of this block, before the rename: Windows
+    // will not rename an open file.
+    let (tmp_path, staged) = {
+        let (tmp_path, mut f) = create_temp(path, &mut name_temp)?;
+        let staged = f.write_all(bytes).and_then(|()| f.sync_all());
+        (tmp_path, staged)
+    };
     if let Err(e) = staged.and_then(|()| fs::rename(&tmp_path, path)) {
         // The temp file is ours (created just now, exclusively), so removing
         // it cannot touch anything else. Best effort: the error to report is
@@ -153,8 +158,13 @@ fn temp_path_beside(path: &Path) -> PathBuf {
 /// file exists with the umask's mode. On other platforms this is the platform's
 /// default access for a new file.
 fn create_new_private(path: &Path) -> io::Result<fs::File> {
+    create_new_private_with(path, false)
+}
+
+/// [`create_new_private`], opening the handle for appending if `append`.
+fn create_new_private_with(path: &Path, append: bool) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.write(true).append(append).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -193,17 +203,34 @@ pub fn create_dir_all_private(dir: &Path) -> io::Result<()> {
 /// here, and it is an error if that cannot be done. On other platforms the
 /// access to a new file is the platform's default.
 pub fn open_lock_file(path: &Path) -> io::Result<fs::File> {
+    open_private_reusable(path, false)
+}
+
+/// Open the file at `path` for appending, creating it owner-only (mode `0600`
+/// on Unix, whatever the umask) if it is not there.
+///
+/// For a file that is written by appending and opened again after a restart,
+/// such as a journal segment. It accepts an existing file on the same terms as
+/// [`open_lock_file`]: only a regular file, never through a symbolic link, and
+/// one with a wider mode is made owner-only before anything is appended to it.
+/// On other platforms the access to a new file is the platform's default.
+pub fn open_append_private(path: &Path) -> io::Result<fs::File> {
+    open_private_reusable(path, true)
+}
+
+/// The body of [`open_lock_file`] and [`open_append_private`].
+fn open_private_reusable(path: &Path, append: bool) -> io::Result<fs::File> {
     // The file may be removed between "it exists" and opening it; a few rounds
     // ride that out without ever creating through a link.
     for _ in 0..ATTEMPTS {
-        match create_new_private(path) {
+        match create_new_private_with(path, append) {
             Ok(file) => return Ok(file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
         // Without `create`, so a link to a file that is not there is an error
         // and not a new file at the link's target.
-        let file = match fs::OpenOptions::new().write(true).open(path) {
+        let file = match fs::OpenOptions::new().write(true).append(append).open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
@@ -220,7 +247,7 @@ pub fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "the lock file kept appearing and disappearing",
+        "the file kept appearing and disappearing",
     ))
 }
 
@@ -250,14 +277,18 @@ fn require_regular_file_at(file: &fs::File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Flush the directory entry a rename created.
+/// Flush the directory entry a rename or a new file created.
+///
+/// Public so every crate that creates a file it must keep (the server's journal
+/// segments too) flushes the entry the same way on every platform, including
+/// Windows, where std has no directory sync (see the body).
 ///
 /// Named rather than inlined so a test can reach it. **What a test can and
 /// cannot show is worth stating**: that this succeeds on a real directory and
 /// reports failure rather than swallowing it is testable in process; that the
 /// entry survives a power loss is not, because nothing in userspace can cut the
 /// power. The fsync is the mechanism, and the mechanism is what is covered.
-fn fsync_parent_dir(path: &Path) -> io::Result<()> {
+pub fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     let Some(dir) = path.parent() else {
         // No parent means the rename could not have succeeded, so this is
         // unreachable in practice.
@@ -272,10 +303,10 @@ fn fsync_parent_dir(path: &Path) -> io::Result<()> {
     };
     #[cfg(windows)]
     {
-        // `File::sync_all` on a directory is unsupported on Windows and turns
-        // an already-completed atomic rename into a false write failure. Keep
-        // the missing-parent failure contract, but do not claim a directory
-        // flush that this platform cannot perform through std.
+        // `File::open` on a directory fails on Windows, and std has no
+        // directory sync there, so this would turn a completed rename into a
+        // false write failure. Keep the missing-parent failure; make no claim
+        // of a directory flush.
         if !dir.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -604,6 +635,10 @@ mod owner_only {
         // A lock file an earlier version created with a wide mode.
         fs::write(dir.join("old.lock"), b"").unwrap();
         drop(open_lock_file(&dir.join("old.lock")).unwrap());
+        drop(open_append_private(&dir.join("fresh.log")).unwrap());
+        // An append-only file left with a wide mode, opened again.
+        fs::write(dir.join("old.log"), b"").unwrap();
+        drop(open_append_private(&dir.join("old.log")).unwrap());
     }
 
     #[test]
@@ -617,6 +652,54 @@ mod owner_only {
         assert_eq!(mode(&dir.join("made").join("nested")), 0o700);
         assert_eq!(mode(&dir.join("fresh.lock")), 0o600);
         assert_eq!(mode(&dir.join("old.lock")), 0o600);
+        assert_eq!(mode(&dir.join("fresh.log")), 0o600);
+        assert_eq!(mode(&dir.join("old.log")), 0o600);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An append-only file opened again keeps what it holds, and what is
+    /// written goes after it.
+    #[test]
+    fn an_append_file_is_reopened_and_appended_to() {
+        let dir = tempdir();
+        let path = dir.join("f.log");
+
+        open_append_private(&path)
+            .unwrap()
+            .write_all(b"one")
+            .unwrap();
+        open_append_private(&path)
+            .unwrap()
+            .write_all(b"two")
+            .unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"onetwo");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A link at an append-only file's name is refused, whether it points at a
+    /// file or at nothing: nothing is appended through it and none is created.
+    #[test]
+    fn a_symlink_at_an_append_path_is_refused() {
+        let dir = tempdir();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim").unwrap();
+        set_mode(&victim, 0o644);
+        let live = dir.join("live.log");
+        let dangling = dir.join("dangling.log");
+        symlink(&victim, &live).unwrap();
+        symlink(dir.join("nowhere"), &dangling).unwrap();
+
+        for link in [&live, &dangling] {
+            assert!(open_append_private(link).is_err(), "{}", link.display());
+        }
+
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+        assert_eq!(mode(&victim), 0o644, "what the link points at was changed");
+        assert!(
+            !dir.join("nowhere").exists(),
+            "a file was created via the link"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -810,8 +893,9 @@ mod owner_only {
 // ---------------------------------------------------------------- the anchor
 //
 // Decision 0078's local half. The server-side generation witness is not here:
-// it travels on the authenticated directory path, so it belongs to that
-// frame's authentication rather than to a new field here.
+// it travels on the authenticated directory path, which is the same path the
+// reviewers' whole-frame analysis covers, so it waits for that to land rather than
+// putting a new field into a frame whose authentication may change.
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -825,7 +909,7 @@ const SEAL_OVERHEAD: usize = 1 + GENERATION_LEN + TAG_LEN;
 
 /// The label this envelope's authenticator is derived under.
 ///
-/// Follows the scheme tacenta-core's `tacenta-core/LABELS.md` sets for new labels: a
+/// Follows the scheme open-tacenta's `LABELS.md` sets for new labels: a
 /// `tacenta:` prefix, `:` as the only separator, a version segment, and a
 /// terminator byte that cannot occur in the prefix, which makes prefix-freedom
 /// structural rather than something to check.
@@ -867,8 +951,7 @@ pub struct Unsealed {
 /// two living in different places.
 ///
 /// The payload is authenticated, not encrypted. At-rest confidentiality is a
-/// separate boundary, stated in tacenta-core's
-/// `tacenta-spec/protocol/key-deletion.md` as the
+/// separate boundary, stated in open-tacenta's `key-deletion.md` as the
 /// caller's job, and widening it here would be a decision rather than an
 /// implementation detail.
 pub fn seal(key: &[u8; 32], generation: u64, payload: &[u8]) -> Vec<u8> {

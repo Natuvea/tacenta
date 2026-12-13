@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Reject a workflow file that GitHub cannot parse.
 #
-# A workflow that does not parse runs nothing: the run fails in zero seconds,
-# and neither the run list nor the commit status distinguishes that from a
-# real break. A trailing colon in an unquoted YAML scalar is one way to get
-# there.
+# This exists because of a specific failure. A `run:` step ended in a test
+# filter, `crypto::`, and a trailing colon in an unquoted YAML scalar is a
+# mapping indicator, so `ci.yml` stopped parsing. Three pushes then went out
+# with no CI behind them: a run that cannot parse its workflow fails in zero
+# seconds, and neither the run list nor the commit status distinguishes that
+# from a real break. It was found only by reading a run that looked like every
+# other failure.
 #
 # The check cannot live inside the workflow it protects: if the file does not
 # parse, nothing in it runs, including this. So it belongs in the pre-push hook,
@@ -12,7 +15,7 @@
 #
 # Scope is deliberately narrow. This is a parse check and a few invariants, not
 # a schema validator. `actionlint` does the fuller job and is worth adding when
-# it can be pinned by digest.
+# it can be pinned by digest; parsing is the failure that actually happened.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -79,9 +82,10 @@ for f in files:
 
         # Third-party actions must be pinned by commit digest, not by tag.
         # A tag is movable: whoever controls the action repository can change
-        # what `@v4` means after review and before the next run, and a
-        # workflow runs with credentials. A machine check keeps every
-        # workflow at the same standard.
+        # what `@v4` means after review and before the next run, and CI here
+        # holds a token and a self-hosted runner's cache. Internal review
+        # finding raised this; it was fixed in some workflows and not
+        # others, which is the state a machine check exists to prevent.
         for step in job.get("steps") or []:
             if not isinstance(step, dict):
                 continue

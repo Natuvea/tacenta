@@ -4,11 +4,11 @@
 //! deposits a batch of one-time bundles, and successive lookups get *different*
 //! ones until the pool empties and the multi-use bundle takes over.
 //!
-//! A directory that handed every requester the same one-time identifiers
-//! would let the first peer to send consume the prekey while every other peer
-//! holding that bundle failed with `UnknownPrekeyId` -- and a key that is
-//! supposed to be used once would be shared among everyone who fetched in
-//! that window. Dispensing is what rules that out.
+//! This is the property internal review filed as missing. Before it,
+//! `publish` handed every requester the same one-time identifiers, so the first
+//! peer to send consumed the prekey and every other peer holding that bundle
+//! died with `UnknownPrekeyId` -- while the key a one-time prekey is supposed to
+//! be used once was shared among everyone who fetched in that window.
 
 use futures_util::FutureExt;
 use rand::TryRngCore as _;
@@ -38,6 +38,7 @@ async fn start() -> std::net::SocketAddr {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -75,8 +76,8 @@ async fn one_time_bundles_are_dispensed_once_each_then_the_pool_falls_back() {
 
     // Distinguishable stand-ins for one-time bundles. The directory never
     // parses what it stores -- that is the point of pooling whole bundles --
-    // so the dispensing property can be checked without involving a provider
-    // at all.
+    // so the dispensing property can be checked without a provider that has
+    // one-time prekeys, which `Party` deliberately does not (decision 0050).
     let pool: Vec<Vec<u8>> = (0..3u8).map(|i| vec![0xAA, i]).collect();
     assert_eq!(
         dir.deposit_prekeys(&bob_r, identity.clone(), pool.clone(), |ch| {

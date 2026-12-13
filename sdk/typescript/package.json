@@ -1,7 +1,7 @@
 {
   "name": "@tacenta/sdk",
-  "version": "1.11.5",
-  "description": "End-to-end encrypted messaging for your app: the Tacenta client for browsers and Node.",
+  "version": "1.13.1",
+  "description": "End-to-end encrypted messaging for your app: the Tacenta client for Node.",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -18,6 +18,8 @@
     "dist/index.d.ts",
     "dist/socket.js",
     "dist/socket.d.ts",
+    "dist/keychain.js",
+    "dist/keychain.d.ts",
     "wasm",
     "LICENSE",
     "THIRD_PARTY_NOTICES"

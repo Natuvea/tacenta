@@ -1,29 +1,19 @@
 //! Foreign-language bindings for the Tacenta client, via UniFFI.
 //!
-//! This exposes the [`tacenta_client`] facade to Swift and Kotlin: the tenant
-//! handle [`Tenant`] (`connect` / `signUp` / `signIn`, decision record 0090)
-//! and the [`Client`] it hands out (`find` / `send` / `receive`). Every call
-//! that touches the network or the client's state is `async`: Swift sees
-//! `async throws` methods and Kotlin `suspend fun`s. Each call spawns its
-//! work on the SDK's own runtime and awaits the task, so the work runs on
-//! the SDK's threads rather than on whichever thread the app awaits from,
-//! and a call the app cancels detaches from a task that still runs to
-//! completion: a socket round trip is never torn mid-response, and a batch
-//! `receive` was waiting for is kept for the next call rather than lost.
-//! The `Config`/`AccountConfig` constructors on `Client` are the address
-//! layer under the handle, kept for callers that know their addresses.
+//! This exposes the [`tacenta_client`] app surface (decision 0157) to Swift
+//! and Kotlin, and nothing else: a [`Tenant`] (`connect`, `signUp`,
+//! `signIn`) and the [`Client`] it signs in (`address`, `find`, `send`,
+//! `messages`, `shutdown`). Each object wraps the Rust one of the same name,
+//! so a call does the same thing on every head.
 //!
-//! The handle is `Tenant` here rather than `Tacenta`, the Rust and TypeScript
-//! name, because the Swift module is itself `Tacenta` and a type named like
-//! its module shadows it, which makes `Tacenta.Client` unwritable in an app
-//! that has its own `Client` (decision 0028's no-stuttering rule, applied to
-//! a module boundary). Kotlin follows for parity between the two FFI heads.
-//!
-//! Naming follows the same rule as the Rust facade — no stuttering: the
-//! object is `Client`, its methods are verbs (`send`, `receive`), and the
-//! data types are plain nouns (`Config`, `Address`, `Message`).
+//! Every call that touches the network or the client's state is `async`:
+//! Swift sees `async throws` methods and Kotlin `suspend fun`s. Each call
+//! spawns its work on the SDK's own runtime and awaits the task, so the work
+//! runs on the SDK's threads rather than on whichever thread the app awaits
+//! from, and a call the app cancels detaches from a task that still runs to
+//! completion: a socket round trip is never torn mid-response, and an item
+//! `next` was waiting for is kept for the next call rather than lost.
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,84 +23,169 @@ use futures_util::future::Shared;
 use tokio::sync::Mutex;
 
 use tacenta_client::{
-    AccountConfig as CoreAccountConfig, ClientTls, Config as CoreConfig, DefaultClient as Core,
-    DeviceAddr, SecureStore as CoreSecureStore, SecureStoreError as CoreSecureStoreError,
-    Tacenta as CoreTacenta,
+    Address as CoreAddress, Client as CoreClient, Content as CoreContent, Incoming as CoreIncoming,
+    KeepState as CoreKeepState, Messages as CoreMessages, SecureStore as CoreSecureStore,
+    SecureStoreError as CoreSecureStoreError, Tenant as CoreTenant,
 };
 
 uniffi::setup_scaffolding!();
 
-/// Where to reach a Tacenta server, and who to connect as. Addresses are
-/// `host:port` strings. This is the pre-account path — register directly under
-/// a raw handle; for the account flow use [`AccountConfig`] with `Client.signIn`.
-#[derive(uniffi::Record)]
-pub struct Config {
-    pub directory: String,
-    pub relay: String,
-    pub user: String,
-    pub device: u8,
-}
-
-/// Where to reach a server's account endpoints, plus the credentials to sign
-/// in with. Addresses are `host:port` strings. Used by the account flow
-/// (`Client.signIn`), which signs in and provisions this device under the
-/// account's handle (e.g. `acme/alice`).
-#[derive(uniffi::Record)]
-pub struct AccountConfig {
-    pub directory: String,
-    pub relay: String,
-    pub accounts: String,
-    pub provisioning: String,
-    pub identifier: String,
-    pub device: u8,
-}
-
-/// A resolved contact: another user's addressable handle, from `Client.find`.
-#[derive(uniffi::Record)]
-pub struct Contact {
-    pub address: Address,
-}
-
-/// A device's routing address.
-#[derive(uniffi::Record, Clone)]
+/// A device's address: the user's handle (for example `acme/alice`) and the
+/// device number.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Address {
     pub user: String,
     pub device: u32,
 }
 
-/// What the sign-in found: whether the sessions a restored state
-/// carried are in use, or were discarded because the state was older than
-/// one already seen. Read it with `Client.restoreOutcome` after any sign-in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum RestoreOutcome {
-    /// No sessions were restored: a fresh identity, or an identity alone.
-    Fresh,
-    /// The state's sessions resumed as they were.
-    Resumed,
-    /// The state was a rollback: its sessions were discarded and the
-    /// identity kept, so conversations re-establish on next contact. Show
-    /// it to the user; keep the blob.
-    SessionsDiscarded,
+fn address_of(a: &CoreAddress) -> Address {
+    Address {
+        user: a.user.clone(),
+        device: a.device,
+    }
 }
 
-impl From<tacenta_client::RestoreOutcome> for RestoreOutcome {
-    fn from(o: tacenta_client::RestoreOutcome) -> RestoreOutcome {
-        use tacenta_client::RestoreOutcome as R;
-        match o {
-            R::Fresh => RestoreOutcome::Fresh,
-            R::Resumed => RestoreOutcome::Resumed,
-            // Non-exhaustive upstream: a value this crate does not know
-            // yet is reported as the cautious one.
-            R::SessionsDiscarded | _ => RestoreOutcome::SessionsDiscarded,
+fn core_address(a: Address) -> CoreAddress {
+    CoreAddress {
+        user: a.user,
+        device: a.device,
+    }
+}
+
+/// What arrives, in order. Within one delivery, notices come before the
+/// messages that arrived with them.
+///
+/// The message's fields sit on the case itself rather than in a `Message`
+/// record: UniFFI's Kotlin nests each case as a class inside `Incoming`, and
+/// a case named `Message` holding a record named `Message` does not compile.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum Incoming {
+    /// A message, decrypted.
+    Message {
+        from: Address,
+        content: Content,
+        /// Stable across redelivery: a message handed over again after a
+        /// crash has the same id, so an app that stores by id stores it
+        /// once.
+        id: String,
+    },
+    /// A message from `from` arrived and could not be read: its content is
+    /// lost to this device, for instance after an older backup was
+    /// restored. Given once per sender until one of their messages reads
+    /// again.
+    Unreadable { from: Address },
+    /// This device's sessions were discarded at sign-in: its saved state
+    /// was found older than one already seen, by the secure store's counter
+    /// or by the server. Contacts' next messages start new sessions, and
+    /// messages sent under the old ones are lost. Tell the user: the server
+    /// alone can cause this. Given before anything that arrives after it.
+    SessionsReset,
+}
+
+impl From<CoreIncoming> for Incoming {
+    fn from(item: CoreIncoming) -> Incoming {
+        match item {
+            CoreIncoming::Message(m) => Incoming::Message {
+                from: address_of(&m.from),
+                content: m.content.into(),
+                id: m.id,
+            },
+            CoreIncoming::Unreadable { from } => Incoming::Unreadable {
+                from: address_of(&from),
+            },
+            CoreIncoming::SessionsReset => Incoming::SessionsReset,
         }
     }
 }
 
-/// A decrypted inbound message and the device that sent it.
-#[derive(Clone, uniffi::Record)]
-pub struct Message {
-    pub from: Address,
-    pub plaintext: Vec<u8>,
+/// What a message carries (decision 0159). Each case holds its fields
+/// directly, as `Incoming` does, so no case shadows a record of its name.
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+pub enum Content {
+    Text {
+        text: String,
+    },
+    /// A place, for the app to show on a map. Degrees, carried to 1e-7
+    /// degree; latitude -90 to 90, longitude -180 to 180; label at most 256
+    /// bytes.
+    Location {
+        latitude: f64,
+        longitude: f64,
+        accuracy_meters: Option<u32>,
+        label: Option<String>,
+    },
+    /// A request for payment. Data only: the SDK moves no money. The amount
+    /// is in the currency's minor unit, 1 to 2^53 - 1; the currency three
+    /// letters A to Z; the memo at most 1024 bytes and the reference 256.
+    PaymentRequest {
+        amount: u64,
+        currency: String,
+        memo: Option<String>,
+        reference: Option<String>,
+    },
+    /// An app's own kind of message, under a name of 1 to 64 bytes of a to
+    /// z, 0 to 9, '.', '-' and '_'.
+    Custom {
+        name: String,
+        data: Vec<u8>,
+    },
+    /// Content this version cannot read. Show it as a message this version
+    /// cannot display. Never sent.
+    Unsupported,
+}
+
+impl From<CoreContent> for Content {
+    fn from(content: CoreContent) -> Content {
+        match content {
+            CoreContent::Text(text) => Content::Text { text },
+            CoreContent::Location(l) => Content::Location {
+                latitude: l.latitude,
+                longitude: l.longitude,
+                accuracy_meters: l.accuracy_meters,
+                label: l.label,
+            },
+            CoreContent::PaymentRequest(p) => Content::PaymentRequest {
+                amount: p.amount,
+                currency: p.currency,
+                memo: p.memo,
+                reference: p.reference,
+            },
+            CoreContent::Custom { name, data } => Content::Custom { name, data },
+            CoreContent::Unsupported => Content::Unsupported,
+        }
+    }
+}
+
+impl From<Content> for CoreContent {
+    fn from(content: Content) -> CoreContent {
+        match content {
+            Content::Text { text } => CoreContent::Text(text),
+            Content::Location {
+                latitude,
+                longitude,
+                accuracy_meters,
+                label,
+            } => CoreContent::Location(tacenta_client::Location {
+                latitude,
+                longitude,
+                accuracy_meters,
+                label,
+            }),
+            Content::PaymentRequest {
+                amount,
+                currency,
+                memo,
+                reference,
+            } => CoreContent::PaymentRequest(tacenta_client::PaymentRequest {
+                amount,
+                currency,
+                memo,
+                reference,
+            }),
+            Content::Custom { name, data } => CoreContent::Custom { name, data },
+            Content::Unsupported => CoreContent::Unsupported,
+        }
+    }
 }
 
 /// Anything that can go wrong, as one case per kind an app can branch on:
@@ -162,6 +237,10 @@ pub enum ClientError {
     /// retry after unlock and keep the blob. A `SecureStore` implementation
     /// throws this case for exactly that, and the client passes it through.
     StoreUnavailable { reason: String },
+    /// This head does not run on this platform (the TypeScript head in a
+    /// browser). Not retryable. Swift and Kotlin never raise it; it is here
+    /// so every head carries the same kinds.
+    UnsupportedPlatform { reason: String },
     /// The caller's own input was wrong: a malformed address or config, a
     /// message over the size limit.
     InvalidArgument { reason: String },
@@ -186,6 +265,7 @@ impl ClientError {
             | ClientError::ServerFailure { reason }
             | ClientError::State { reason }
             | ClientError::StoreUnavailable { reason }
+            | ClientError::UnsupportedPlatform { reason }
             | ClientError::InvalidArgument { reason }
             | ClientError::Internal { reason } => reason,
         }
@@ -217,6 +297,7 @@ impl From<tacenta_client::Error> for ClientError {
             K::ServerFailure => ClientError::ServerFailure { reason },
             K::State => ClientError::State { reason },
             K::StoreUnavailable => ClientError::StoreUnavailable { reason },
+            K::UnsupportedPlatform => ClientError::UnsupportedPlatform { reason },
             K::InvalidArgument => ClientError::InvalidArgument { reason },
             // ErrorKind is non-exhaustive: a kind this crate does not know
             // yet is still an error, reported as a bug until it is mapped.
@@ -234,14 +315,6 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for ClientError {
         ClientError::State {
             reason: format!("secure storage raised an unexpected error: {}", e.reason),
         }
-    }
-}
-
-/// The caller's own input was wrong: an address or a config that does not
-/// parse.
-fn invalid(reason: impl Into<String>) -> ClientError {
-    ClientError::InvalidArgument {
-        reason: reason.into(),
     }
 }
 
@@ -263,9 +336,7 @@ fn invalid(reason: impl Into<String>) -> ClientError {
 #[uniffi::export(with_foreign)]
 pub trait SecureStore: Send + Sync {
     /// Return the 32-byte wrapping key, creating and persisting it on first use.
-    /// Raise an error if secure storage is unavailable — the caller must then
-    /// use the unsealed path, which makes no rollback claim, rather than fall
-    /// back to an unprotected key. A store that exists but cannot be reached
+    /// Never fall back to a key kept beside the state. A store that exists but cannot be reached
     /// yet (a Keychain before first unlock, a Keystore that needs the user)
     /// throws `StoreUnavailable`, which the client passes through as that
     /// kind, so the app retries after the unlock; anything else is `State`.
@@ -279,8 +350,8 @@ pub trait SecureStore: Send + Sync {
 
     /// Atomically increment and persist the rollback counter, returning the new
     /// value. Never decreases. Called on **every `send` and every
-    /// ratchet-advancing `receive`** (one advance each), not on export;
-    /// `exportStateSealed` binds the current value. Because it tracks ratchet
+    /// ratchet-advancing receive** (one advance each); each saved state binds
+    /// the current value. Because it tracks ratchet
     /// advances, a restore of any state older than the latest send presents a
     /// lower counter and is caught. Committing here is a per-message secure-storage
     /// write, so keep it fast.
@@ -324,9 +395,85 @@ impl CoreSecureStore for FfiKeyStore {
     }
 }
 
-/// A `SecureStore` implemented on the foreign side, as the core sees it.
-fn wrap_store(store: Arc<dyn SecureStore>) -> Arc<dyn CoreSecureStore + Send + Sync> {
-    Arc::new(FfiKeyStore(store))
+/// Where a client's state is saved (decision 0157): the client calls `save`
+/// with the full sealed state at sign-in and whenever it changes, and `load`
+/// once, at sign-in. `save` returns only once the bytes are durable; throw to
+/// refuse the operation the save was for. `load` returns what was saved
+/// last, or nil if nothing was; throw if it cannot tell, which stops the
+/// sign-in rather than start a new identity over the saved one. The seal
+/// authenticates the device's keys but does not encrypt them, so keep the
+/// bytes private. Called on the SDK's own threads: do not touch the UI or
+/// call back into a `Client`. `fileStateSink` is ready made.
+#[uniffi::export(with_foreign)]
+pub trait StateSink: Send + Sync {
+    /// Save `state` durably, replacing what was saved before.
+    fn save(&self, state: Vec<u8>) -> Result<(), ClientError>;
+    /// What was saved last, or nil if nothing has been.
+    fn load(&self) -> Result<Option<Vec<u8>>, ClientError>;
+}
+
+/// The core's file sink, offered to the app as a [`StateSink`].
+struct FileSink(tacenta_client::FileStateSink);
+
+impl StateSink for FileSink {
+    fn save(&self, state: Vec<u8>) -> Result<(), ClientError> {
+        use tacenta_client::StateSink as _;
+        self.0
+            .save(&state)
+            .map_err(|reason| ClientError::State { reason })
+    }
+
+    fn load(&self) -> Result<Option<Vec<u8>>, ClientError> {
+        use tacenta_client::StateSink as _;
+        self.0
+            .load()
+            .map_err(|reason| ClientError::State { reason })
+    }
+}
+
+/// A [`StateSink`] that keeps the state in one file at `path`, readable by
+/// its owner only and written atomically. The directory must exist; put the
+/// file in the app's private storage.
+#[uniffi::export]
+pub fn file_state_sink(path: String) -> Arc<dyn StateSink> {
+    Arc::new(FileSink(tacenta_client::FileStateSink::new(path)))
+}
+
+/// Adapts a foreign [`StateSink`] to the core client's.
+struct FfiStateSink(Arc<dyn StateSink>);
+
+impl tacenta_client::StateSink for FfiStateSink {
+    fn save(&self, state: &[u8]) -> Result<(), String> {
+        // The foreign save may block on storage: hand this worker's queue to
+        // the other meanwhile.
+        tokio::task::block_in_place(|| self.0.save(state.to_vec())).map_err(|e| e.to_string())
+    }
+
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        tokio::task::block_in_place(|| self.0.load()).map_err(|e| e.to_string())
+    }
+}
+
+/// How a signed-in client keeps its state: where it is saved, and the
+/// secure store it is sealed under (the Keychain on Apple platforms, the
+/// Keystore on Android). Without one, nothing is kept and the next sign-in
+/// is a new device identity, which suits a bot or a test, not a person.
+#[derive(uniffi::Object)]
+pub struct KeepState {
+    inner: CoreKeepState,
+}
+
+#[uniffi::export]
+impl KeepState {
+    #[uniffi::constructor]
+    pub fn new(sink: Arc<dyn StateSink>, store: Arc<dyn SecureStore>) -> Arc<KeepState> {
+        Arc::new(KeepState {
+            inner: CoreKeepState {
+                sink: Arc::new(FfiStateSink(sink)),
+                store: Arc::new(FfiKeyStore(store)),
+            },
+        })
+    }
 }
 
 /// The runtime the SDK's work runs on: process-wide, two workers. Every
@@ -375,65 +522,26 @@ fn internal(reason: impl Into<String>) -> ClientError {
     }
 }
 
-/// A core address as the foreign side sees it.
-fn address_of(a: &DeviceAddr) -> Address {
-    Address {
-        user: a.user.clone(),
-        device: a.device,
-    }
-}
-
-/// One tenant's handle (decision 0090): built from the API key and
-/// the server's name, it fetches the server's service document once to learn
-/// where the services are, and signs users up and in. Nothing above it sees a
-/// host or a port. Named `Tenant` on these heads (see the crate
-/// documentation); the same object is `Tacenta` in Rust and TypeScript.
+/// One tenant on one server, from its API key: signs users up and in.
 #[derive(uniffi::Object)]
 pub struct Tenant {
-    inner: CoreTacenta,
+    inner: CoreTenant,
 }
 
 #[uniffi::export]
 impl Tenant {
-    /// Connect to the Tacenta server at `server`, hosted Tacenta by default:
-    /// fetch its service document over HTTPS, trusting the public web PKI.
+    /// Connect with the tenant's API key to hosted Tacenta, or to the
+    /// self-hosted server named by `server`, or to a development server on
+    /// this machine (`localhost:4780`).
     #[uniffi::constructor(default(server = "tacenta.com"))]
     pub async fn connect(api_key: String, server: String) -> Result<Arc<Tenant>, ClientError> {
         let inner = on_runtime(async move {
-            CoreTacenta::connect_to(&api_key, &server)
+            CoreTenant::connect_to(&api_key, &server)
                 .await
                 .map_err(ClientError::from)
         })
         .await?;
         Ok(Arc::new(Tenant { inner }))
-    }
-
-    /// Connect by fetching the service document at `url`: the local
-    /// development path (`http://127.0.0.1:4780/.well-known/tacenta`, and
-    /// `http://` is accepted from loopback only). An `https://` URL is
-    /// checked against the public web PKI; a private certificate on the
-    /// discovery host is not reachable from these heads yet.
-    #[uniffi::constructor]
-    pub async fn connect_via(api_key: String, url: String) -> Result<Arc<Tenant>, ClientError> {
-        let inner = on_runtime(async move {
-            CoreTacenta::connect_via(&api_key, &url, &ClientTls::web_pki())
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Arc::new(Tenant { inner }))
-    }
-
-    /// The same tenant, reaching the services over the document's WebSocket
-    /// carriage instead of their ports. Fails if the document offers none.
-    pub fn websocket(&self) -> Result<Arc<Tenant>, ClientError> {
-        let inner = self.inner.clone().websocket()?;
-        Ok(Arc::new(Tenant { inner }))
-    }
-
-    /// Whether the services are reached over the WebSocket carriage.
-    pub fn is_websocket(&self) -> bool {
-        self.inner.is_websocket()
     }
 
     /// Create a user in this tenant.
@@ -448,591 +556,163 @@ impl Tenant {
         .await
     }
 
-    /// Sign a user in with a fresh device identity, on device 1 unless
-    /// another is given; a connected client. Save `Client.exportState` and
-    /// resume with `signInWithState`.
-    #[uniffi::method(default(device = 1))]
+    /// Sign a user in on this device, keeping its state as `keep` says.
+    #[uniffi::method(default(keep = None))]
     pub async fn sign_in(
         &self,
         username: String,
         password: String,
-        device: u8,
+        keep: Option<Arc<KeepState>>,
     ) -> Result<Arc<Client>, ClientError> {
         let inner = self.inner.clone();
-        let core = on_runtime(async move {
+        let keep = keep.map(|k| k.inner.clone());
+        let client = on_runtime(async move {
             inner
-                .sign_in_device(&username, &password, device)
+                .sign_in(&username, &password, keep)
                 .await
                 .map_err(ClientError::from)
         })
         .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in resuming persisted state (identity and live sessions) from
-    /// `Client.exportState`.
-    #[uniffi::method(default(device = 1))]
-    pub async fn sign_in_with_state(
-        &self,
-        username: String,
-        password: String,
-        state: Vec<u8>,
-        device: u8,
-    ) -> Result<Arc<Client>, ClientError> {
-        let inner = self.inner.clone();
-        let core = on_runtime(async move {
-            inner
-                .sign_in_with_state(&username, &password, device, &state)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in resuming **sealed** state from `Client.exportStateSealed` with
-    /// `store` attached: the rollback-resistant path (decision 0078, anchor
-    /// B). A forged or older-than-latest-send state is refused.
-    #[uniffi::method(default(device = 1))]
-    pub async fn sign_in_with_state_sealed(
-        &self,
-        username: String,
-        password: String,
-        state: Vec<u8>,
-        store: Arc<dyn SecureStore>,
-        device: u8,
-    ) -> Result<Arc<Client>, ClientError> {
-        let inner = self.inner.clone();
-        let store = wrap_store(store);
-        let core = on_runtime(async move {
-            inner
-                .sign_in_with_state_sealed(&username, &password, device, &state, store)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
+        Ok(Arc::new(Client { inner: client }))
     }
 }
 
-/// Parse an [`AccountConfig`]'s `host:port` addresses into the core config.
-/// The API key and the password arrive apart from the record, so the record
-/// (a Kotlin data class with a `toString`, a Swift struct any `print` will
-/// reflect) never carries a secret.
-fn core_account_config(
-    config: AccountConfig,
-    api_key: String,
-    password: String,
-) -> Result<CoreAccountConfig, ClientError> {
-    Ok(CoreAccountConfig {
-        directory: config
-            .directory
-            .parse()
-            .map_err(|_| invalid("invalid directory address"))?,
-        relay: config
-            .relay
-            .parse()
-            .map_err(|_| invalid("invalid relay address"))?,
-        accounts: config
-            .accounts
-            .parse()
-            .map_err(|_| invalid("invalid accounts address"))?,
-        provisioning: config
-            .provisioning
-            .parse()
-            .map_err(|_| invalid("invalid provisioning address"))?,
-        api_key,
-        identifier: config.identifier,
-        password,
-        device: config.device,
-    })
-}
-
-/// Sign up a new user under a tenant. A control-plane action — create the
-/// account, then `Client.signIn` for a connected client. `accounts` is the
-/// account service `host:port`; `apiKey` scopes it to the tenant.
-#[uniffi::export]
-pub async fn sign_up(
-    accounts: String,
-    api_key: String,
-    username: String,
-    password: String,
-) -> Result<(), ClientError> {
-    let addr = accounts
-        .parse()
-        .map_err(|_| invalid("invalid accounts address"))?;
-    on_runtime(async move {
-        Core::sign_up(addr, &api_key, &username, &password)
-            .await
-            .map_err(ClientError::from)
-    })
-    .await
-}
-
-/// Sign up a new user over TLS to a server presenting `serverName`, trusting
-/// the public web PKI: the address layer's TLS sibling of [`sign_up`]. An app
-/// uses `Tenant.signUp`, which finds the address itself.
-#[uniffi::export]
-pub async fn sign_up_tls(
-    accounts: String,
-    server_name: String,
-    api_key: String,
-    username: String,
-    password: String,
-) -> Result<(), ClientError> {
-    let addr = accounts
-        .parse()
-        .map_err(|_| invalid("invalid accounts address"))?;
-    let tls = ClientTls::web_pki();
-    on_runtime(async move {
-        Core::sign_up_tls(addr, &server_name, &tls, &api_key, &username, &password)
-            .await
-            .map_err(ClientError::from)
-    })
-    .await
-}
-
-/// A connected client: one signed-in user on one device. Every call is
-/// async. The calls take turns on the client, but a pending `receive`
-/// waits for mail outside that turn, so a `send` on the same client from
-/// another task goes through meanwhile. The `Config`/`AccountConfig`
-/// constructors below are the address layer under the [`Tenant`] handle,
-/// for callers that know their addresses.
+/// One user signed in on one device.
 #[derive(uniffi::Object)]
 pub struct Client {
-    /// Fixed at sign-in for the client's life, so `address()` needs no lock.
-    address: Address,
-    inner: Arc<Mutex<Core>>,
-    /// Pinged when mail may be waiting; `receive` waits on it outside the
-    /// lock, so a `send` goes through while a receive is pending.
-    mail: tacenta_client::MailSignal,
-    /// The one `receive` in flight, shared by every caller awaiting it. A
-    /// caller that is cancelled drops its clone; the batch lands here and
-    /// the next call returns it, so nothing decrypted is lost.
-    inbound: Mutex<Option<Pending>>,
-    /// Dropped with the client, which ends a receive task that is waiting
-    /// for mail: the task holds the core weakly, so a released client does
-    /// not live on as an orphan that reconnects and takes the device's mail.
-    _alive: tokio::sync::watch::Sender<()>,
-    released: tokio::sync::watch::Receiver<()>,
+    inner: CoreClient,
 }
 
-type Pending = Shared<Pin<Box<dyn Future<Output = Result<Vec<Message>, ClientError>> + Send>>>;
-
-impl Client {
-    fn new(core: Core) -> Arc<Client> {
-        let (alive, released) = tokio::sync::watch::channel(());
-        Arc::new(Client {
-            address: address_of(core.address()),
-            mail: core.mail(),
-            inner: Arc::new(Mutex::new(core)),
-            inbound: Mutex::new(None),
-            _alive: alive,
-            released,
-        })
-    }
-}
-
-/// A client's inbound messages one at a time, from `Client.inbound`: each
-/// `next` is the next message in the order the relay delivered it,
-/// awaiting mail when nothing is buffered. It is `receive` flattened, on
-/// the same single-flight wait underneath. Swift iterates it as an
-/// `AsyncSequence` (`for try await message in client.inbound()`), Kotlin
-/// collects `asFlow()`; both are thin hand-written wrappers over `next`.
-/// It holds the client, so a loop over it keeps the client alive, and
-/// releasing both ends the wait. A message goes to whichever `next` is
-/// waiting, so run one loop per client.
-#[derive(uniffi::Object)]
-pub struct Inbound {
-    client: Arc<Client>,
-    buffered: Mutex<VecDeque<Message>>,
-}
-
-#[uniffi::export]
-impl Inbound {
-    /// The next message, awaiting mail if none is buffered.
-    pub async fn next(&self) -> Result<Message, ClientError> {
-        // The buffer stays locked across the wait, so two callers on one
-        // `Inbound` take turns rather than both draining the batch.
-        let mut buffered = self.buffered.lock().await;
-        loop {
-            if let Some(message) = buffered.pop_front() {
-                return Ok(message);
-            }
-            buffered.extend(self.client.receive().await?);
+/// Released by the app: a receive still waiting ends, so a client the app
+/// let go of does not live on and take the device's mail.
+impl Drop for Client {
+    fn drop(&mut self) {
+        let inner = self.inner.clone();
+        if let Ok(rt) = runtime() {
+            rt.spawn(async move { inner.shutdown().await });
         }
     }
 }
 
-/// Parse a [`Config`]'s `host:port` addresses into the core config.
-fn core_config(config: Config) -> Result<CoreConfig, ClientError> {
-    Ok(CoreConfig {
-        directory: config
-            .directory
-            .parse()
-            .map_err(|_| invalid("invalid directory address"))?,
-        relay: config
-            .relay
-            .parse()
-            .map_err(|_| invalid("invalid relay address"))?,
-        user: config.user,
-        device: config.device,
-    })
-}
-
 #[uniffi::export]
 impl Client {
-    /// Connect to a server and authenticate.
-    #[uniffi::constructor]
-    pub async fn connect(config: Config) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_config(config)?;
-        let core =
-            on_runtime(async move { Core::connect(&core_config).await.map_err(ClientError::from) })
-                .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in to an account and provision this device, returning a client
-    /// operating under the account's handle. Save
-    /// `exportIdentity` and reconnect with `signInWithIdentity` on later runs.
-    #[uniffi::constructor]
-    pub async fn sign_in(
-        config: AccountConfig,
-        api_key: String,
-        password: String,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_account_config(config, api_key, password)?;
-        let core =
-            on_runtime(async move { Core::sign_in(&core_config).await.map_err(ClientError::from) })
-                .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in over TLS to a server presenting `serverName`, trusting the
-    /// public web PKI: the address layer's TLS sibling of `signIn`. An app
-    /// uses `Tenant.signIn`, which finds the addresses itself.
-    #[uniffi::constructor]
-    pub async fn sign_in_tls(
-        config: AccountConfig,
-        server_name: String,
-        api_key: String,
-        password: String,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_account_config(config, api_key, password)?;
-        let tls = ClientTls::web_pki();
-        let core = on_runtime(async move {
-            Core::sign_in_tls(&core_config, &server_name, &tls)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in and provision under a saved device identity (from
-    /// `exportIdentity`), keeping the same bound key across restarts.
-    #[uniffi::constructor]
-    pub async fn sign_in_with_identity(
-        config: AccountConfig,
-        identity: Vec<u8>,
-        api_key: String,
-        password: String,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_account_config(config, api_key, password)?;
-        let core = on_runtime(async move {
-            Core::sign_in_with_identity(&core_config, &identity)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in and restore a **full session state** saved by `exportState`.
-    ///
-    /// **This is the difference between keeping an identity and keeping a
-    /// conversation.** `signInWithIdentity` restores who you are, and every
-    /// live ratchet starts again from nothing; this restores the ratchets too,
-    /// so messages already in flight still decrypt after a restart. Both forms
-    /// are offered here, as the Rust client offers them (decision 0051).
-    #[uniffi::constructor]
-    pub async fn sign_in_with_state(
-        config: AccountConfig,
-        state: Vec<u8>,
-        api_key: String,
-        password: String,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_account_config(config, api_key, password)?;
-        let core = on_runtime(async move {
-            Core::sign_in_with_state(&core_config, &state)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Connect without an account, restoring a full session state saved by
-    /// `exportState`. The no-account sibling of `signInWithState`.
-    #[uniffi::constructor]
-    pub async fn connect_with_state(
-        config: Config,
-        state: Vec<u8>,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_config(config)?;
-        let core = on_runtime(async move {
-            Core::connect_with_state(&core_config, &state)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Restore a **sealed** state (from `exportStateSealed`) — decision 0078's
-    /// anchor B, the rollback-resistant restore path. It attaches `store` (so
-    /// per-send commits resume) and refuses a forged state, catches a state
-    /// older than the latest send via the store counter, and witnesses the
-    /// generation to the directory — closing the rollback gap against a file-rewriter given
-    /// a rollback-resistant store. The account sibling is `signInWithStateSealed`.
-    #[uniffi::constructor]
-    pub async fn connect_with_state_sealed(
-        config: Config,
-        state: Vec<u8>,
-        store: Arc<dyn SecureStore>,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_config(config)?;
-        let ks = wrap_store(store);
-        let core = on_runtime(async move {
-            Core::connect_with_state_sealed(&core_config, &state, ks)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// Sign in and restore a **sealed** state (from `exportStateSealed`) — the
-    /// account-path sibling of `connectWithStateSealed`, and the rollback-resistant
-    /// sign-in path (decision 0078, anchor B). Attaches `store`; a forged or
-    /// older-than-latest-send state is refused, and the generation is witnessed to
-    /// the directory — closing the rollback gap against a file-rewriter given a
-    /// rollback-resistant store.
-    #[uniffi::constructor]
-    pub async fn sign_in_with_state_sealed(
-        config: AccountConfig,
-        state: Vec<u8>,
-        store: Arc<dyn SecureStore>,
-        api_key: String,
-        password: String,
-    ) -> Result<Arc<Client>, ClientError> {
-        let core_config = core_account_config(config, api_key, password)?;
-        let ks = wrap_store(store);
-        let core = on_runtime(async move {
-            Core::sign_in_with_state_sealed(&core_config, &state, ks)
-                .await
-                .map_err(ClientError::from)
-        })
-        .await?;
-        Ok(Client::new(core))
-    }
-
-    /// This client's own address.
+    /// This device's address.
     pub fn address(&self) -> Address {
-        self.address.clone()
+        address_of(self.inner.address())
     }
 
-    /// What the sign-in found: whether restored sessions are in use or were
-    /// discarded as a rollback; see [`RestoreOutcome`].
-    pub async fn restore_outcome(&self) -> Result<RestoreOutcome, ClientError> {
-        let inner = self.inner.clone();
-        on_runtime(async move { Ok(inner.lock().await.restore_outcome().into()) }).await
-    }
-
-    /// Encrypt and send a message to a peer; returns once routed.
-    pub async fn send(&self, to: Address, message: Vec<u8>) -> Result<(), ClientError> {
+    /// Look a username up in this tenant: its address, or nil.
+    pub async fn find(&self, username: String) -> Result<Option<Address>, ClientError> {
         let inner = self.inner.clone();
         on_runtime(async move {
-            let mut core = inner.lock().await;
-            core.send(&DeviceAddr::new(to.user, to.device), &message)
+            let found = inner.find(&username).await.map_err(ClientError::from)?;
+            Ok(found.as_ref().map(address_of))
+        })
+        .await
+    }
+
+    /// Send `content` to `to`. Content that breaks a rule is refused with
+    /// `InvalidArgument` and nothing is sent. Kept and resent until the
+    /// recipient's device confirms it: once this returns, do not send it
+    /// again, even after a network failure.
+    pub async fn send(&self, to: Address, content: Content) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner
+                .send(&core_address(to), CoreContent::from(content))
                 .await
                 .map_err(ClientError::from)
         })
         .await
     }
 
-    /// Inbound messages one at a time, as they arrive: see [`Inbound`].
-    pub fn inbound(self: Arc<Self>) -> Arc<Inbound> {
-        Arc::new(Inbound {
-            client: self,
-            buffered: Mutex::new(VecDeque::new()),
+    /// What arrives, one at a time, in order. Swift iterates it with
+    /// `for try await`, Kotlin collects `asFlow()`. It holds the client, so a
+    /// loop over it keeps the client alive. Run one loop per client; a send
+    /// goes through while it waits.
+    pub fn messages(self: Arc<Self>) -> Arc<Messages> {
+        Arc::new(Messages {
+            inner: Arc::new(Mutex::new(self.inner.messages())),
+            _client: self,
+            inflight: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// Await the next mail, then return every pending message decrypted and
-    /// attributed to its sender.
-    pub async fn receive(&self) -> Result<Vec<Message>, ClientError> {
-        // One receive in flight per client, shared by whoever awaits it.
-        let inbound = {
-            let mut slot = self.inbound.lock().await;
-            // A finished error nobody collected (the caller was cancelled and
-            // the link has since recovered) is not this call's answer.
-            if slot
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.peek(), Some(Err(_))))
-            {
-                *slot = None;
-            }
+    /// Stop: a wait in `Messages.next` ends with nil, and later calls are
+    /// refused. Returns once nothing more can be taken from the server.
+    pub async fn shutdown(&self) {
+        let inner = self.inner.clone();
+        let _ = on_runtime(async move {
+            inner.shutdown().await;
+            Ok(())
+        })
+        .await;
+    }
+}
+
+type Next = Shared<Pin<Box<dyn Future<Output = Result<Option<Incoming>, ClientError>> + Send>>>;
+
+/// What arrives at a [`Client`], from `Client.messages`.
+#[derive(uniffi::Object)]
+pub struct Messages {
+    inner: Arc<Mutex<CoreMessages>>,
+    _client: Arc<Client>,
+    /// The one `next` in flight. A caller that is cancelled drops its clone;
+    /// the item lands here and the next call returns it, so nothing is lost.
+    inflight: Arc<Mutex<Option<Next>>>,
+}
+
+#[uniffi::export]
+impl Messages {
+    /// The next thing to arrive, waiting for it; nil once the client is shut
+    /// down.
+    pub async fn next(&self) -> Result<Option<Incoming>, ClientError> {
+        let pending = {
+            let mut slot = self.inflight.lock().await;
             match slot.as_ref() {
                 Some(pending) => pending.clone(),
                 None => {
-                    let inner = Arc::downgrade(&self.inner);
-                    let mail = self.mail.clone();
-                    let mut released = self.released.clone();
+                    let inner = self.inner.clone();
                     let task = runtime()?.spawn(async move {
-                        // Poll under the lock, wait for mail outside it: a
-                        // send on this client goes through meanwhile. The
-                        // core is held only around the poll, so a client the
-                        // app released ends this task at the next wake.
-                        loop {
-                            let Some(inner) = inner.upgrade() else {
-                                return Err(internal("the client was released"));
-                            };
-                            let received = inner.lock().await.drain().await?;
-                            drop(inner);
-                            if !received.is_empty() {
-                                return Ok(received
-                                    .into_iter()
-                                    .map(|r| Message {
-                                        from: address_of(&r.from),
-                                        plaintext: r.plaintext,
-                                    })
-                                    .collect::<Vec<Message>>());
-                            }
-                            tokio::select! {
-                                _ = mail.wait() => {}
-                                _ = released.changed() => {
-                                    return Err(internal("the client was released"));
-                                }
-                            }
+                        match inner.lock().await.next().await {
+                            None => Ok(None),
+                            Some(Ok(item)) => Ok(Some(Incoming::from(item))),
+                            Some(Err(e)) => Err(ClientError::from(e)),
                         }
                     });
-                    let joined: Pin<
-                        Box<dyn Future<Output = Result<Vec<Message>, ClientError>> + Send>,
-                    > = Box::pin(async move {
+                    let joined: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(async move {
                         task.await
                             .unwrap_or_else(|_| Err(internal("the SDK's task failed")))
                     });
-                    let pending: Pending = joined.shared();
+                    let pending: Next = joined.shared();
                     *slot = Some(pending.clone());
                     pending
                 }
             }
         };
-        let batch = inbound.await;
-        // Delivered: the next call starts a fresh wait. A caller cancelled
-        // while waiting left its clone behind; the batch stayed in the slot
-        // for this call rather than being lost.
-        let mut slot = self.inbound.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|pending| pending.peek().is_some())
-        {
+        let item = pending.await;
+        // Delivered: the next call starts a fresh wait.
+        let mut slot = self.inflight.lock().await;
+        if slot.as_ref().is_some_and(|p| p.peek().is_some()) {
             *slot = None;
         }
-        batch
+        item
     }
+}
 
-    /// Resolve a username within this client's tenant to a contact, or `None`
-    /// if no such user is registered. Exact resolution only.
-    pub async fn find(&self, username: String) -> Result<Option<Contact>, ClientError> {
+/// What the cross-language harness needs beyond the app surface: built
+/// only with the `harness` feature, never in a release.
+#[cfg(feature = "harness")]
+#[uniffi::export]
+impl Client {
+    /// How many sent messages the recipients have not yet confirmed.
+    pub async fn awaiting_receipt(&self) -> u32 {
         let inner = self.inner.clone();
         on_runtime(async move {
-            let mut core = inner.lock().await;
-            let found = core.find(&username).await?;
-            Ok(found.map(|c| Contact {
-                address: address_of(&c.address),
-            }))
+            let n = inner.engine().lock().await.unconfirmed_sends();
+            Ok(u32::try_from(n).unwrap_or(u32::MAX))
         })
         .await
-    }
-
-    /// The device identity secret, to persist and reuse via
-    /// `signInWithIdentity` (and `connectWithIdentity`) on later runs. Carries
-    /// a private key — store it as a secret.
-    pub async fn export_identity(&self) -> Result<Vec<u8>, ClientError> {
-        let inner = self.inner.clone();
-        on_runtime(async move { Ok(inner.lock().await.export_identity()) }).await
-    }
-
-    /// The resumable session state: the device identity, every **live ratchet
-    /// session** with a peer this device already talks to, and the **published
-    /// prekey secrets**. Restore it with `signInWithState` or
-    /// `connectWithState`.
-    ///
-    /// **First contact is covered.** A message a *new* peer sends while this
-    /// device is offline is encrypted to a one-time prekey from the published
-    /// bundle; the private half of that prekey travels in this blob, so after a
-    /// restore the queued first-contact message still decrypts, and live
-    /// conversations resume mid-ratchet.
-    ///
-    /// **Carries private keys, and it is not a backup.** Restoring an older
-    /// copy rewinds ratchets that have already moved. This unsealed export has no
-    /// rollback defence: its generation counter is plaintext a file-rewriter can
-    /// forge. Store the most recent one, replace it
-    /// in place, and do not keep a history of them. For the rollback-resistant
-    /// form, use `exportStateSealed` with a `SecureStore` — it authenticates the
-    /// state under a platform-secure-storage key so a rewritten file is refused
-    /// on restore.
-    pub async fn export_state(&self) -> Result<Vec<u8>, ClientError> {
-        let inner = self.inner.clone();
-        on_runtime(async move {
-            let core = inner.lock().await;
-            core.export_state().await.map_err(ClientError::from)
-        })
-        .await
-    }
-
-    /// Turn on **per-send rollback protection**: hold `store` so every `send`
-    /// and every ratchet-advancing `receive` commits a monotonic counter to it,
-    /// and `exportStateSealed` binds that counter. Call once, before sending, on
-    /// a client made by `connect` / `signIn`; the sealed restore constructors
-    /// attach the store themselves. This is what closes the per-send window —
-    /// use the same platform `store` across restarts so the counter is monotone.
-    pub async fn attach_secure_store(
-        &self,
-        store: Arc<dyn SecureStore>,
-    ) -> Result<(), ClientError> {
-        let inner = self.inner.clone();
-        let ks = wrap_store(store);
-        on_runtime(async move {
-            inner
-                .lock()
-                .await
-                .attach_secure_store(ks)
-                .map_err(ClientError::from)
-        })
-        .await
-    }
-
-    /// The **sealed** resumable state (decision 0078, anchor B): the same bytes
-    /// as `exportState`, authenticated under the attached `SecureStore` key so
-    /// that an attacker who can rewrite the state file cannot forge the
-    /// anti-rollback generation, with the store's rollback counter bound
-    /// alongside. Restore with `connectWithStateSealed` or `signInWithStateSealed`.
-    /// **Requires `attachSecureStore` first** (or a sealed restore, which attaches
-    /// it); errors otherwise. Against a file-rewriter this refuses a forged
-    /// generation and, via the per-send counter, a state older than the latest
-    /// send.
-    ///
-    /// The seal authenticates but does not encrypt: the bytes still carry
-    /// secrets and must be stored encrypted at rest.
-    pub async fn export_state_sealed(&self) -> Result<Vec<u8>, ClientError> {
-        let inner = self.inner.clone();
-        on_runtime(async move {
-            let core = inner.lock().await;
-            core.export_state_sealed().await.map_err(ClientError::from)
-        })
-        .await
+        .unwrap_or(0)
     }
 }

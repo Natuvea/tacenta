@@ -1,69 +1,372 @@
-//! The binding drives a conversation exactly as a Swift/Kotlin caller
-//! would: construct a `Client`, `send`, `receive`, awaiting each as the
-//! generated `async`/`suspend` surface does. Exercises the exported UniFFI
-//! surface from Rust.
+//! The binding as a Swift or Kotlin caller drives it (decision 0157):
+//! connect to a development server by `host:port`, sign users up and in,
+//! find, send, and take what arrives from `messages`; keep state through a
+//! sink and a store, resume it, and stop. The gateway's document offers the
+//! WebSocket carriage, so every call here goes over it, as it does for every
+//! head.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use tacenta_ffi::{Client, Config};
+use tacenta_accounts::{AccountResponse, AccountStore, Accounts};
+use tacenta_discovery::{ServiceDocument, Tls};
+use tacenta_ffi::{
+    Address, Client, ClientError, Content, Incoming, KeepState, SecureStore, Tenant,
+    file_state_sink,
+};
 use tacenta_server::{Config as ServerConfig, Server};
+use tacenta_transport::AccountConnection;
 
-#[test]
-fn the_binding_drives_a_conversation() {
-    // Run the server on its own runtime, serving in the background.
-    let server_rt = tokio::runtime::Runtime::new().unwrap();
-    let server = server_rt
-        .block_on(Server::bind(&ServerConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            directory_port: 0,
-            relay_port: 0,
-            accounts_port: 0,
-            provisioning_port: 0,
-            database_url: None,
-            data_dir: None,
-            tls: None,
-            snapshot_interval: None,
-            relay_max_total_bytes: None,
-            registration_max_per_hour: None,
-            registration_policy: None,
-            max_connections: None,
-        }))
-        .unwrap();
-    let directory = server.directory_addr().unwrap();
-    let relay = server.relay_addr().unwrap();
-    server_rt.spawn(server.serve());
-
-    // The clients, awaited as a foreign caller's generated surface does.
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let alice = Client::connect(Config {
-            directory: directory.to_string(),
-            relay: relay.to_string(),
-            user: "+alice".into(),
-            device: 1,
-        })
+/// A server, a gateway publishing its document with the carriage, and a
+/// tenant with alice and bob. Returns the gateway's `host:port` and the key.
+async fn stack() -> (String, String) {
+    let server = Server::bind(&ServerConfig {
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        directory_port: 0,
+        relay_port: 0,
+        accounts_port: 0,
+        provisioning_port: 0,
+        database_url: None,
+        data_dir: None,
+        tls: None,
+        snapshot_interval: None,
+        relay_max_total_bytes: None,
+        registration_max_per_hour: None,
+        registration_policy: None,
+        close_tenant_lookup: true,
+        max_connections: None,
+    })
+    .await
+    .unwrap();
+    let ports = [
+        server.directory_addr().unwrap().port(),
+        server.relay_addr().unwrap().port(),
+        server.accounts_addr().unwrap().port(),
+        server.provisioning_addr().unwrap().port(),
+    ];
+    let accounts = server.accounts_addr().unwrap();
+    tokio::spawn(server.serve());
+    let mut admin = AccountConnection::connect(accounts).await.unwrap();
+    let AccountResponse::TenantCreated { api_key, .. } = admin
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
         .await
-        .unwrap();
-        let bob = Client::connect(Config {
-            directory: directory.to_string(),
-            relay: relay.to_string(),
-            user: "+bob".into(),
-            device: 1,
-        })
-        .await
-        .unwrap();
-
-        let bob_addr = bob.address();
-        alice
-            .send(bob_addr, b"hello over the binding".to_vec())
+        .unwrap()
+    else {
+        panic!("expected a tenant");
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let doc = ServiceDocument::on("127.0.0.1", "127.0.0.1", ports, Tls::None)
+        .with_ws(&format!("ws://127.0.0.1:{port}/v1/ws"));
+    let state = tacenta_gateway::GatewayState::with_service(
+        Arc::new(AccountStore::memory(Accounts::new())),
+        doc,
+    )
+    .unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, tacenta_gateway::app(state, &[]))
             .await
             .unwrap();
-
-        let inbox = bob.receive().await.unwrap();
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].from.user, "+alice");
-        assert_eq!(inbox[0].plaintext, b"hello over the binding");
     });
+    (format!("127.0.0.1:{port}"), api_key)
+}
 
-    // Keep the server runtime alive through the assertions.
-    drop(server_rt);
+async fn tenant() -> Arc<Tenant> {
+    let (server, api_key) = stack().await;
+    let tenant = Tenant::connect(api_key, server).await.unwrap();
+    for user in ["alice", "bob"] {
+        tenant
+            .sign_up(user.into(), "correct horse battery".into())
+            .await
+            .unwrap();
+    }
+    tenant
+}
+
+async fn sign_in(tenant: &Tenant, user: &str, keep: Option<Arc<KeepState>>) -> Arc<Client> {
+    tenant
+        .sign_in(user.into(), "correct horse battery".into(), keep)
+        .await
+        .unwrap()
+}
+
+fn text(text: &str) -> Content {
+    Content::Text {
+        text: text.to_owned(),
+    }
+}
+
+/// A message as the test reads it.
+#[derive(Debug)]
+struct Got {
+    from: Address,
+    body: Vec<u8>,
+    id: String,
+}
+
+/// The next message's body, within ten seconds.
+async fn body(client: &Arc<Client>) -> Vec<u8> {
+    next_message(client).await.body
+}
+
+async fn next_message(client: &Arc<Client>) -> Got {
+    let item = tokio::time::timeout(Duration::from_secs(10), client.clone().messages().next())
+        .await
+        .expect("nothing arrived in time")
+        .unwrap()
+        .expect("the client was shut down");
+    match item {
+        Incoming::Message { from, content, id } => match content {
+            Content::Text { text } => Got {
+                from,
+                body: text.into_bytes(),
+                id,
+            },
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected a message, got {other:?}"),
+    }
+}
+
+/// A store implemented "on the foreign side", as the Keychain one is.
+struct MemoryStore(AtomicU64);
+
+impl SecureStore for MemoryStore {
+    fn wrap_key(&self) -> Result<Vec<u8>, ClientError> {
+        Ok(vec![0x5a; 32])
+    }
+    fn rollback_counter(&self) -> Result<u64, ClientError> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+    fn bump_rollback_counter(&self) -> Result<u64, ClientError> {
+        Ok(self.0.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+/// Every kind of content crosses the binding as it was sent; content that
+/// breaks a rule is refused with `InvalidArgument` and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_kind_of_content_crosses_and_a_bad_one_is_refused() {
+    let tenant = tenant().await;
+    let alice = sign_in(&tenant, "alice", None).await;
+    let bob = sign_in(&tenant, "bob", None).await;
+    let all = [
+        text("plain"),
+        Content::Location {
+            latitude: 51.5007292,
+            longitude: -0.1246254,
+            accuracy_meters: Some(12),
+            label: Some("Westminster".into()),
+        },
+        Content::PaymentRequest {
+            amount: 1250,
+            currency: "EUR".into(),
+            memo: Some("dinner".into()),
+            reference: None,
+        },
+        Content::Custom {
+            name: "com.example.poll".into(),
+            data: vec![0, 1, 255],
+        },
+    ];
+    let bad = [
+        Content::Location {
+            latitude: 91.0,
+            longitude: 0.0,
+            accuracy_meters: None,
+            label: None,
+        },
+        Content::PaymentRequest {
+            amount: 1,
+            currency: "usd".into(),
+            memo: None,
+            reference: None,
+        },
+        Content::Custom {
+            name: "Not Valid".into(),
+            data: Vec::new(),
+        },
+        Content::Unsupported,
+    ];
+    for content in bad {
+        let refused = alice.send(bob.address(), content.clone()).await.err();
+        assert!(
+            matches!(refused, Some(ClientError::InvalidArgument { .. })),
+            "{content:?}: {refused:?}"
+        );
+    }
+    for content in &all {
+        alice.send(bob.address(), content.clone()).await.unwrap();
+    }
+    let stream = bob.clone().messages();
+    for want in all {
+        let item = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("nothing arrived in time")
+            .unwrap()
+            .expect("the client was shut down");
+        match item {
+            Incoming::Message { content, .. } => assert_eq!(content, want),
+            other => panic!("expected {want:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binding_signs_in_finds_sends_and_receives() {
+    let tenant = tenant().await;
+    let alice = sign_in(&tenant, "alice", None).await;
+    let bob = sign_in(&tenant, "bob", None).await;
+    assert_eq!(alice.address().user, "acme/alice");
+
+    let refused = tenant
+        .sign_in("alice".into(), "wrong".into(), None)
+        .await
+        .err()
+        .expect("a wrong password is refused");
+    assert!(
+        matches!(refused, ClientError::SignInRefused { .. }),
+        "{refused:?}"
+    );
+
+    let to_bob = alice.find("bob".into()).await.unwrap().expect("bob");
+    assert_eq!(to_bob, bob.address());
+    assert_eq!(alice.find("nobody".into()).await.unwrap(), None);
+
+    alice.send(to_bob, text("hello")).await.unwrap();
+    let got = next_message(&bob).await;
+    assert_eq!((got.from, got.body), (alice.address(), b"hello".to_vec()));
+    bob.send(alice.address(), text("back")).await.unwrap();
+    assert_eq!(body(&alice).await, b"back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_state_resumes_through_a_foreign_store() {
+    let tenant = tenant().await;
+    let dir = std::env::temp_dir().join(format!("tacenta-ffi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("alice.state");
+    let _ = std::fs::remove_file(&path);
+    let store = Arc::new(MemoryStore(AtomicU64::new(0)));
+    let keep = || {
+        Some(KeepState::new(
+            file_state_sink(path.to_string_lossy().into_owned()),
+            store.clone(),
+        ))
+    };
+    let alice = sign_in(&tenant, "alice", keep()).await;
+    let bob = sign_in(&tenant, "bob", None).await;
+    alice.send(bob.address(), text("one")).await.unwrap();
+    assert_eq!(body(&bob).await, b"one");
+    alice.shutdown().await;
+    drop(alice);
+
+    let alice = sign_in(&tenant, "alice", keep()).await;
+    bob.send(alice.address(), text("two")).await.unwrap();
+    assert_eq!(body(&alice).await, b"two", "the session did not resume");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stopping a client takes nothing more from the server: the next message
+/// goes to the client signed in in its place. Checked for `shutdown` and
+/// for an app that lets the client go with a receive still waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_or_released_client_takes_nothing_more() {
+    let tenant = tenant().await;
+    let alice = sign_in(&tenant, "alice", None).await;
+    let dir = std::env::temp_dir().join(format!("tacenta-ffi-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bob.state");
+    let _ = std::fs::remove_file(&path);
+    let store = Arc::new(MemoryStore(AtomicU64::new(0)));
+    let keep = || {
+        Some(KeepState::new(
+            file_state_sink(path.to_string_lossy().into_owned()),
+            store.clone(),
+        ))
+    };
+
+    // A message handed over counts as handled only when the client next
+    // asks, so the last one each round reaches the next sign-in again, with
+    // the same id: an app that stores by id stores it once.
+    let mut unconfirmed: Option<Got> = None;
+    for how in ["shutdown", "release"] {
+        let bob = sign_in(&tenant, "bob", keep()).await;
+        if let Some(earlier) = unconfirmed.take() {
+            let again = next_message(&bob).await;
+            assert_eq!((again.id, again.body), (earlier.id, earlier.body), "{how}");
+        }
+        let messages = bob.clone().messages();
+        let waiting = tokio::spawn(async move { messages.next().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if how == "shutdown" {
+            bob.shutdown().await;
+            let ended = tokio::time::timeout(Duration::from_secs(10), waiting)
+                .await
+                .expect("shutdown ends the waiting receive")
+                .unwrap()
+                .unwrap();
+            assert!(ended.is_none(), "{how}: took {ended:?}");
+            assert!(bob.send(alice.address(), text("x")).await.is_err());
+        } else {
+            // The app drops its client and its loop: the task waiting in
+            // `next` must not outlive them.
+            waiting.abort();
+            drop(bob);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        // Nothing of the stopped client may write the state any more: it
+        // would overwrite what the next sign-in saves.
+        let before = std::fs::read(&path).unwrap();
+        let to = tacenta_ffi::Address {
+            user: "acme/bob".into(),
+            device: 1,
+        };
+        alice.send(to, text(&format!("after {how}"))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "{how}: the stopped client took the message and saved"
+        );
+        let bob = sign_in(&tenant, "bob", keep()).await;
+        let got = next_message(&bob).await;
+        assert_eq!(got.body, format!("after {how}").into_bytes(), "{how}");
+        unconfirmed = Some(got);
+        bob.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_be_reached_is_a_discovery_error() {
+    let err = Tenant::connect("tct_x".into(), "127.0.0.1:1".into())
+        .await
+        .err()
+        .expect("nothing listens on port 1");
+    assert!(matches!(err, ClientError::Discovery { .. }), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_receive_wakes_when_a_message_arrives() {
+    let tenant = tenant().await;
+    let alice = sign_in(&tenant, "alice", None).await;
+    let bob = sign_in(&tenant, "bob", None).await;
+    let messages = bob.clone().messages();
+    let waiting = tokio::spawn(async move { messages.next().await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sent = std::time::Instant::now();
+    alice.send(bob.address(), text("wake")).await.unwrap();
+    let item = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("the waiting receive was not woken")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(item, Some(Incoming::Message { .. })), "{item:?}");
+    assert!(
+        sent.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        sent.elapsed()
+    );
 }

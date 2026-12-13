@@ -8,9 +8,20 @@
 # The result is what a Package.swift binaryTarget points at, so an app
 # depends on Tacenta with a single Swift Package reference. Requires the
 # Xcode command-line tools and protoc (the protobuf code generation needs it).
+#
+# Usage: build-xcframework.sh [harness]
+# `harness` builds it for the cross-language harness's driver, with the one
+# call only that driver uses. A release passes nothing.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
+
+features=()
+case "${1:-}" in
+  "") ;;
+  harness) features=(--features harness) ;;
+  *) echo "the argument is harness or nothing, not $1" >&2; exit 2 ;;
+esac
 
 crate=tacenta-ffi
 lib=libtacenta_ffi.a
@@ -37,7 +48,7 @@ echo "==> Building the static library for each target"
 export MACOSX_DEPLOYMENT_TARGET=12.0
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 for t in "${targets[@]}"; do
-  cargo build --quiet --release -p "$crate" --target "$t"
+  cargo build --quiet --release ${features[@]+"${features[@]}"} -p "$crate" --target "$t"
 done
 
 echo "==> Generating the Swift bindings"
@@ -65,7 +76,7 @@ xcodebuild -create-xcframework \
 # Swift Package compiles it as a source target that links the framework.
 mkdir -p "$out/Sources/Tacenta"
 cp "$staging/swift/tacenta_ffi.swift" "$out/Sources/Tacenta/Tacenta.swift"
-# The hand-written sugar over it (the inbound AsyncSequence) ships beside it.
+# The hand-written sugar over it (the messages AsyncSequence) ships beside it.
 cp bindings/swift/Sources/Tacenta/*.swift "$out/Sources/Tacenta/"
 
 # What a package consumer downloads (decision 0090): the slices with their debug and local symbols stripped

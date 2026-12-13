@@ -25,9 +25,9 @@ the base in. To fix commits already made:
 A squash merge writes a new commit, and GitHub writes its message when the pull
 request is merged, after that check has run. That message must end with the
 author's `Signed-off-by:` line as well: keep the lines GitHub copies from the
-commits, or add one when the message is replaced or edited. The `checks` job
-runs the same check on every push to `main` and fails if a commit the push
-introduced is missing it.
+commits, or add one when the message is replaced or edited. CI runs the same
+check on every push to `main` and fails if a commit the push introduced is
+missing it.
 
 ## Licence of contributions
 
@@ -37,6 +37,6 @@ terms. The Apache-2.0 licence includes an express patent grant (section 3).
 
 ## Provenance
 
-Work from the published specifications and the standards they cite; do not
-use third-party protocol implementations as a reference (tacenta-core's
-ADR-0003). See `docs/clean-room-provenance.md`.
+Do not paste code, interface definitions, or other material from third-party
+implementations of the protocols this project targets. Work from the published
+specifications. See the clean-room boundary recorded in the decision records.

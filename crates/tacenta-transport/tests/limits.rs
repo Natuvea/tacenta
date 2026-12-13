@@ -1,5 +1,4 @@
-//! The server listeners are served under `ServeLimits`: a connection cap so a
-//! flood is bounded, and an idle bound so a
+//! The server listeners are served under `ServeLimits` (boundary review): a connection cap so a flood is bounded, and an idle bound so a
 //! client that connects to a request/response service and never speaks is
 //! closed rather than left holding a slot. This drives both over a real
 //! socket against the account service, which is request/response.

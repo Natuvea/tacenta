@@ -110,7 +110,7 @@ fn config_from_env() -> Config {
     {
         config.relay_max_total_bytes = Some(bytes);
     }
-    // New handle registrations allowed per source IP per hour ; unset uses
+    // New handle registrations allowed per source IP per hour (RA-1); unset uses
     // the built-in default. Raise it for NAT headroom.
     if let Some(n) = std::env::var("TACENTA_REGISTRATION_MAX_PER_HOUR")
         .ok()
@@ -128,13 +128,19 @@ fn config_from_env() -> Config {
     {
         config.max_connections = Some(n);
     }
-    // Registration policy (layer 2): `accounts-only` closes unauthenticated
+    // Registration policy (RA-1 layer 2): `accounts-only` closes unauthenticated
     // self-registration; anything else (or unset) is the open default.
     if let Ok(policy) = std::env::var("TACENTA_REGISTRATION_POLICY") {
         config.registration_policy = match policy.trim().to_ascii_lowercase().as_str() {
             "accounts-only" | "accounts_only" => Some(RegistrationPolicy::AccountsOnly),
             _ => Some(RegistrationPolicy::Open),
         };
+    }
+    // Anonymous directory lookups of tenant users: refused by default, so a
+    // tenant's users are found only from inside the tenant. `open` answers
+    // them, for clients from v1.12 and older, which find users only that way.
+    if let Ok(lookup) = std::env::var("TACENTA_DIRECTORY_TENANT_LOOKUP") {
+        config.close_tenant_lookup = !lookup.trim().eq_ignore_ascii_case("open");
     }
     // TLS needs both a certificate and a key; set both or neither.
     if let (Some(cert), Some(key)) = (

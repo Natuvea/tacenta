@@ -1,6 +1,8 @@
 # 0033 — tenant and user accounts: username, email, password
 
-> Superseded in part by 0045.
+> **Superseded in part by [0045](0045-users-sign-up-without-email.md):** users no
+> longer sign up with an email — only tenants do. A user is identified within its
+> tenant by username alone. The rest of this record stands.
 
 ## Decision
 
@@ -36,7 +38,8 @@ durable store (decision record 0030).
   already give. Keeping the core tenant-agnostic preserves the forward-compat
   contract — an earlier verified slice does not change to accommodate a later
   control-plane one.
-- **OTP / email-code or passkey-first signup.** Rejected for now by choice: username/email/password is the requested baseline,
+- **OTP / email-code or passkey-first signup** (the prior system's model).
+  Rejected for now by choice: username/email/password is the requested baseline,
   simpler to reason about, and passkeys/2FA layer on top rather than being the
   entry requirement.
 - **Global uniqueness for users.** Rejected: it couples tenants (one tenant's
@@ -49,9 +52,10 @@ durable store (decision record 0030).
 
 ## Why
 
-The tenant concept — a customer org with an API key isolating its users —
-pairs with an ordinary username/email/password signup, which is the requested
-baseline and what passkeys/2FA extend later. Making the username the handle unifies "who you are to peers" with
+The tenant concept carries over unchanged in spirit — a customer org with an
+API key isolating its users — while the human-facing signup becomes an ordinary
+username/email/password, which is what was asked for and what passkeys/2FA
+extend later. Making the username the handle unifies "who you are to peers" with
 "who you sign in as", so the account layer produces the directory identity
 directly rather than carrying a second address. Per-tenant uniqueness is the
 whole point of tenants.

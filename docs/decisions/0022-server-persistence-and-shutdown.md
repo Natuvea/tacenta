@@ -28,7 +28,7 @@ on `bind` and writes them back on graceful shutdown:
 - **Persist on every write.** Snapshot after each registration and each
   enqueue. Correct against a crash, but it rewrites the whole snapshot per
   mutation — O(state) per operation. The right shape is an append log or a
-  real database, which is the incremental-persistence follow-up; a
+  real database, which is the incremental-persistence backlog item; a
   whole-state save at shutdown is the honest first step, matching the
   relay's existing snapshot model.
 - **A periodic timer save.** Bounds crash loss to the interval without a
@@ -38,7 +38,7 @@ on `bind` and writes them back on graceful shutdown:
 - **No graceful shutdown; rely on the OS.** Then there is no point at which
   to save, so persistence would be load-only. The signal handler is what
   makes the save meaningful, which is also why the `tokio` `signal`
-  feature is enabled here.
+  feature — dropped when the server had no shutdown path — comes back here.
 
 ## Why
 
@@ -60,7 +60,7 @@ bundle — the registration crossed the restart.
   branch in `serve_until` calling `persist_state`). A crash or `kill -9`
   still loses at most that interval, and each save rewrites the whole
   state; an append log or database is what makes it genuinely durable and
-  incremental. This is the durable-persistence follow-up.
+  incremental. This is the durable-persistence backlog item.
 - **Snapshot format is whole-state and unversioned.** Fine at this size,
   but a growing directory will want an incremental format, and any format
   change wants a version byte to migrate rather than fail as "corrupt".

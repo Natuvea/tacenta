@@ -55,6 +55,7 @@ async fn server_serves_the_whole_flow_over_tls() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     };
     let server = Server::bind(&config).await.unwrap();

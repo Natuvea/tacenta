@@ -8,8 +8,8 @@ type parameters, and the properties the proofs need — DH commutativity
 and KEM correctness — enter as hypotheses on the theorems, never as
 axioms. No cryptography is implemented here and no cryptographic
 *security* is claimed; these are functional-correctness theorems about
-the handshake's composition (see `docs/claims.md`; the spec-only
-boundary is stated there).
+the handshake's composition (see `docs/claims.md` and decision records
+0010, 0036).
 
 The responder publishes a bundle (identity key, signed prekey, optional
 one-time prekey, KEM prekey). The initiator computes three (or four)

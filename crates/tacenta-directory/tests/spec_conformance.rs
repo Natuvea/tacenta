@@ -14,7 +14,7 @@
 //! in `docs/claims.md`) — a proof covers all inputs,
 //! a test covers the ones it draws. But it turns "the Rust is written to
 //! match the spec" from an assertion into mechanical, randomized evidence,
-//! which is the standard to apply before trusting the gap.
+//! which is the standard a formal reviewer applies before trusting the gap.
 //!
 //! Deterministic (a fixed-seed LCG, no `proptest` dependency), matching the
 //! `fuzz.rs` convention in this crate.

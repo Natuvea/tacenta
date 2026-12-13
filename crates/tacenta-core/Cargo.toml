@@ -8,8 +8,8 @@ license.workspace = true
 [dependencies]
 tacenta-wire = { workspace = true }
 tacenta-state = { workspace = true }
-# The tacenta-core provider: the cryptographic implementation the product
-# ships.
+# The open-tacenta provider: the cryptographic implementation the product
+# ships, and the only one. It is not optional and cannot be switched off.
 open-tacenta = { workspace = true }
 rand_core_06 = { workspace = true }
 # For the durable-store wrapper's own persisted buffers (identity and prekey
@@ -28,6 +28,9 @@ futures-util = { version = "0.3", optional = true }
 
 [features]
 default = []
+# Kept as a no-op so dependents and CI invocations that name it keep working.
+# The provider it used to gate is now unconditional.
+open-provider = []
 # Exposes `crypto::conformance`, the behavioural suite for the provider seam,
 # to other crates. Off by default.
 conformance = ["dep:futures-util"]

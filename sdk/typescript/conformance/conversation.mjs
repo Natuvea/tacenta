@@ -1,8 +1,15 @@
 // The conversation every check of the TypeScript head runs: two users sign
-// up and in, find each other, message both ways, and one resumes from
-// exported state and receives again. Shared by the end-to-end test (against
-// a local server) and the conformance run (against hosted Tacenta), so the
-// two exercise the same thing and drift together or not at all.
+// up and in, find each other, message both ways, send while a receive
+// waits, resume from kept state, recover from an older copy of it, and stop.
+// Shared by the end-to-end test (against a local server) and the
+// conformance run (against hosted Tacenta), so the two exercise the same
+// thing and drift together or not at all. Swift and Kotlin say the same,
+// line for line (tooling/check-conformance-lines.sh).
+
+import { isDeepStrictEqual } from "node:util";
+import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 const suffix = () => Math.random().toString(16).slice(2, 10);
 
@@ -11,68 +18,164 @@ const suffix = () => Math.random().toString(16).slice(2, 10);
  * Throws on the first mismatch. Returns the addresses involved.
  */
 export async function conversation(tenant, log = () => {}) {
+  const { fileStateSink } = await import("../dist/index.js");
   const a = `conform-a-${suffix()}`;
   const b = `conform-b-${suffix()}`;
   const password = `p-${suffix()}-${suffix()}`;
-  await tenant.signUp(a, password);
-  await tenant.signUp(b, password);
-  log(`signed up ${a} and ${b}`);
+  const dir = await mkdtemp(path.join(tmpdir(), "tacenta-conformance-"));
+  const statePath = path.join(dir, "alice.state");
+  const store = memoryStore();
+  const keep = { sink: fileStateSink(statePath), store };
+  try {
+    await tenant.signUp(a, password);
+    await tenant.signUp(b, password);
+    log(`signed up ${a} and ${b}`);
 
-  const alice = await tenant.signIn(a, password);
-  const bob = await tenant.signIn(b, password);
-  log(`signed in as ${alice.address} and ${bob.address}`);
+    let alice = await tenant.signIn(a, password, keep);
+    const bob = await tenant.signIn(b, password);
+    log(`signed in as ${alice.address} and ${bob.address}`);
 
-  const refused = await kindOf(() => tenant.signIn(a, `${password}-wrong`));
-  expect(refused === "signInRefused", `a wrong password was refused as ${refused}`);
-  log(`a wrong password was refused as ${refused}`);
-  const taken = await kindOf(() => tenant.signUp(a, password));
-  expect(taken === "usernameTaken", `a second sign-up was refused as ${taken}`);
-  log(`a second sign-up was refused as ${taken}`);
+    const refused = await kindOf(() => tenant.signIn(a, `${password}-wrong`));
+    expect(refused === "signInRefused", `a wrong password was refused as ${refused}`);
+    log(`a wrong password was refused as ${refused}`);
+    const taken = await kindOf(() => tenant.signUp(a, password));
+    expect(taken === "usernameTaken", `a second sign-up was refused as ${taken}`);
+    log(`a second sign-up was refused as ${taken}`);
 
-  const toBob = await alice.find(b);
-  expect(toBob === bob.address, `find(${b}) gave ${toBob}, expected ${bob.address}`);
-  expect((await alice.find(`nobody-${suffix()}`)) === undefined, "find of a stranger was not undefined");
-  log(`found ${b} at ${toBob}`);
+    const toBob = await alice.find(b);
+    expect(toBob === bob.address, `find(${b}) gave ${toBob}, expected ${bob.address}`);
+    expect((await alice.find(`nobody-${suffix()}`)) === undefined, "find of a stranger was not undefined");
+    log(`found ${b} at ${toBob}`);
 
-  const tenantName = toBob.split("/")[0];
-  const nobody = await kindOf(() => alice.send(`${tenantName}/nobody-${suffix()}/1`, "to no one"));
-  expect(nobody === "notFound", `a send to an unregistered address was refused as ${nobody}`);
-  log(`a send to an unregistered address was refused as ${nobody}`);
+    const tenantName = toBob.split("/")[0];
+    const nobody = await kindOf(() => alice.send(`${tenantName}/nobody-${suffix()}/1`, "to no one"));
+    expect(nobody === "notFound", `a send to an unregistered address was refused as ${nobody}`);
+    log(`a send to an unregistered address was refused as ${nobody}`);
 
-  await alice.send(toBob, "conformance: first contact");
-  const inbox = await bob.receive();
-  expectTexts(inbox, ["conformance: first contact"], `${b} received`);
-  expect(inbox[0].from === alice.address, `from was ${inbox[0].from}`);
-  log(`${b} received the first message from ${inbox[0].from}`);
+    await alice.send(toBob, "conformance: first contact");
+    const first = await nextMessage(bob, `${b} received`);
+    expectText(first, "conformance: first contact", `${b} received`);
+    expect(first.from === alice.address, `from was ${first.from}`);
+    log(`${b} received the first message from ${first.from}`);
 
-  await bob.send(alice.address, new TextEncoder().encode("conformance: reply"));
-  expectTexts(await alice.receive(), ["conformance: reply"], `${a} received`);
-  log(`${a} received the reply`);
+    await bob.send(alice.address, "conformance: reply");
+    expectText(await nextMessage(alice, `${a} received`), "conformance: reply", `${a} received`);
+    log(`${a} received the reply`);
 
-  // A receive left pending does not hold the client: a send goes through
-  // meanwhile, and the pending receive gets the reply it provokes.
-  const pending = alice.receive();
-  await alice.send(toBob, "conformance: while receiving");
-  expectTexts(await bob.receive(), ["conformance: while receiving"], `${b} received while ${a} was receiving`);
-  await bob.send(alice.address, "conformance: to the pending receive");
-  expectTexts(await pending, ["conformance: to the pending receive"], `the pending receive of ${a}`);
-  log(`${a} sent while its own receive was pending, and that receive got the reply`);
+    // Content other than text arrives as sent, and content that breaks a
+    // rule is refused before anything goes out (decision 0159).
+    const place = { kind: "location", latitude: 51.5007292, longitude: -0.1246254, accuracyMeters: 12, label: "conformance" };
+    const request = { kind: "paymentRequest", amount: 1250, currency: "EUR", memo: "conformance" };
+    const outOfRange = await kindOf(() => bob.send(alice.address, { ...place, latitude: 91 }));
+    expect(outOfRange === "invalidArgument", `a location out of range was refused as ${outOfRange}`);
+    log(`a location out of range was refused as ${outOfRange}`);
+    await bob.send(alice.address, place);
+    await bob.send(alice.address, request);
+    for (const want of [place, request]) {
+      const got = (await nextMessage(alice, `${a} received`)).content;
+      expect(isDeepStrictEqual(got, want), `${a} received ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+    }
+    log(`${a} received a location and a payment request as sent`);
 
-  // The stream form: the same receive underneath, one message at a time.
-  await bob.send(alice.address, "conformance: through the stream");
-  const streamed = await alice.inbound().next();
-  expectTexts(streamed.done ? [] : [streamed.value], ["conformance: through the stream"], `the inbound stream of ${a}`);
-  log(`${a} took the next message from its inbound stream`);
+    // A receive left waiting does not hold the client: a send goes through
+    // meanwhile, and the waiting receive gets the reply it provokes.
+    const waiting = nextMessage(alice, `the waiting receive of ${a}`);
+    await alice.send(toBob, "conformance: while receiving");
+    expectText(await nextMessage(bob, `${b} received while ${a} was receiving`), "conformance: while receiving", `${b} received while ${a} was receiving`);
+    await bob.send(alice.address, "conformance: to the waiting receive");
+    expectText(await waiting, "conformance: to the waiting receive", `the waiting receive of ${a}`);
+    log(`${a} sent while its own receive was waiting, and that receive got the reply`);
 
-  const state = await alice.exportState();
-  const again = await tenant.signInWithState(a, password, state);
-  const outcome = await again.restoreOutcome();
-  expect(outcome === "resumed", `the restore outcome of ${a} was ${outcome}`);
-  await bob.send(again.address, "conformance: after resume");
-  expectTexts(await again.receive(), ["conformance: after resume"], `resumed ${a} received`);
-  log(`${a} resumed from ${state.length} bytes of state and received again`);
+    // Kept state: a new sign-in resumes the same device and its sessions.
+    await alice.shutdown();
+    alice = await tenant.signIn(a, password, keep);
+    await bob.send(alice.address, "conformance: after resume");
+    expectText(await nextMessage(alice, `resumed ${a} received`), "conformance: after resume", `resumed ${a} received`);
+    const kept = (await readFile(statePath)).length;
+    log(`${a} resumed from ${kept} bytes of state and received again`);
 
-  return { alice: alice.address, bob: bob.address };
+    // An older copy of the state put back is caught by the store's counter:
+    // the client recovers by itself, and what it can no longer read is
+    // reported once.
+    const older = await readFile(statePath);
+    await alice.send(toBob, "conformance: kept");
+    expectText(await nextMessage(bob, `${b} received from ${a}`), "conformance: kept", `${b} received from ${a}`);
+    await alice.shutdown();
+    await writeFile(statePath, older);
+    alice = await tenant.signIn(a, password, keep);
+    await bob.send(alice.address, "conformance: to the older copy");
+    const reset = await next(alice, `${a} after the older copy`);
+    expect(reset.kind === "sessionsReset", `${a} after the older copy took ${JSON.stringify(reset)} first`);
+    log("an older copy reported its sessions reset before anything else");
+    const notice = await next(alice, `${a} after the older copy`);
+    expect(notice.kind === "unreadable" && notice.from === bob.address, `${a} after the older copy took ${JSON.stringify(notice)}`);
+    log(`an older copy was recovered from, and the message lost with it was reported as unreadable from ${notice.from}`);
+    await alice.send(toBob, "conformance: after recovery");
+    expectText(await nextMessage(bob, `${b} after recovery`), "conformance: after recovery", `${b} after recovery`);
+    await bob.send(alice.address, "conformance: healed");
+    expectText(await nextMessage(alice, `${a} after recovery`), "conformance: healed", `${a} after recovery`);
+    log(`the conversation continued both ways after recovery`);
+
+    // Stopping ends a waiting loop, and later calls are refused.
+    const loop = alice.messages().next();
+    await alice.shutdown();
+    const ended = await loop;
+    expect(ended.done === true, `the loop of ${a} went on after shutdown`);
+    const after = await kindOf(() => alice.send(toBob, "never"));
+    expect(after === "invalidArgument", `a send after shutdown was refused as ${after}`);
+    log(`after shutdown the loop ended and a send was refused as ${after}`);
+    await bob.shutdown();
+
+    return { alice: alice.address, bob: bob.address };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The ids of the messages taken so far, as an app that stores by id keeps
+ * them: the last message a client was handed before it stopped comes again
+ * to the next sign-in, with the same id, and is skipped as already stored.
+ */
+const stored = new Set();
+
+/** The next item to arrive at `client` that is not already stored, within thirty seconds. */
+async function next(client, what) {
+  for (;;) {
+    const step = client.messages().next();
+    const timer = new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: nothing within 30 s`)), 30_000).unref());
+    const got = await Promise.race([step, timer]);
+    expect(!got.done, `${what}: the client was shut down`);
+    if (got.value.kind === "message") {
+      if (stored.has(got.value.message.id)) continue;
+      stored.add(got.value.message.id);
+    }
+    return got.value;
+  }
+}
+
+async function nextMessage(client, what) {
+  const item = await next(client, what);
+  expect(item.kind === "message", `${what}: ${JSON.stringify(item)}, expected a message`);
+  return item.message;
+}
+
+/** A secure store held in memory: a stand-in for the keychain an app uses. */
+function memoryStore() {
+  const key = crypto.getRandomValues(new Uint8Array(32));
+  const store = {
+    counter: 0n,
+    async wrapKey() {
+      return key;
+    },
+    async rollbackCounter() {
+      return store.counter;
+    },
+    async commitRollbackCounter(value) {
+      if (value > store.counter) store.counter = value;
+    },
+  };
+  return store;
 }
 
 /** The kind a call fails with, or "accepted" if it did not fail. */
@@ -89,10 +192,7 @@ function expect(ok, message) {
   if (!ok) throw new Error(message);
 }
 
-function expectTexts(messages, texts, what) {
-  const got = messages.map((m) => m.text());
-  expect(
-    got.length === texts.length && got.every((t, i) => t === texts[i]),
-    `${what} ${JSON.stringify(got)}, expected ${JSON.stringify(texts)}`,
-  );
+function expectText(message, text, what) {
+  const got = message.content.kind === "text" ? message.content.text : message.content;
+  expect(got === text, `${what} ${JSON.stringify(got)}, expected ${JSON.stringify(text)}`);
 }
