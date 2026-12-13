@@ -27,6 +27,35 @@
 
 use rand::{CryptoRng, Rng};
 
+/// The prefix of every statement an identity key signs for its own purposes
+/// rather than over a server's challenge (decision 0163).
+/// [`CryptoProvider::sign_challenge`] refuses a challenge that begins with it.
+pub const RESERVED_PREFIX: &[u8] = b"Tacenta:";
+
+/// The label of a generation record (decision 0163). Ends in `0xff`, which no
+/// UTF-8 text contains, so no other label is a prefix of it or extends it.
+pub const GENERATION_RECORD_LABEL: &[u8] = b"Tacenta:directory:generation-record:v1\xff";
+
+/// The message a device signs to say that its state reached `generation`
+/// at the directory address `user`/`device` (decision 0163):
+/// `GENERATION_RECORD_LABEL || len(user) u32 || user || device u32 ||
+/// generation u64`, integers big-endian.
+///
+/// The identity key signs it through tacenta-core's application signature,
+/// so the bytes signed are this message under core's own label. Only a copy
+/// of this device can make one, which is why a directory that shows a valid
+/// record for a higher generation proves that the state presented is older.
+pub fn generation_record(user: &str, device: u32, generation: u64) -> Vec<u8> {
+    let mut m = Vec::with_capacity(GENERATION_RECORD_LABEL.len() + 4 + user.len() + 12);
+    m.extend_from_slice(GENERATION_RECORD_LABEL);
+    let len = u32::try_from(user.len()).expect("a handle fits u32");
+    m.extend_from_slice(&len.to_be_bytes());
+    m.extend_from_slice(user.as_bytes());
+    m.extend_from_slice(&device.to_be_bytes());
+    m.extend_from_slice(&generation.to_be_bytes());
+    m
+}
+
 /// Where a party is: who, and which of their devices.
 ///
 /// A pair rather than a provider's own address type, because it is the same
@@ -91,7 +120,34 @@ pub trait CryptoProvider: Sized {
     fn identity_key(&self) -> Vec<u8>;
 
     /// Sign a transport challenge with the identity private key.
+    ///
+    /// **Refuses a challenge that begins with [`RESERVED_PREFIX`]** (decision
+    /// 0163), returning an empty signature, which every verifier rejects.
+    /// Statements this key signs for itself, such as a
+    /// [`generation_record`], begin with that prefix, so a server cannot
+    /// obtain one by choosing the challenge. An honest challenge is 32
+    /// random bytes and begins with it with probability 2^-64.
     fn sign_challenge<R: Rng + CryptoRng>(&self, challenge: &[u8], csprng: &mut R) -> Vec<u8>;
+
+    /// Sign this device's [`generation_record`] for the directory address
+    /// `user`/`device` (decision 0163). The directory keeps the highest
+    /// record and must show it to say that a state is older.
+    ///
+    /// Defaults to signing the record through
+    /// [`sign_challenge`](Self::sign_challenge), which is right for a
+    /// provider whose `sign_challenge` does not refuse [`RESERVED_PREFIX`].
+    /// A provider that refuses it (as it should) overrides this; without the
+    /// override the record is empty, the directory stores nothing, and a
+    /// state is never proved older by the directory.
+    fn sign_generation_record<R: Rng + CryptoRng>(
+        &self,
+        user: &str,
+        device: u32,
+        generation: u64,
+        csprng: &mut R,
+    ) -> Vec<u8> {
+        self.sign_challenge(&generation_record(user, device, generation), csprng)
+    }
 
     /// Verify a challenge signature against a serialized identity key.
     ///
@@ -115,6 +171,16 @@ pub trait CryptoProvider: Sized {
 
     /// One published bundle per one-time prekey this party can offer, for a
     /// directory that dispenses them (decision 0074).
+    ///
+    /// **Each call is a deposit, and names only keys no earlier call named**
+    /// (decision 0161), including calls made before the party's prekeys were
+    /// saved and restored. Registering a bundle empties the directory's pool,
+    /// but the directory may already have handed out any key in it, and the
+    /// key stays in the store until a first message naming it arrives; a key
+    /// offered again could reach a second peer, whose first message would
+    /// then be refused. A provider makes new keys so that the batch is a full
+    /// pool, and keeps a bounded number of the earlier ones for first
+    /// messages still on their way.
     ///
     /// **Defaults to empty, and that is the honest answer for a provider
     /// without one-time prekeys.** `Party` publishes none at all -- decision
@@ -187,8 +253,9 @@ pub trait CryptoProvider: Sized {
     ) -> impl Future<Output = Result<Vec<Address>, Self::Error>>;
 
     /// This party's published prekey store, encoded for persistence, or `None`
-    /// if there is nothing to export — `publish_bundle` was never called, or
-    /// the provider does not model a prekey store.
+    /// if there is nothing to export — neither `publish_bundle` nor
+    /// `publish_one_time_batch` was ever called, or the provider does not
+    /// model a prekey store.
     ///
     /// **This is the half of exported state that makes first contact
     /// survivable.** A message a *new* peer sends to a published one-time
@@ -239,6 +306,22 @@ pub trait CryptoProvider: Sized {
     /// drop while it reported them dropped, so there is no safe default to
     /// inherit.
     fn discard_prekeys(&mut self);
+
+    /// Replace the last-resort KEM key if its handshake budget is nearly
+    /// spent, and say whether it did (decision 0160).
+    ///
+    /// A provider whose last-resort key accepts only a bounded number of
+    /// first contacts refuses every later one once that bound is reached. The
+    /// client calls this after each batch it decrypts and, on `true`, saves
+    /// its state and publishes a bundle naming the new key. The retired key
+    /// keeps decrypting for handshakes already made against it, as a rotation
+    /// always allows.
+    ///
+    /// Defaults to `false`: a provider without such a bound has nothing to
+    /// rotate for.
+    fn rotate_spent_last_resort<R: Rng + CryptoRng>(&mut self, _csprng: &mut R) -> bool {
+        false
+    }
 }
 
 /// How an operation failed, in terms any provider can be held to.

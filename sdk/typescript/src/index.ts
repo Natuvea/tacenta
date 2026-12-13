@@ -181,11 +181,12 @@ function contentOf(json: string): Content {
  * instance after an older backup was restored; given once per sender until
  * one of their messages reads again), or notice that this device's sessions
  * were discarded at sign-in (`sessionsReset`: its saved state was found
- * older than one already seen, by the secure store's counter or by the
- * server; contacts' next messages start new sessions and what they sent
- * under the old ones is lost; tell the user, since the server alone can
- * cause this). Within one delivery, notices come before the messages that
- * arrived with them.
+ * older than one already seen, by the secure store's counter or by a record
+ * this device signed that the server showed, which the server cannot cause
+ * by itself; contacts' next messages start new sessions and what they sent
+ * under the old ones is lost; show one quiet line, such as "Some earlier
+ * messages can't be shown on this phone.", in the chats it affects). Within
+ * one delivery, notices come before the messages that arrived with them.
  */
 export type Incoming =
   | { kind: "message"; message: Message }

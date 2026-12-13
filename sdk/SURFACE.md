@@ -72,7 +72,7 @@ Every head raises one error type whose kind an app branches on: Rust `Error::kin
 - **SignInRefused**: The credentials were refused, or the session expired; coarse by design.
 - **IdentityMismatch**: The address is bound to a different device identity (trust on first use); also a sealed state offered to a user or device it was not sealed for.
 - **NotFound**: The address is not registered.
-- **RateLimited**: The server asked for a slower pace: too many failed sign-ins, or the recipient's queue is full. Back off and retry.
+- **RateLimited**: The server asked for a slower pace: too many failed sign-ins, too many directory lookups, or the recipient's queue is full. Back off and retry.
 - **ServerFailure**: The server could not process the request; nothing was applied. Retry.
 - **State**: The persisted state was refused: altered, older than the last send, or its secure-storage key is wrong; whatever else a SecureStore raises surfaces here. Do not delete the blob.
 - **StoreUnavailable**: The platform's secure store could not be reached (a Keychain before first unlock, a Keystore that needs the user). Nothing was refused: retry after unlock and keep the blob.

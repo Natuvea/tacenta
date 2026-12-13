@@ -149,3 +149,81 @@ async fn no_squatting_means_no_lock_out() {
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+/// The one registration of an account handle the public path accepts: a
+/// refresh by the device already bound there, proving the bound key
+/// (decision 0160), which is how an account client publishes a rotated
+/// last-resort key. Anyone else gets the same `ReservedHandle` as before,
+/// including a caller presenting the bound public key without its private
+/// half, and the binding is left as it was.
+#[tokio::test]
+async fn only_the_bound_device_refreshes_an_account_bundle() {
+    let server = Server::bind(&config()).await.unwrap();
+    let dir_addr = server.directory_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let state = server.directory_for_test();
+    let handle = tokio::spawn(server.serve_until(async move {
+        let _ = stopped.await;
+    }));
+
+    let mut rng = rand::rngs::OsRng.unwrap_err();
+    let address = DeviceAddr::new("acme/alice", 1);
+    let mut alice = DefaultProvider::generate("acme/alice", 1, &mut rng).unwrap();
+    let first = CryptoProvider::publish_bundle(&mut alice, &mut rng)
+        .await
+        .unwrap();
+    let alice_identity = CryptoProvider::identity_key(&alice);
+    // Bound as provisioning binds it.
+    state
+        .lock()
+        .unwrap()
+        .register(&address, alice_identity.clone(), first.clone());
+
+    let mut attacker = DefaultProvider::generate("acme/alice", 1, &mut rng).unwrap();
+    let attacker_bundle = CryptoProvider::publish_bundle(&mut attacker, &mut rng)
+        .await
+        .unwrap();
+    let mut dir = DirConnection::connect(dir_addr).await.unwrap();
+
+    // Another key: refused as before.
+    let outcome = dir
+        .register(
+            &address,
+            CryptoProvider::identity_key(&attacker),
+            attacker_bundle.clone(),
+            |ch| attacker.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, DirResponse::ReservedHandle);
+    // The bound public key, signed by someone else: refused the same way.
+    let outcome = dir
+        .register(&address, alice_identity.clone(), attacker_bundle, |ch| {
+            attacker.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, DirResponse::ReservedHandle);
+    assert_eq!(
+        state.lock().unwrap().lookup(&address).unwrap().1,
+        first.as_slice(),
+        "a refused registration leaves the bundle as it was"
+    );
+
+    // The bound device itself: refreshed, and the new bundle is served.
+    let replacement = b"a refreshed bundle".to_vec();
+    let outcome = dir
+        .register(&address, alice_identity, replacement.clone(), |ch| {
+            alice.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, DirResponse::Refreshed);
+    assert_eq!(
+        state.lock().unwrap().lookup(&address).unwrap().1,
+        replacement.as_slice()
+    );
+
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

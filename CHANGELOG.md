@@ -6,6 +6,26 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
+## v1.14.0 (2026-12-13)
+
+- `tacenta-client`: a device replaces its last-resort prekey while at least 256
+  of the key's handshakes remain, and publishes a bundle naming the new one; the
+  retired key keeps the rest of its budget for contacts already in flight
+  (decision 0160).
+- `tacenta-directory`: bundle lookups are limited to 600 an hour per signed-in
+  caller and per source address for anonymous lookups; past that a lookup is
+  refused with `RateLimited`, whether the handle exists or not (decision 0160).
+- `tacenta-client`: each one-time prekey is offered to the directory once
+  (decision 0161).
+- `tacenta-client`, `tacenta-directory`: each device signs a record of its
+  state generation, and the directory keeps the highest one and returns it
+  with its answer on restore (decision 0163). New directory request
+  `WitnessRecord`.
+- **Deploy order:** the server first. The directory now writes snapshot format
+  v4 and a new journal record; an older server cannot read them, so keep a copy
+  of the data directory from before the upgrade if you may need to roll back.
+  Older clients keep working against the new server.
+
 ## v1.13.2 (2026-12-13)
 
 - `tacenta-client`: a send wakes a receive that is already waiting, so it

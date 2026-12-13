@@ -16,11 +16,16 @@ use tacenta_relay::DeviceAddr;
 /// witnessed persisted-state generations (decision 0078).
 ///
 /// v2 (2026-08-04) added the one-time-bundle pool. v3 (2026-08-14) adds the
-/// generations section. Both are read: a running server's `directory.snapshot`
-/// is in v2 and must still load, or restart would be fatal (a corrupt snapshot
-/// stops startup). A v2 snapshot restores with no witnessed generations, which
-/// is correct — the anchor simply starts fresh.
-const SNAPSHOT_VERSION: u8 = 0x03;
+/// generations section. v4 (decision 0163) adds the generation records
+/// section. All three are read: a running server's `directory.snapshot` is in
+/// an earlier version and must still load, or restart would be fatal (a
+/// corrupt snapshot stops startup). An earlier snapshot restores with no
+/// records, which is correct: the signed anchor starts at each device's next
+/// witness. A server older than v4 refuses a v4 snapshot.
+const SNAPSHOT_VERSION: u8 = 0x04;
+
+/// v3, still accepted on restore: no records section.
+const SNAPSHOT_VERSION_V3: u8 = 0x03;
 
 /// The previous version, still accepted on restore.
 const SNAPSHOT_VERSION_V2: u8 = 0x02;
@@ -83,6 +88,22 @@ impl Directory {
             put_addr(&mut out, device);
             out.extend_from_slice(&self.generations[device].to_be_bytes());
         }
+
+        // Generation records (decision 0163), in the same order. Lost across a
+        // restart, a device's next witness would be taken as fresh and a copy
+        // of it would go unseen until then.
+        let mut records: Vec<&DeviceAddr> = self.records.keys().collect();
+        records.sort_by(|a, b| a.user.cmp(&b.user).then(a.device.cmp(&b.device)));
+        put_u32(
+            &mut out,
+            u32::try_from(records.len()).expect("record count fits u32"),
+        );
+        for device in records {
+            let (generation, record) = &self.records[device];
+            put_addr(&mut out, device);
+            out.extend_from_slice(&generation.to_be_bytes());
+            put_bytes(&mut out, record);
+        }
         out
     }
 
@@ -93,12 +114,14 @@ impl Directory {
     /// fresh `Registered`.
     pub fn restore(bytes: &[u8]) -> Option<Directory> {
         let (&version, rest) = bytes.split_first()?;
-        // v2 (no generations section) and v3 (with it) are both accepted; a
-        // running server's snapshot is v2 and must still load.
-        if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V2 {
+        // v2 (no generations section), v3 (with it) and v4 (with records too)
+        // are accepted; a running server's snapshot is older and must still
+        // load.
+        if ![SNAPSHOT_VERSION, SNAPSHOT_VERSION_V3, SNAPSHOT_VERSION_V2].contains(&version) {
             return None;
         }
-        let has_generations = version == SNAPSHOT_VERSION;
+        let has_generations = version != SNAPSHOT_VERSION_V2;
+        let has_records = version == SNAPSHOT_VERSION;
         let (count, mut rest) = take_u32(rest)?;
         let mut directory = Directory::new();
         for _ in 0..count {
@@ -142,6 +165,18 @@ impl Directory {
             }
             rest = r;
         }
+        if has_records {
+            let (count, mut r) = take_u32(rest)?;
+            for _ in 0..count {
+                let (device, next) = take_addr(r)?;
+                let (gen_bytes, next) = next.split_at_checked(8)?;
+                let generation = u64::from_be_bytes(gen_bytes.try_into().ok()?);
+                let (record, next) = take_bytes(next)?;
+                directory.restore_record(&device, generation, record.to_vec());
+                r = next;
+            }
+            rest = r;
+        }
         rest.is_empty().then_some(directory)
     }
 }
@@ -176,6 +211,48 @@ mod tests {
         // Alice starts fresh, having never been witnessed.
         assert_eq!(restored.generation(&alice), None);
         assert_eq!(restored.witness(&alice, 1), Witness::Fresh);
+    }
+
+    /// Generation records survive a restart (decision 0163), and a v3
+    /// snapshot, written before them, still loads with none.
+    #[test]
+    fn generation_records_survive_a_restart_and_v3_still_loads() {
+        let bob = DeviceAddr::new("+bob", 1);
+        let mut dir = Directory::new();
+        dir.register(&bob, b"bob-id".to_vec(), b"bundle".to_vec());
+        assert_eq!(dir.witness(&bob, 3), Witness::Fresh);
+        assert_eq!(
+            dir.witness_record(&bob, 12, b"sig-12".to_vec()),
+            crate::Recorded::Fresh
+        );
+        let mut restored = Directory::restore(&dir.snapshot()).expect("v4 restores");
+        assert_eq!(
+            restored.witness_record(&bob, 5, b"sig-5".to_vec()),
+            crate::Recorded::Older {
+                generation: 12,
+                record: b"sig-12".to_vec()
+            }
+        );
+
+        // The same directory written as v3: no records section.
+        let mut v3 = Vec::new();
+        v3.push(SNAPSHOT_VERSION_V3);
+        put_u32(&mut v3, 1);
+        put_addr(&mut v3, &bob);
+        put_bytes(&mut v3, b"bob-id");
+        put_bytes(&mut v3, b"bundle");
+        put_u32(&mut v3, 0); // pool
+        put_u32(&mut v3, 0); // recovery keys
+        put_u32(&mut v3, 1); // generations
+        put_addr(&mut v3, &bob);
+        v3.extend_from_slice(&3u64.to_be_bytes());
+        let mut old = Directory::restore(&v3).expect("a v3 snapshot restores");
+        assert_eq!(old.generation(&bob), Some(3));
+        assert_eq!(
+            old.witness_record(&bob, 1, b"sig-1".to_vec()),
+            crate::Recorded::Fresh,
+            "an unsigned anchor never stands behind a signed verdict"
+        );
     }
 
     /// A pre-0078 snapshot (v2, no generations section) still restores — the

@@ -27,6 +27,22 @@ impl Possession for PossessionCheck {
     fn verify(&self, identity: &[u8], message: &[u8], signature: &[u8]) -> bool {
         tacenta_core::crypto::verify_challenge(identity, message, signature)
     }
+
+    fn verify_record(
+        &self,
+        identity: &[u8],
+        device: &DeviceAddr,
+        generation: u64,
+        record: &[u8],
+    ) -> bool {
+        tacenta_core::crypto::verify_generation_record(
+            identity,
+            &device.user,
+            device.device,
+            generation,
+            record,
+        )
+    }
 }
 
 fn material(party: &mut DefaultProvider) -> (Vec<u8>, Vec<u8>) {

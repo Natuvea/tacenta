@@ -24,6 +24,13 @@ export class FaultProxy {
     this.cuts = 0;
     /** Bytes forwarded, by direction, since the proxy started. */
     this.bytes = { up: 0, down: 0 };
+    /**
+     * When set, the directory lies: a request frame `answer` returns bytes
+     * for is answered with them here and never reaches the service.
+     */
+    this.answer = null;
+    /** Requests answered that way. */
+    this.lies = 0;
     this.server = createServer((client) => this.link(client));
   }
 
@@ -46,6 +53,41 @@ export class FaultProxy {
     client.on("data", (chunk) => this.forward(link, "up", chunk, upstream, end));
   }
 
+  /**
+   * Answer requests as the directory would, but lying (decision 0163): from
+   * now on, every signed witness (`WitnessRecord`, request tag 10) is
+   * answered that the state is older, at the highest generation, with no
+   * record to prove it (`Older`, response tag 20).
+   */
+  lieOlder() {
+    this.answer = (body) => (body[0] === 10
+      ? Buffer.concat([Buffer.from([20]), Buffer.alloc(8, 0xff), Buffer.alloc(4)])
+      : null);
+  }
+
+  stopLying() { this.answer = null; }
+
+  /** Split the client's bytes into frames; answer those `answer` claims. */
+  lie(link, chunk, to) {
+    link.pending = link.pending ? Buffer.concat([link.pending, chunk]) : chunk;
+    for (;;) {
+      if (link.pending.length < 4) return;
+      const len = link.pending.readUInt32BE(0);
+      if (link.pending.length < 4 + len) return;
+      const frame = link.pending.subarray(0, 4 + len);
+      link.pending = link.pending.subarray(4 + len);
+      const reply = this.answer?.(frame.subarray(4));
+      if (reply) {
+        this.lies += 1;
+        const head = Buffer.alloc(4);
+        head.writeUInt32BE(reply.length);
+        link.client.write(Buffer.concat([head, reply]));
+      } else {
+        to.write(frame);
+      }
+    }
+  }
+
   forward(link, direction, chunk, to, end) {
     // Order is kept per direction: each chunk waits for the one before.
     link.chains[direction] = link.chains[direction].then(async () => {
@@ -53,6 +95,11 @@ export class FaultProxy {
       const wait = Math.max(0, this.stalledUntil - Date.now()) + this.delayMs + Math.random() * this.jitterMs;
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       if (!this.links.has(link)) return;
+      if (direction === "up" && (this.answer || link.pending?.length)) {
+        this.bytes.up += chunk.length;
+        this.lie(link, chunk, to);
+        return;
+      }
       const armed = this.armed;
       if (armed && armed.direction === direction) {
         if (chunk.length >= armed.after) {

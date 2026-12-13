@@ -18,13 +18,15 @@
 //! is answered as before unless the server closes it
 //! ([`DirServer::close_anonymous_tenant_lookup`]), which releases from v1.12
 //! and older, whose clients know only `Lookup`, depend on. Messaging between
-//! tenants is refused by the relay either way.
+//! tenants is refused by the relay either way. Both lookups are rate-limited,
+//! `LookupAs` per proven caller and `Lookup` per source address (decision
+//! 0160).
 
 use crate::{read_frame, write_frame};
 use std::sync::{Arc, Mutex};
 use tacenta_directory::{
-    DEFAULT_MAX_PER_WINDOW, DirRequest, DirResponse, Directory, RegistrationLimiter,
-    decode_dir_response, encode_dir_request,
+    DEFAULT_LOOKUPS_PER_WINDOW, DEFAULT_MAX_PER_WINDOW, DirRequest, DirResponse, Directory,
+    RegistrationLimiter, decode_dir_response, encode_dir_request,
 };
 // Used only by the native-only connection-serving code.
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,6 +49,18 @@ pub trait Possession: Send + Sync + 'static {
     /// Whether `signature` over `challenge` proves possession of the
     /// private key for `identity`. `false` refuses the registration.
     fn verify(&self, identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool;
+
+    /// Whether `record` is `identity`'s signature over its generation record
+    /// for `device` at `generation` (decision 0163). Checked before a record
+    /// is kept, as defence in depth: the client checks the record itself and
+    /// does not rely on this.
+    fn verify_record(
+        &self,
+        identity: &[u8],
+        device: &DeviceAddr,
+        generation: u64,
+        record: &[u8],
+    ) -> bool;
 }
 
 /// How the unauthenticated directory `Register` path admits *new* raw handles
@@ -79,6 +93,9 @@ pub struct DirServer<P: Possession> {
     /// 0079). Consulted only for a new binding under [`RegistrationPolicy::Open`],
     /// so a returning client re-confirming its own handle is never throttled.
     reg_limiter: Mutex<RegistrationLimiter>,
+    /// Bundle lookups per caller per hour (decision 0160): per authenticated
+    /// caller handle for `LookupAs`, per source address for `Lookup`.
+    lookup_limiter: Mutex<RegistrationLimiter>,
     /// How new raw-handle registration is admitted (RA-1 layer 2, decision 0080).
     registration_policy: RegistrationPolicy,
     /// When set, the reply to a request that changed the directory waits
@@ -132,6 +149,7 @@ pub fn dir_server_gated<P: Possession>(
         directory,
         possession,
         reg_limiter: Mutex::new(RegistrationLimiter::with_max(max_registrations_per_hour)),
+        lookup_limiter: Mutex::new(RegistrationLimiter::with_max(DEFAULT_LOOKUPS_PER_WINDOW)),
         registration_policy,
         journal: std::sync::OnceLock::new(),
         closed_tenant_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -177,6 +195,16 @@ impl<P: Possession> DirServer<P> {
         }
     }
 
+    /// Whether `key` has used its lookups for this window (decision 0160). A
+    /// refused lookup is not counted, so a caller that keeps asking recovers
+    /// one window after its last answered lookup.
+    fn lookup_over_limit(&self, key: &str) -> bool {
+        self.lookup_limiter
+            .lock()
+            .expect("lookup limiter poisoned")
+            .over_limit(key)
+    }
+
     /// Hold each reply until the changes it reports are durable in
     /// `journal`. Set once, before serving; a second call is ignored.
     pub fn set_journal(&self, journal: Arc<dyn crate::journal::Journal>) {
@@ -208,8 +236,20 @@ impl<P: Possession> DirServer<P> {
                 // signature check on purpose** -- a caller who may not bind this
                 // handle at all should not be told whether their signature was
                 // acceptable.
+                //
+                // One exception (decision 0160): the device already bound to an
+                // account handle may refresh its own bundle, proving possession of
+                // the identity bound there, so a rotated last-resort key reaches
+                // the directory. That binds nothing new: the same key could
+                // replace the binding outright through `Rotate`. Every other
+                // case, the handle bound or not, gets the same `ReservedHandle`.
                 if is_reserved_handle(&device.user) {
-                    return DirResponse::ReservedHandle;
+                    let proven = self.possession.verify(&identity, challenge, &signature);
+                    let mut directory = self.directory.lock().expect("directory mutex poisoned");
+                    if !proven || directory.identity(&device) != Some(identity.as_slice()) {
+                        return DirResponse::ReservedHandle;
+                    }
+                    return directory.register(&device, identity, bundle).into();
                 }
                 if !self.possession.verify(&identity, challenge, &signature) {
                     return DirResponse::PossessionFailed;
@@ -272,6 +312,10 @@ impl<P: Possession> DirServer<P> {
                 {
                     return DirResponse::Unauthorized;
                 }
+                // Per source, since nothing else names the caller (0160).
+                if self.lookup_over_limit(&format!("source\0{source}")) {
+                    return DirResponse::RateLimited;
+                }
                 self.lookup(&device)
             }
             DirRequest::LookupAs {
@@ -288,6 +332,13 @@ impl<P: Possession> DirServer<P> {
                     if !self.possession.verify(&current, challenge, &signature) {
                         return DirResponse::PossessionFailed;
                     }
+                }
+                // Per proven caller handle, which names its tenant, so one
+                // tenant's callers never spend another's lookups (0160). Before
+                // the tenant check and the lookup, so the refusal is the same
+                // whether the device exists, does not, or is in another tenant.
+                if self.lookup_over_limit(&format!("caller\0{}", caller.user)) {
+                    return DirResponse::RateLimited;
                 }
                 // Another tenant's device is answered as one nobody registered.
                 if !crate::same_tenant(&caller.user, &device.user) {
@@ -405,6 +456,27 @@ impl<P: Possession> DirServer<P> {
                         highest,
                     },
                 }
+            }
+            DirRequest::WitnessRecord {
+                device,
+                generation,
+                signature,
+                record,
+            } => {
+                // The same proof and the same lock as `Witness`, and the record
+                // must verify under the bound key before it is kept (0163).
+                let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                let Some(current) = dir.identity(&device).map(<[u8]>::to_vec) else {
+                    return DirResponse::Unregistered;
+                };
+                if !self.possession.verify(&current, challenge, &signature)
+                    || !self
+                        .possession
+                        .verify_record(&current, &device, generation, &record)
+                {
+                    return DirResponse::PossessionFailed;
+                }
+                dir.witness_record(&device, generation, record).into()
             }
         }
     }
@@ -641,6 +713,30 @@ impl DirConnection {
         self.exchange(&request).await
     }
 
+    /// Present `device`'s `generation` with `record`, its signature over its
+    /// generation record (decision 0163). `sign` signs the connection
+    /// challenge with the device's identity key. Returns `Fresh`,
+    /// `Older { .. }` (which the caller must check), or
+    /// `Unregistered`/`PossessionFailed`. A directory that does not know this
+    /// request closes the connection without a response, which surfaces here
+    /// as an `UnexpectedEof` error.
+    pub async fn witness_record(
+        &mut self,
+        device: &DeviceAddr,
+        generation: u64,
+        record: Vec<u8>,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::WitnessRecord {
+            device: device.clone(),
+            generation,
+            signature,
+            record,
+        });
+        self.exchange(&request).await
+    }
+
     /// Look up a device's published identity key and prekey bundle.
     /// Returns `Found { .. }` or `NotFound`.
     pub async fn lookup(&mut self, device: &DeviceAddr) -> std::io::Result<DirResponse> {
@@ -771,6 +867,9 @@ mod ra1_tests {
             vec![0u8; 16]
         }
         fn verify(&self, _identity: &[u8], _challenge: &[u8], _signature: &[u8]) -> bool {
+            self.ok
+        }
+        fn verify_record(&self, _: &[u8], _: &DeviceAddr, _: u64, _: &[u8]) -> bool {
             self.ok
         }
     }

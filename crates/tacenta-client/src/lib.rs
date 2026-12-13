@@ -931,6 +931,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.checkpoint().await.unwrap(), DirResponse::Fresh);
+        let shown = first.state_generation;
         drop(first);
 
         let again = Arc::new(FixedKeyStore::new([0x5a; 32]));
@@ -941,12 +942,140 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
+        // Past the copy's record, so the two copies are told apart (0163).
+        assert!(shown > opened.generation);
+        assert_eq!(bob.state_generation, shown + 1);
         assert_ne!(
             bob.party.export_prekeys().unwrap().to_vec(),
             restored_prekeys,
             "the restored prekey store is no longer held"
         );
         assert_ne!(lookup().await, before, "a new store was provisioned");
+    }
+
+    /// Decision 0161, the retry path. A republish whose deposit the directory
+    /// applied but whose answer never arrived is retried: the retry registers
+    /// again, which empties the pool, and deposits again. The directory may
+    /// have handed out part of the first deposit in between, so the retry must
+    /// offer none of it.
+    ///
+    /// The directory here is the real one behind a proxy that, once armed,
+    /// forwards the next deposit, waits for the directory to answer it, and
+    /// closes the connection instead of passing the answer on: to the client
+    /// the deposit failed with an I/O error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_republish_retried_after_an_applied_deposit_offers_new_keys_only() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        async fn read(s: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+            let len = s.read_u32().await.ok()? as usize;
+            let mut frame = vec![0; len];
+            s.read_exact(&mut frame).await.ok()?;
+            Some(frame)
+        }
+        async fn write(s: &mut tokio::net::TcpStream, frame: &[u8]) -> Option<()> {
+            s.write_u32(frame.len() as u32).await.ok()?;
+            s.write_all(frame).await.ok()
+        }
+        fn ids(bundle: &[u8]) -> (u32, u32) {
+            let w = open_tacenta::serialization::decode_bundle(bundle).expect("a bundle");
+            (w.one_time_prekey_id, w.kem_prekey_id)
+        }
+
+        let server = tacenta_server::Server::bind(&tacenta_server::Config {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            directory_port: 0,
+            relay_port: 0,
+            accounts_port: 0,
+            provisioning_port: 0,
+            database_url: None,
+            data_dir: None,
+            tls: None,
+            snapshot_interval: None,
+            relay_max_total_bytes: None,
+            registration_max_per_hour: None,
+            registration_policy: None,
+            close_tenant_lookup: true,
+            max_connections: None,
+        })
+        .await
+        .unwrap();
+        let upstream = server.directory_addr().unwrap();
+        let relay = server.relay_addr().unwrap();
+        let state = server.directory_for_test();
+        tokio::spawn(server.serve());
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let proxy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let directory = proxy.local_addr().unwrap();
+        let trip = armed.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = proxy.accept().await {
+                let trip = trip.clone();
+                tokio::spawn(async move {
+                    let mut dir = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                    let challenge = read(&mut dir).await.unwrap();
+                    write(&mut client, &challenge).await.unwrap();
+                    while let Some(request) = read(&mut client).await {
+                        let deposit = matches!(
+                            tacenta_directory::decode_dir_request(&request),
+                            Some(tacenta_directory::DirRequest::DepositPrekeys { .. })
+                        );
+                        write(&mut dir, &request).await.unwrap();
+                        let answer = read(&mut dir).await.unwrap();
+                        if deposit && trip.swap(false, Ordering::SeqCst) {
+                            return; // applied, and the answer is lost
+                        }
+                        write(&mut client, &answer).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let me = DeviceAddr::new("+bob", 1);
+        let mut bob = DefaultClient::connect(&Config {
+            directory,
+            relay,
+            user: "+bob".into(),
+            device: 1,
+        })
+        .await
+        .unwrap();
+
+        // The republish a rotation or a rollback verdict leaves pending.
+        armed.store(true, Ordering::SeqCst);
+        bob.republish_pending = true;
+        assert!(
+            bob.republish().await.is_err(),
+            "the deposit's answer was lost"
+        );
+        assert!(bob.republish_pending, "and the republish stays pending");
+        assert!(!armed.load(Ordering::SeqCst), "the proxy tripped");
+
+        // The directory applied the deposit, and hands one of it to Alice.
+        let alice = {
+            let mut dir = state.lock().unwrap();
+            assert_eq!(dir.pool_depth(&me), 32, "the deposit was applied");
+            ids(&dir.take_bundle(&me).unwrap())
+        };
+
+        // The retry: redial, register (which empties the pool), deposit.
+        bob.reconnect().await.unwrap();
+        assert!(!bob.republish_pending);
+        let mut dir = state.lock().unwrap();
+        let mut pool = Vec::new();
+        while dir.pool_depth(&me) > 0 {
+            pool.push(ids(&dir.take_bundle(&me).unwrap()));
+        }
+        assert_eq!(pool.len(), 32, "the retry deposits a full pool");
+        assert!(
+            pool.iter().all(|(c, k)| *c != alice.0 && *k != alice.1),
+            "the retry deposited Alice's one-time keys {alice:?} again"
+        );
     }
 }
 
@@ -1074,8 +1203,9 @@ pub enum ErrorKind {
     /// The address is not registered: the recipient's device is gone, or
     /// never was.
     NotFound,
-    /// The server asked for a slower pace: too many failed sign-ins, or the
-    /// recipient's queue is full. Back off and retry.
+    /// The server asked for a slower pace: too many failed sign-ins, too many
+    /// directory lookups, or the recipient's queue is full. Back off and
+    /// retry.
     RateLimited,
     /// The server could not process the request; nothing was applied. Retry.
     ServerFailure,
@@ -1720,37 +1850,43 @@ enum Origin {
     Account,
 }
 
-/// What witnessing a generation reported (decision 0078).
+/// What witnessing a generation reported (decisions 0078 and 0163).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Witnessed {
-    /// At or ahead of the directory's highest for this device.
+    /// At or ahead of the directory's highest record for this device.
     Fresh,
-    /// Below it; `highest` is a generation the directory now accepts.
-    RolledBack { highest: u64 },
-    /// No verdict: the device is not registered, or the possession check
-    /// failed. Carries the directory's answer.
-    NoVerdict(DirResponse),
+    /// Proved older: the directory showed this device's own record for
+    /// `generation`, which is above the generation presented. Only a copy of
+    /// this device can have signed it.
+    Older { generation: u64 },
+    /// The directory said "older" without a record that proves it. Not older:
+    /// nothing changes, and the claim is only counted.
+    Unproven(DirResponse),
+    /// No verdict: the device is not registered, the possession check failed,
+    /// or (`None`) the directory does not know the request.
+    NoVerdict(Option<DirResponse>),
 }
 
 impl Witnessed {
-    fn rolled_back(&self) -> Option<u64> {
+    /// The generation a proved older verdict showed.
+    fn older(&self) -> Option<u64> {
         match self {
-            Witnessed::RolledBack { highest } => Some(*highest),
+            Witnessed::Older { generation } => Some(*generation),
             _ => None,
         }
     }
 }
 
-/// Witness `generation` for `me` (decision 0078, 3b rule 4).
+/// Witness `generation` for `me` with this device's signed record of it
+/// (decision 0163).
 ///
-/// Sends `WitnessAnchor` first, which must be the first request on
-/// `directory`'s connection: a directory that predates it closes the
-/// connection without a response, and only that, an end of stream before any
-/// response, makes this dial again and fall back to `Witness`. On a
-/// `RolledBack` there, a generation the directory accepts is found by
-/// presenting doubling values from `max(generation, 1)`, at most 64 requests.
-/// `legacy` records, for the caller's life only, that the directory lacks the
-/// new request. Any other failure is an error.
+/// Sends `WitnessRecord`, which must be the first request on `directory`'s
+/// connection. An `Older` answer counts only if its record verifies under
+/// this device's own identity key, for `me`, at a generation above the one
+/// presented; any other "older" answer is [`Witnessed::Unproven`]. A directory
+/// that predates the request closes the connection without a response: that
+/// is no verdict, never "older", and `directory` is dialed again so the caller
+/// can go on using it. Any other failure is an error.
 async fn witness_generation<P: CryptoProvider>(
     party: &P,
     me: &DeviceAddr,
@@ -1758,55 +1894,47 @@ async fn witness_generation<P: CryptoProvider>(
     directory: &mut DirConnection,
     dialer: &Dialer,
     addr: SocketAddr,
-    legacy: &mut bool,
 ) -> Result<Witnessed> {
+    let mut rng = rand::rngs::OsRng.unwrap_err();
+    let record = party.sign_generation_record(&me.user, me.device, generation, &mut rng);
     let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
-    if !*legacy {
-        match directory.witness_anchor(me, generation, sign).await {
-            Ok(DirResponse::Witnessed {
-                rolled_back: false, ..
-            }) => return Ok(Witnessed::Fresh),
-            Ok(DirResponse::Witnessed {
-                rolled_back: true,
-                highest,
-            }) => {
-                return Ok(Witnessed::RolledBack {
-                    highest: highest.max(generation),
-                });
-            }
-            Ok(other @ (DirResponse::Unregistered | DirResponse::PossessionFailed)) => {
-                return Ok(Witnessed::NoVerdict(other));
-            }
-            Ok(_) => return Err(Error::Protocol("unexpected witness response")),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                *legacy = true;
-                *directory = dialer.directory(addr).await?;
-            }
-            Err(e) => return Err(e.into()),
+    match directory.witness_record(me, generation, record, sign).await {
+        Ok(DirResponse::Fresh) => Ok(Witnessed::Fresh),
+        Ok(DirResponse::Older {
+            generation: shown,
+            record,
+        }) if proves_older(party, me, generation, shown, &record) => {
+            Ok(Witnessed::Older { generation: shown })
         }
+        Ok(other @ (DirResponse::Unregistered | DirResponse::PossessionFailed)) => {
+            Ok(Witnessed::NoVerdict(Some(other)))
+        }
+        Ok(other) => Ok(Witnessed::Unproven(other)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            *directory = dialer.directory(addr).await?;
+            Ok(Witnessed::NoVerdict(None))
+        }
+        Err(e) => Err(e.into()),
     }
-    let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
-    match directory.witness(me, generation, sign).await? {
-        DirResponse::Fresh => Ok(Witnessed::Fresh),
-        other @ (DirResponse::Unregistered | DirResponse::PossessionFailed) => {
-            Ok(Witnessed::NoVerdict(other))
-        }
-        DirResponse::RolledBack => {
-            let mut probe = generation.max(1);
-            for _ in 0..64 {
-                probe = probe.saturating_mul(2);
-                let sign =
-                    |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
-                match directory.witness(me, probe, sign).await? {
-                    DirResponse::Fresh => return Ok(Witnessed::RolledBack { highest: probe }),
-                    DirResponse::RolledBack => {}
-                    _ => return Err(Error::Protocol("unexpected witness response")),
-                }
-            }
-            Err(Error::Protocol("the directory accepted no generation"))
-        }
-        _ => Err(Error::Protocol("unexpected witness response")),
-    }
+}
+
+/// Whether `record` proves that a copy of this device reached `shown`, a
+/// generation above the `presented` one (decision 0163): it must verify
+/// under this device's own identity key, over the generation record for this
+/// exact address.
+fn proves_older<P: CryptoProvider>(
+    party: &P,
+    me: &DeviceAddr,
+    presented: u64,
+    shown: u64,
+    record: &[u8],
+) -> bool {
+    shown > presented
+        && P::verify_challenge(
+            &party.identity_key(),
+            &tacenta_core::crypto::generation_record(&me.user, me.device, shown),
+            record,
+        )
 }
 
 /// Where a client dials its services — retained so the connections can be
@@ -1891,16 +2019,19 @@ pub struct Engine<P: CryptoProvider = DefaultProvider> {
     counter_seen: std::sync::atomic::AtomicU64,
     /// Which constructor family built this client (decision 0078, 3b).
     origin: Origin,
-    /// A later rollback verdict dropped the prekeys and the new bundle is not
-    /// registered yet; retried on reconnect, send, drain and checkpoint.
+    /// The prekey store changed and its bundle is not registered yet: a later
+    /// rollback verdict dropped the prekeys, or a poll rotated the last-resort
+    /// key (decision 0160). Retried on reconnect, send, drain and checkpoint.
     republish_pending: bool,
     /// A later rollback verdict on an account client: the application must
     /// save its state and sign in again; until then send and drain refuse
     /// (after `drain` has returned anything already held in `undelivered`).
     sign_in_required: bool,
-    /// The directory lacked `WitnessAnchor` (0078, 3b rule 4); for this
-    /// client's life only.
-    legacy_witness: bool,
+    /// How many times the directory said this device's state was older
+    /// without a record that proves it (decision 0163). Such a claim changes
+    /// nothing; this count is the only trace of it, for diagnostics. In
+    /// memory only.
+    unproven_older: u32,
     /// The directory lacked `LookupAs`; plain `Lookup` is used until the
     /// directory answers one with `Unauthorized`, which only one that knows
     /// `LookupAs` does.
@@ -2083,12 +2214,19 @@ impl<P: CryptoProvider> Engine<P> {
     /// [`RestoreOutcome::SessionsDiscarded`] — save a new state then. A
     /// directory that cannot be reached fails the restore; it was needed to
     /// connect anyway. If the directory gives no verdict (the device is not
-    /// registered there, or the possession check fails), the restored store is published and the witness
-    /// runs again afterwards, as a later verdict.
+    /// registered there, or the possession check fails), the restored store
+    /// is published and the witness runs again afterwards, as a later
+    /// verdict.
+    ///
+    /// **The directory must prove "older" (decision 0163).** It counts only
+    /// with this device's own signed record of a higher generation; an older
+    /// verdict without one changes nothing, and a directory that does not
+    /// know the signed witness gives no verdict.
     ///
     /// This form dials without TLS, so the directory's answer is not
-    /// authenticated on the way (it can be hidden or forged) and only the
-    /// counter verdict is local; use
+    /// authenticated on the way: it can be hidden, so a copy of this device
+    /// goes unseen. A forged "older" is ignored like any other without a
+    /// record. Only the counter verdict is local; use
     /// [`connect_with_state_sealed_tls`](Client::connect_with_state_sealed_tls)
     /// where the network is not trusted.
     pub async fn connect_with_state_sealed(
@@ -2129,7 +2267,6 @@ impl<P: CryptoProvider> Engine<P> {
         split.delivery = opened.delivery.clone();
         let mut party =
             P::from_identity(&config.user, config.device, split.identity).map_err(crypto)?;
-        let mut legacy = false;
         let mut directory = dialer.directory(config.directory).await?;
         let verdict = witness_generation(
             &party,
@@ -2138,10 +2275,9 @@ impl<P: CryptoProvider> Engine<P> {
             &mut directory,
             dialer,
             config.directory,
-            &mut legacy,
         )
         .await?;
-        let older = opened.stale || verdict.rolled_back().is_some();
+        let older = opened.stale || verdict.older().is_some();
         if !older {
             restore_prekeys_into(&mut party, &split)?;
         }
@@ -2149,14 +2285,13 @@ impl<P: CryptoProvider> Engine<P> {
         // party holds no store, so this publishes a new one and replaces the
         // directory's pool with it.
         let mut client = Self::connect_on(config, party, dialer, directory).await?;
-        client.legacy_witness = legacy;
         client
             .adopt_restore(older, &verdict, opened.generation, &split)
             .await?;
         // Hold the store for the restored client's life: per-send commits are on
         // from here, so a future rollback is caught at send granularity.
         client.attach_secure_store(store)?;
-        if matches!(verdict, Witnessed::NoVerdict(_)) {
+        if matches!(verdict, Witnessed::NoVerdict(Some(_))) {
             // No verdict before registering: witness again now. An older
             // answer here is handled as a later one (`checkpoint`).
             let _ = client.checkpoint().await;
@@ -2166,7 +2301,7 @@ impl<P: CryptoProvider> Engine<P> {
 
     /// Finish a restore once the verdicts are in: resume the sessions of a
     /// state that is not older, or record the outcome and adopt a generation
-    /// the directory accepts for one that is.
+    /// past the record the directory showed for one that is.
     async fn adopt_restore(
         &mut self,
         older: bool,
@@ -2177,11 +2312,16 @@ impl<P: CryptoProvider> Engine<P> {
         self.handed = split.handed.unwrap_or_default();
         self.undelivered = split.inbox.clone();
         self.delivery = split.delivery.clone();
+        if matches!(verdict, Witnessed::Unproven(_)) {
+            self.unproven_older += 1;
+        }
         if older {
             self.restore = RestoreOutcome::SessionsDiscarded;
+            // Past the generation the record showed, so that this copy and
+            // the one that signed it are told apart from here on (0163).
             self.state_generation = verdict
-                .rolled_back()
-                .map_or(generation, |highest| highest.max(generation));
+                .older()
+                .map_or(generation, |shown| shown.saturating_add(1).max(generation));
         } else {
             self.restore_sessions(split.provider, split.sessions)
                 .await?;
@@ -2284,6 +2424,9 @@ impl<P: CryptoProvider> Engine<P> {
         // that is not available, which is the wrong way round. A provider
         // with no one-time prekeys returns an empty batch and skips the round
         // trip entirely.
+        //
+        // The batch holds only keys never offered before (decision 0161), so
+        // the store has new keys to save whether or not the deposit landed.
         let _ = Self::deposit_prekeys(&mut party, &mut directory, &me).await;
 
         // Authenticate to the relay; it verifies against the directory.
@@ -2312,7 +2455,7 @@ impl<P: CryptoProvider> Engine<P> {
             origin: Origin::Directory,
             republish_pending: false,
             sign_in_required: false,
-            legacy_witness: false,
+            unproven_older: 0,
             legacy_lookup: false,
             delivery: delivery::Delivery::default(),
             unreadable_from: HashSet::new(),
@@ -2323,7 +2466,7 @@ impl<P: CryptoProvider> Engine<P> {
             undecryptable: Vec::new(),
             unconfirmed: Vec::new(),
             state_sink: None,
-            save_due: false,
+            save_due: true,
         })
     }
 
@@ -2500,16 +2643,22 @@ impl<P: CryptoProvider> Engine<P> {
     /// Present this client's persisted-state generation to the directory
     /// (decision 0078), and act on a rollback.
     ///
-    /// The directory advances its per-device anchor and reports whether the
-    /// state is current (`Fresh`) or older than one it has already witnessed
-    /// (`RolledBack`). On a rollback (decision 3b, rule 3) the client discards
+    /// The client sends its signed record of the generation (decision 0163).
+    /// The directory keeps the highest record and answers `Fresh`, or shows
+    /// the higher record it holds. Only a record that verifies under this
+    /// device's own identity key, for its own address and a higher generation,
+    /// counts as a rollback, and `checkpoint` then returns `RolledBack`. An
+    /// older verdict without such a record changes nothing and returns an
+    /// `Error::Protocol`; so does a directory that does not know the signed
+    /// witness. On a rollback (decision 3b, rule 3) the client discards
     /// every session, including those opened since the restore, then drops
-    /// its prekey store, then adopts a generation the directory accepts, and
+    /// its prekey store, then adopts the generation after the record's, and
     /// then republishes: a client from `connect*` registers a new bundle and
     /// one-time pool (if registering or depositing fails, the prekeys stay
     /// dropped and the republish is retried on `send` and `drain`, and on
-    /// `reconnect` and the next `checkpoint`, which return its error); a client from `sign_in*` must be signed in
-    /// again from a newly saved state, and refuses `send`, `drain` and
+    /// `reconnect` and the next `checkpoint`, which return its error); a
+    /// client from `sign_in*` must be signed in again from a newly saved
+    /// state, and refuses `send`, `drain` and
     /// `receive` with `Error::Directory(DirResponse::RolledBack)` until then.
     /// Messages decrypted before the verdict stay delivered.
     ///
@@ -2519,15 +2668,14 @@ impl<P: CryptoProvider> Engine<P> {
     /// defends only against a legitimate backup restore or a naive whole-file
     /// replay, and it exposes the anchor-poisoning DoS. The sealed
     /// restores witness by themselves. Each call dials a new directory
-    /// connection and keeps it. Returns the directory's verdict; a network
-    /// error is surfaced, the rollback is not an error.
+    /// connection and keeps it. Returns the verdict; a network error is
+    /// surfaced, the rollback is not an error.
     pub async fn checkpoint(&mut self) -> Result<DirResponse> {
         let mut directory = self
             .endpoints
             .dialer
             .directory(self.endpoints.directory)
             .await?;
-        let mut legacy = self.legacy_witness;
         let verdict = witness_generation(
             &self.party,
             &self.me,
@@ -2535,11 +2683,8 @@ impl<P: CryptoProvider> Engine<P> {
             &mut directory,
             &self.endpoints.dialer,
             self.endpoints.directory,
-            &mut legacy,
         )
-        .await;
-        self.legacy_witness = legacy;
-        let verdict = verdict?;
+        .await?;
         self.directory = directory;
         match verdict {
             Witnessed::Fresh => {
@@ -2547,12 +2692,31 @@ impl<P: CryptoProvider> Engine<P> {
                 self.republish().await?;
                 Ok(DirResponse::Fresh)
             }
-            Witnessed::RolledBack { highest } => {
-                self.recover_after_rollback(highest).await;
+            Witnessed::Older { generation } => {
+                self.recover_after_rollback(generation.saturating_add(1))
+                    .await;
                 Ok(DirResponse::RolledBack)
             }
-            Witnessed::NoVerdict(response) => Ok(response),
+            Witnessed::Unproven(_) => {
+                self.unproven_older += 1;
+                Err(Error::Protocol(
+                    "an older verdict without a valid record was ignored",
+                ))
+            }
+            Witnessed::NoVerdict(Some(response)) => Ok(response),
+            Witnessed::NoVerdict(None) => Err(Error::Protocol(
+                "the directory does not witness signed generations",
+            )),
         }
+    }
+
+    /// How many times the directory said this device's state was older
+    /// without a record that proves it (decision 0163). Such a claim changes
+    /// nothing, and this count is all that is kept of it: for diagnostics and
+    /// tests, not for the user.
+    #[doc(hidden)]
+    pub fn unproven_older_verdicts(&self) -> u32 {
+        self.unproven_older
     }
 
     /// Decision 0078, 3b rule 3, in its order: sessions, then prekeys, then
@@ -2575,7 +2739,8 @@ impl<P: CryptoProvider> Engine<P> {
 
     /// Register a bundle from the new prekey store, which empties the
     /// directory's pool, then deposit one-time bundles from that store. A
-    /// no-op unless a later rollback verdict left this pending.
+    /// no-op unless a later rollback verdict or a last-resort rotation left
+    /// this pending.
     async fn republish(&mut self) -> Result<()> {
         if !self.republish_pending {
             return Ok(());
@@ -2595,8 +2760,12 @@ impl<P: CryptoProvider> Engine<P> {
         }
         // Until the pool holds a batch from the new store the multi-use bundle
         // is served; a failed deposit keeps this pending, and the retry
-        // registers again (which empties the pool) and deposits again.
-        if !Self::deposit_prekeys(&mut self.party, &mut self.directory, &self.me).await {
+        // registers again (which empties the pool) and deposits again. The
+        // retry offers new keys only (decision 0161): the directory may have
+        // applied the failed deposit and handed some of it out.
+        let deposited = Self::deposit_prekeys(&mut self.party, &mut self.directory, &self.me).await;
+        self.save_due = true;
+        if !deposited {
             return Err(Error::Protocol("the one-time prekeys were not deposited"));
         }
         self.republish_pending = false;
@@ -2890,10 +3059,13 @@ impl<P: CryptoProvider> Engine<P> {
     /// straight back. Whether the bytes are a bundle at all is the provider's
     /// question, and it answers it in `establish_session`.
     async fn fetch_bundle(&mut self, to: &DeviceAddr) -> Result<Vec<u8>> {
-        let DirResponse::Found { bundle, .. } = self.lookup_peer(to).await? else {
-            return Err(Error::Relay(RelayRefusal::UnknownRecipient));
-        };
-        Ok(bundle)
+        match self.lookup_peer(to).await? {
+            DirResponse::Found { bundle, .. } => Ok(bundle),
+            // Too many lookups (decision 0160): transient, and not a statement
+            // that the recipient is unknown.
+            DirResponse::RateLimited => Err(Error::Directory(DirResponse::RateLimited)),
+            _ => Err(Error::Relay(RelayRefusal::UnknownRecipient)),
+        }
     }
 
     /// Encrypt and send `message` to `to`, opening a session (via a
@@ -3078,7 +3250,8 @@ impl<P: CryptoProvider> Engine<P> {
     /// message and returning each with its sender. The batch is acknowledged
     /// to the relay with the next call, not this one (decision 0151): store
     /// the messages and save the state before calling again. An app that dies
-    /// first, restored from its last save, is handed the batch again. Because the relay attributes messages, this works even for a
+    /// first, restored from its last save, is handed the batch again.
+    /// Because the relay attributes messages, this works even for a
     /// first-contact message from a peer this client has never talked to.
     ///
     /// The relay is polled *before* waiting, so everything queued while this
@@ -3248,14 +3421,19 @@ impl<P: CryptoProvider> Engine<P> {
             sink.save(&state).map_err(Error::StateSink)?;
             self.saved();
         }
-        match self.poll_batch().await {
-            Ok(batch) => Ok(batch),
+        let batch = match self.poll_batch().await {
+            Ok(batch) => batch,
             Err(Error::Io(_)) => {
                 self.reconnect_with_patience().await?;
-                self.poll_batch().await
+                self.poll_batch().await?
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        // A last-resort key this poll rotated is published now rather than
+        // with the next call (decision 0160). Best-effort, like the republish
+        // above: it stays pending and is retried.
+        let _ = self.republish().await;
+        Ok(batch)
     }
 
     /// One poll: acknowledge the batch the caller was last handed, fetch
@@ -3419,6 +3597,15 @@ impl<P: CryptoProvider> Engine<P> {
                     self.delivery.saw(cid, None);
                 }
             }
+        }
+
+        // A last-resort key near the end of its handshake budget is replaced
+        // here, or first contacts would be refused once it ran out; the new
+        // key goes into the next save and is published by the next republish
+        // (decision 0160).
+        if self.party.rotate_spent_last_resort(&mut rng) {
+            self.save_due = true;
+            self.republish_pending = true;
         }
 
         // The receiving ratchet advanced for each decrypted message. The
@@ -3777,7 +3964,6 @@ impl<P: CryptoProvider> Engine<P> {
         let mut party =
             P::from_identity(&config.identifier, config.device, split.identity).map_err(crypto)?;
         let token = Self::account_token(config, dialer).await?;
-        let mut legacy = false;
         let mut directory = dialer.directory(config.directory).await?;
         let mut verdict = match &opened.bound {
             Some(bound) => {
@@ -3788,20 +3974,19 @@ impl<P: CryptoProvider> Engine<P> {
                     &mut directory,
                     dialer,
                     config.directory,
-                    &mut legacy,
                 )
                 .await?
             }
-            None => Witnessed::NoVerdict(DirResponse::Unregistered),
+            None => Witnessed::NoVerdict(Some(DirResponse::Unregistered)),
         };
-        let mut older = opened.stale || verdict.rolled_back().is_some();
+        let mut older = opened.stale || verdict.older().is_some();
         if !older {
             restore_prekeys_into(&mut party, &split)?;
         }
         let mut me = Self::provision(config, &mut party, dialer, &token).await?;
-        if matches!(verdict, Witnessed::NoVerdict(_)) {
-            // A new connection, so the witness is its first request (the
-            // fallback's trigger, decision 0078 3b rule 4).
+        if matches!(verdict, Witnessed::NoVerdict(Some(_))) {
+            // A new connection, so the witness is its first request (a
+            // directory that predates it closes the connection on it).
             directory = dialer.directory(config.directory).await?;
             let late = witness_generation(
                 &party,
@@ -3810,10 +3995,9 @@ impl<P: CryptoProvider> Engine<P> {
                 &mut directory,
                 dialer,
                 config.directory,
-                &mut legacy,
             )
             .await?;
-            if late.rolled_back().is_some() && !older {
+            if late.older().is_some() && !older {
                 // The restored store was provisioned before the answer came:
                 // drop it and provision a new one with the same token. Nothing
                 // has been decrypted yet.
@@ -3825,7 +4009,6 @@ impl<P: CryptoProvider> Engine<P> {
         }
         opened.expect_address(&me)?;
         let mut client = Self::account_client(config, party, dialer, directory, me).await?;
-        client.legacy_witness = legacy;
         client
             .adopt_restore(older, &verdict, opened.generation, &split)
             .await?;
@@ -3931,7 +4114,7 @@ impl<P: CryptoProvider> Engine<P> {
             origin: Origin::Account,
             republish_pending: false,
             sign_in_required: false,
-            legacy_witness: false,
+            unproven_older: 0,
             legacy_lookup: false,
             delivery: delivery::Delivery::default(),
             unreadable_from: HashSet::new(),

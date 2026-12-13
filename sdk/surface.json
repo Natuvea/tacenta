@@ -204,7 +204,7 @@
       },
       {
         "name": "RateLimited",
-        "about": "The server asked for a slower pace: too many failed sign-ins, or the recipient's queue is full. Back off and retry.",
+        "about": "The server asked for a slower pace: too many failed sign-ins, too many directory lookups, or the recipient's queue is full. Back off and retry.",
         "rust": "ErrorKind::RateLimited",
         "typescript": "\"rateLimited\"",
         "swift": "ClientError.RateLimited",

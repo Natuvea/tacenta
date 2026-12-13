@@ -85,7 +85,9 @@ pub enum DirRequest {
         recovery_sig: Vec<u8>,
     },
     /// Present `device`'s current persisted-state `generation` for the directory
-    /// to witness (decision 0078). `signature` proves possession over the
+    /// to witness (decision 0078). Answered for clients released before
+    /// decision 0163; later clients send
+    /// [`WitnessRecord`](DirRequest::WitnessRecord). `signature` proves possession over the
     /// challenge; unlike `Register`, no identity is submitted — the server
     /// verifies against the key already bound, so a caller cannot witness under
     /// a key it does not own.
@@ -104,6 +106,19 @@ pub enum DirRequest {
         device: DeviceAddr,
         generation: u64,
         signature: Vec<u8>,
+    },
+    /// Present `generation` with `record`, the device's signature over its
+    /// generation record (decision 0163), answered with
+    /// [`Fresh`](DirResponse::Fresh) or [`Older`](DirResponse::Older).
+    /// `signature` proves possession over the challenge as for `Witness`. The
+    /// directory keeps the record of the highest generation and must show it
+    /// to say "older". A directory that predates it closes the connection
+    /// without answering, and the client then has no verdict from it.
+    WitnessRecord {
+        device: DeviceAddr,
+        generation: u64,
+        signature: Vec<u8>,
+        record: Vec<u8>,
     },
 }
 
@@ -148,6 +163,10 @@ pub enum DirResponse {
     /// This means the caller may never bind this shape of handle over the
     /// unauthenticated directory path however unclaimed it is, and a developer
     /// who confuses the two will go looking for a phantom existing binding.
+    ///
+    /// The one registration of such a handle that is answered otherwise is a
+    /// refresh by the device already bound to it, proven with the bound key
+    /// (decision 0160); it answers `Refreshed`.
     ReservedHandle,
     /// A witnessed generation is at or ahead of the highest the directory has
     /// seen: the presented state is current (decision 0078).
@@ -165,6 +184,10 @@ pub enum DirResponse {
     /// registrations per source. Only new bindings are limited — a re-confirm of a
     /// handle the source already holds is never refused this way. Checked after
     /// possession, so it leaks nothing to a caller who cannot prove the key.
+    ///
+    /// Also the answer to a `Lookup` or `LookupAs` from a caller that has made
+    /// too many lookups this hour (decision 0160): given before the lookup, so
+    /// it is the same whether the device exists or not.
     RateLimited,
     /// A **new** raw-handle registration was refused because the deployment runs
     /// `AccountsOnly`: unauthenticated self-registration is closed, and handles are
@@ -180,6 +203,12 @@ pub enum DirResponse {
     /// generation is below the highest seen (`rolled_back`, the same verdict as
     /// `RolledBack`), and the highest generation now recorded for the device.
     Witnessed { rolled_back: bool, highest: u64 },
+    /// The answer to [`DirRequest::WitnessRecord`] for a generation below the
+    /// highest the device has signed for: that `generation` and the device's
+    /// `record` of it (decision 0163). The client accepts it only if the
+    /// record verifies under its own identity key, for its own address, at a
+    /// generation above the one it presented; otherwise it is ignored.
+    Older { generation: u64, record: Vec<u8> },
 }
 
 impl From<Registration> for DirResponse {
@@ -228,6 +257,18 @@ impl From<crate::Witness> for DirResponse {
             crate::Witness::Fresh => DirResponse::Fresh,
             crate::Witness::RolledBack => DirResponse::RolledBack,
             crate::Witness::Unregistered => DirResponse::Unregistered,
+        }
+    }
+}
+
+impl From<crate::Recorded> for DirResponse {
+    fn from(outcome: crate::Recorded) -> DirResponse {
+        match outcome {
+            crate::Recorded::Fresh => DirResponse::Fresh,
+            crate::Recorded::Older { generation, record } => {
+                DirResponse::Older { generation, record }
+            }
+            crate::Recorded::Unregistered => DirResponse::Unregistered,
         }
     }
 }
@@ -284,7 +325,7 @@ pub(crate) fn take_addr(bytes: &[u8]) -> Option<(DeviceAddr, &[u8])> {
 }
 
 /// Encode a request. Tags: 1 = Register, 2 = Lookup, 3 = Rotate, ...,
-/// 8 = WitnessAnchor, 9 = LookupAs.
+/// 8 = WitnessAnchor, 9 = LookupAs, 10 = WitnessRecord.
 pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
     let mut out = Vec::new();
     match request {
@@ -389,6 +430,18 @@ pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
             put_addr(&mut out, device);
             out.extend_from_slice(&generation.to_be_bytes());
             put_bytes(&mut out, signature);
+        }
+        DirRequest::WitnessRecord {
+            device,
+            generation,
+            signature,
+            record,
+        } => {
+            out.push(10);
+            put_addr(&mut out, device);
+            out.extend_from_slice(&generation.to_be_bytes());
+            put_bytes(&mut out, signature);
+            put_bytes(&mut out, record);
         }
     }
     out
@@ -506,6 +559,19 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
                 signature: signature.to_vec(),
             })
         }
+        10 => {
+            let (device, rest) = take_addr(rest)?;
+            let (gen_bytes, rest) = rest.split_at_checked(8)?;
+            let generation = u64::from_be_bytes(gen_bytes.try_into().ok()?);
+            let (signature, rest) = take_bytes(rest)?;
+            let (record, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::WitnessRecord {
+                device,
+                generation,
+                signature: signature.to_vec(),
+                record: record.to_vec(),
+            })
+        }
         _ => None,
     }
 }
@@ -513,7 +579,7 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
 /// Encode a response. Tags: 1 = Registered, 2 = Refreshed, 3 = Rejected,
 /// 4 = PossessionFailed, 5 = Found, 6 = NotFound, 7 = Rotated,
 /// 8 = Unauthorized, 9 = Unregistered, 10 = RecoverySet, 11 = NoRecovery,
-/// 12 = Deposited, 13 = DepositRejected.
+/// 12 = Deposited, 13 = DepositRejected, ..., 19 = Witnessed, 20 = Older.
 pub fn encode_dir_response(response: &DirResponse) -> Vec<u8> {
     let mut out = Vec::new();
     match response {
@@ -549,6 +615,11 @@ pub fn encode_dir_response(response: &DirResponse) -> Vec<u8> {
             out.push(19);
             out.push(u8::from(*rolled_back));
             out.extend_from_slice(&highest.to_be_bytes());
+        }
+        DirResponse::Older { generation, record } => {
+            out.push(20);
+            out.extend_from_slice(&generation.to_be_bytes());
+            put_bytes(&mut out, record);
         }
     }
     out
@@ -598,6 +669,15 @@ pub fn decode_dir_response(bytes: &[u8]) -> Option<DirResponse> {
             rest.is_empty().then_some(DirResponse::Witnessed {
                 rolled_back,
                 highest,
+            })
+        }
+        20 => {
+            let (gen_bytes, rest) = rest.split_at_checked(8)?;
+            let generation = u64::from_be_bytes(gen_bytes.try_into().ok()?);
+            let (record, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirResponse::Older {
+                generation,
+                record: record.to_vec(),
             })
         }
         _ => None,
@@ -651,6 +731,12 @@ mod tests {
                 generation: 0x0102_0304_0506_0708,
                 signature: b"sig".to_vec(),
             },
+            DirRequest::WitnessRecord {
+                device: addr(),
+                generation: 0x0102_0304_0506_0708,
+                signature: b"sig".to_vec(),
+                record: b"record".to_vec(),
+            },
         ] {
             assert_eq!(decode_dir_request(&encode_dir_request(&r)), Some(r));
         }
@@ -686,6 +772,14 @@ mod tests {
                 rolled_back: false,
                 highest: 0,
             },
+            DirResponse::Older {
+                generation: 7,
+                record: b"record".to_vec(),
+            },
+            DirResponse::Older {
+                generation: u64::MAX,
+                record: Vec::new(),
+            },
         ] {
             assert_eq!(decode_dir_response(&encode_dir_response(&r)), Some(r));
         }
@@ -701,6 +795,7 @@ mod tests {
         assert_eq!(decode_dir_response(&[1, 0]), None); // trailing junk
         assert_eq!(decode_dir_response(&[19, 2, 0, 0, 0, 0, 0, 0, 0, 0]), None); // bad flag
         assert_eq!(decode_dir_response(&[19, 1, 0, 0]), None); // truncated highest
+        assert_eq!(decode_dir_response(&[20, 0, 0, 0, 0, 0, 0, 0, 1]), None); // no record
     }
 
     #[test]

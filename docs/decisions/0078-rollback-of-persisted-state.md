@@ -317,6 +317,18 @@ provider on no shipping path. Building this before that would repeat the mistake
 
 ## Status
 
+*Amended 2026-12-13 (decision 0163):* verdict (b) must be proved. The
+directory keeps each device's signed record of its highest generation and
+shows it with an older answer; the client acts only on its own record for a
+higher generation, and ignores an older answer without one. Rule 4's
+`WitnessAnchor`, the fallback to `Witness` and the doubling probe are no
+longer used by the client (the directory still answers them for older
+clients), and after a proved verdict the client adopts the record's
+generation plus one. The bullet in "What 3b does not do" on verdict (b) now
+reads: the directory, or anyone on a connection without TLS, can hide a
+restore only it would have reported as older, but can no longer make a
+current state be treated as older.
+
 *Amended 2026-09-04:* the Android sample store in
 `bindings/android/README.md` keeps the counter in
 `EncryptedSharedPreferences`, app-private storage in the same class as the

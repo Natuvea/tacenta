@@ -37,6 +37,9 @@ impl Possession for NamePossession {
     fn verify(&self, identity: &[u8], _challenge: &[u8], signature: &[u8]) -> bool {
         signature == identity
     }
+    fn verify_record(&self, identity: &[u8], _: &DeviceAddr, _: u64, record: &[u8]) -> bool {
+        record == identity
+    }
 }
 
 /// A fresh self-signed certificate for `localhost`: (cert DER, PKCS#8 key DER).
