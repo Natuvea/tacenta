@@ -15,14 +15,20 @@
 #   - is not marked `continue-on-error`, and is not switched off by an `if:`
 #     that is the literal false, and
 #   - sits in a job that is not `continue-on-error` and not switched off.
-# A gate that CI cannot run is listed in EXCUSED below, with the reason. An
-# excuse for a script that does not exist, or for one a workflow does run, is
-# also a failure, so the list cannot go stale.
+# A gate that no workflow here runs is listed in tooling/gates-excused.txt, one
+# per line: the script's path, then the reason. An excuse for a script that
+# does not exist, or for one a workflow does run, is also a failure, so the
+# list cannot go stale; so are an excuse with no reason, a script listed twice,
+# and a missing list.
+#
+# The list is a file of its own because the private repository and the public
+# one run different workflows from the same scripts. The public snapshot
+# replaces the list along with the workflow (tooling/public-snapshot/overlay/).
 #
 # What this does not establish: that the step runs on the events that matter,
 # that its result decides anything, or that the script does what its name says.
 # It checks that the step exists. It cannot defend against a change that
-# removes the step and edits the list here in the same commit.
+# removes the step and adds an excuse in the same commit.
 #
 # Fails closed: without python3 and PyYAML it fails, where check-workflows.sh
 # skips, because a skipped check here would pass the very case it exists for.
@@ -50,15 +56,39 @@ except ImportError:
 
 ROOT = sys.argv[1]
 
-# script (relative to the repository root) -> why no public workflow runs it.
-EXCUSED = {
-    "tooling/check-docs-match.sh":
-        "resolves citations across this tree and a tacenta-core checkout beside "
-        "it; the pre-push hook and the release pipeline run it",
-    "tooling/check-surface-bindings.sh":
-        "reads the Swift and Kotlin the UniFFI generator writes, which only the "
-        "release pipeline builds",
-}
+EXCUSES = "tooling/gates-excused.txt"
+
+
+def excused():
+    """script (relative to the repository root) -> why no workflow runs it."""
+    try:
+        with open(os.path.join(ROOT, EXCUSES), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        print("check-gates-wired: cannot read %s: %s" % (EXCUSES, error),
+              file=sys.stderr)
+        sys.exit(1)
+    found = {}
+    bad = []
+    for number, text in enumerate(lines, 1):
+        text = text.strip()
+        if not text or text.startswith("#"):
+            continue
+        parts = text.split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            bad.append("%s:%d excuses %s without a reason" % (EXCUSES, number, parts[0]))
+        elif parts[0] in found:
+            bad.append("%s:%d excuses %s a second time" % (EXCUSES, number, parts[0]))
+        else:
+            found[parts[0]] = parts[1].strip()
+    if bad:
+        for problem in bad:
+            print("check-gates-wired: " + problem, file=sys.stderr)
+        sys.exit(1)
+    return found
+
+
+EXCUSED = excused()
 
 
 def literal_false(value):
@@ -140,8 +170,8 @@ for script in sorted(present):
                             "the excuse" % (script, EXCUSED[script]))
     elif not wired:
         problems.append("%s is not run by any workflow step; wire it into "
-                        ".github/workflows/ci.yml, or excuse it in "
-                        "tooling/check-gates-wired.sh with the reason" % script)
+                        ".github/workflows/ci.yml, or excuse it in %s with "
+                        "the reason" % (script, EXCUSES))
 for script in sorted(EXCUSED):
     if script not in present:
         problems.append("%s is excused but is not a gate script in the tree; "
@@ -155,5 +185,5 @@ if problems:
 excused = sorted(EXCUSED)
 print("check-gates-wired: %d gate script(s), each run by a workflow step%s"
       % (len(present) - len(excused),
-         "; not run by a public workflow: " + ", ".join(excused) if excused else ""))
+         "; excused in " + EXCUSES + ": " + ", ".join(excused) if excused else ""))
 PY

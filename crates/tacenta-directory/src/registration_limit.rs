@@ -1,4 +1,4 @@
-//! A per-source sliding-window throttle on new handle registrations (
+//! A per-source sliding-window throttle on new handle registrations (RA-1,
 //! decision 0079).
 //!
 //! On an open self-service deployment, registering a recipient handle is what
@@ -16,7 +16,7 @@
 //! is capped, evicting the oldest last-seen first so a live flood is shed around
 //! an actively-throttled caller.
 //!
-//! **The limit, see decision 0079:** per-source throttling is defeated by an attacker with
+//! **The residual (0079):** per-source throttling is defeated by an attacker with
 //! many source addresses. It makes mass registration cost "one source per N per
 //! hour," not impossible. A hard bound on the handle count needs a stronger gate
 //! (invite / account-gated registration), deferred to a deployment that requires
@@ -120,14 +120,14 @@ mod tests {
     fn blocks_after_the_ceiling_and_recovers_after_the_window() {
         let mut rl = RegistrationLimiter::with_max(3);
         for _ in 0..3 {
-            assert!(!rl.over_limit_at("192.0.2.4", 1000));
+            assert!(!rl.over_limit_at("1.2.3.4", 1000));
         }
         // The fourth new registration from the same source is refused.
-        assert!(rl.over_limit_at("192.0.2.4", 1000));
+        assert!(rl.over_limit_at("1.2.3.4", 1000));
         // A different source is independent.
-        assert!(!rl.over_limit_at("192.0.2.8", 1000));
+        assert!(!rl.over_limit_at("5.6.7.8", 1000));
         // Once the window passes, the first source is allowed again.
-        assert!(!rl.over_limit_at("192.0.2.4", 1000 + WINDOW_SECS + 1));
+        assert!(!rl.over_limit_at("1.2.3.4", 1000 + WINDOW_SECS + 1));
     }
 
     /// A refused attempt is not recorded, so a blocked source does not keep
@@ -136,10 +136,10 @@ mod tests {
     #[test]
     fn a_refused_attempt_does_not_extend_the_block() {
         let mut rl = RegistrationLimiter::with_max(1);
-        assert!(!rl.over_limit_at("192.0.2.4", 1000)); // accepted at 1000
-        assert!(rl.over_limit_at("192.0.2.4", 1500)); // refused, not recorded
+        assert!(!rl.over_limit_at("1.2.3.4", 1000)); // accepted at 1000
+        assert!(rl.over_limit_at("1.2.3.4", 1500)); // refused, not recorded
         // One window after the accepted one (not the refused one), it recovers.
-        assert!(!rl.over_limit_at("192.0.2.4", 1000 + WINDOW_SECS + 1));
+        assert!(!rl.over_limit_at("1.2.3.4", 1000 + WINDOW_SECS + 1));
     }
 
     /// The key is a client address; a varying-key flood must not grow the map

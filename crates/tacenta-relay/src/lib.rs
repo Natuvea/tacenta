@@ -14,7 +14,7 @@
 //! modeling a transport that carries a server-visible recipient and
 //! sender alongside the server-blind ciphertext. The recipient needs the
 //! sender to attribute and decrypt a message (decision record 0027).
-//! In-memory at runtime; `snapshot`/`restore` let a server persist it.
+//! In-memory today; a persistent store is later work.
 
 mod protocol;
 
@@ -51,12 +51,19 @@ impl StoredMessage {
 }
 
 /// A device's routing address: which user, which of their devices. This
-/// is the relay's own routing key — deliberately not the crypto layer's
-/// address type, since the relay knows nothing of the crypto layer.
+/// is the relay's own routing key — deliberately not libsignal's
+/// `ProtocolAddress`, since the relay knows nothing of the crypto layer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceAddr {
     pub user: String,
     pub device: u32,
+}
+
+/// `user/device`, as addresses are written everywhere else.
+impl std::fmt::Display for DeviceAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.user, self.device)
+    }
 }
 
 impl DeviceAddr {
@@ -83,7 +90,8 @@ pub const MAX_PENDING: usize = 1 << 16;
 /// refused **permanently** ([`Enqueued::TooLarge`]) rather than queued: it would
 /// never fit a sane queue, so a retry cannot help.
 ///
-/// This is the per-envelope half of the byte budget. It sits below the transport's `MAX_FRAME_LEN` (16 MiB), which
+/// This is the per-envelope half of the byte budget the external review asked
+/// for. It sits below the transport's `MAX_FRAME_LEN` (16 MiB), which
 /// bounds one wire frame; this bounds one *stored* message, the finer limit. A
 /// baseline value — the exact ceiling is a deployment tuning, and a product that
 /// carries inline media rather than out-of-band blobs would raise it with a
@@ -94,9 +102,9 @@ pub const MAX_ENVELOPE_BYTES: usize = 1 << 20;
 /// `Send` to it is refused as backpressure ([`Enqueued::QueueFull`]).
 ///
 /// [`MAX_PENDING`] bounds the *count* of undelivered messages; it says nothing
-/// about their size, so a count cap alone would leave worst-case retained
-/// bytes at `MAX_PENDING × MAX_ENVELOPE_BYTES` — far too high for a public
-/// listener. Whichever limit a queue reaches first — the count or
+/// about their size, so a count cap alone left worst-case retained bytes at
+/// `MAX_PENDING × MAX_ENVELOPE_BYTES` — far too high for a public listener
+/// Whichever limit a queue reaches first — the count or
 /// this byte budget — refuses further sends. Like `MAX_PENDING` it bounds the
 /// *unacknowledged* backlog, not lifetime traffic, so a draining recipient is
 /// never permanently shut out. A baseline value, tunable per deployment.
@@ -104,7 +112,7 @@ pub const MAX_ENVELOPE_BYTES: usize = 1 << 20;
 /// **Scope: per queue (per device).** A user's devices are additionally bounded
 /// in aggregate by [`MAX_USER_BYTES`], and total server memory across *all* users
 /// by [`MAX_TOTAL_BYTES`] — the layer that closes the cheap-many-handles memory
-/// exhaustion.
+/// exhaustion the reviews flagged (internal review IR-1).
 pub const MAX_QUEUE_BYTES: usize = 64 << 20;
 
 /// The most **unacknowledged bytes across all of one user's device queues**
@@ -112,7 +120,8 @@ pub const MAX_QUEUE_BYTES: usize = 64 << 20;
 /// ([`Enqueued::QueueFull`]).
 ///
 /// [`MAX_QUEUE_BYTES`] bounds a single device's queue; without this, a user with
-/// many registered devices multiplies that. This caps the user's total
+/// many registered devices multiplies that (internal review, IR-1 — the reviewer
+/// asked for a per-user bound as well as per-device). This caps the user's total
 /// regardless of device count. It is at least `MAX_QUEUE_BYTES`, so one device
 /// can still fill its own queue. A baseline value, tunable per deployment. The
 /// aggregate across *distinct* users is bounded above by [`MAX_TOTAL_BYTES`].
@@ -126,9 +135,9 @@ pub const MAX_USER_BYTES: usize = 128 << 20;
 /// The per-device ([`MAX_QUEUE_BYTES`]) and per-user ([`MAX_USER_BYTES`]) budgets
 /// each bound *one* principal's backlog, but neither bounds the number of
 /// principals. On a **public self-service** relay, where registering a fresh user
-/// handle is cheap, worst-case retained memory would otherwise be
-/// `registered users × MAX_USER_BYTES` — unbounded in practice. This is the
-/// node's hard ceiling on total resident
+/// handle is cheap, worst-case retained memory was therefore
+/// `registered users × MAX_USER_BYTES` — unbounded in practice (external review;
+/// internal review IR-1). This is the node's hard ceiling on total resident
 /// undelivered bytes: once it is reached the relay refuses new sends globally
 /// until acked messages drain, so memory is bounded regardless of how many users
 /// exist.
@@ -395,6 +404,21 @@ impl Relay {
             from: from.clone(),
             envelope,
         };
+        // **A resend is not a second message.** A client that loses the
+        // connection before the reply sends the same ciphertext again, and
+        // every encryption produces a new ciphertext, so the same sender and
+        // envelope already waiting for this device is that resend: accepted,
+        // not stored twice. A second copy would reach the recipient as a
+        // message that will not decrypt, and be reported as a loss
+        // (decision 0152). Checked before the budgets, so a resend is
+        // accepted even when the queue has filled since.
+        if self
+            .queues
+            .get(to)
+            .is_some_and(|queue| queue.pending().contains(&message))
+        {
+            return Enqueued::Ok;
+        }
         let size = message.byte_len();
         // Per-envelope cap first (permanent, and it must win over the transient
         // budgets so a too-large message is never mistaken for backpressure).
@@ -402,11 +426,11 @@ impl Relay {
             return Enqueued::TooLarge;
         }
         // Global node ceiling, across every user — the coarsest safety limit, so
-        // it is checked before the per-principal budgets.
+        // it is checked before the per-principal budgets (IR-1 / external review).
         if self.total_bytes.saturating_add(size as u64) > self.max_total_bytes {
             return Enqueued::QueueFull;
         }
-        // Per-user aggregate budget, across the user's devices.
+        // Per-user aggregate budget, across the user's devices (IR-1).
         let user_total = self.user_bytes.get(&to.user).copied().unwrap_or(0);
         if user_total.saturating_add(size) > MAX_USER_BYTES {
             return Enqueued::QueueFull;
@@ -510,6 +534,35 @@ mod tests {
         assert!(!relay.ack(&bob1, 9));
         assert!(!relay.ack(&DeviceAddr::new("+nobody", 9), 1));
     }
+
+    /// **A resend is stored once.** The same sender's identical envelope,
+    /// still waiting for the device, is accepted and not queued again; the
+    /// same envelope from another sender, to another device, or after the
+    /// first was acknowledged is a message of its own.
+    #[test]
+    fn a_resend_still_waiting_is_stored_once() {
+        let mut relay = Relay::new();
+        let alice = DeviceAddr::new("alice", 1);
+        let carol = DeviceAddr::new("carol", 1);
+        let bob = DeviceAddr::new("bob", 1);
+        let bob2 = DeviceAddr::new("bob", 2);
+        assert_eq!(relay.enqueue(&bob, &alice, env(1)), Enqueued::Ok);
+        assert_eq!(relay.enqueue(&bob, &alice, env(1)), Enqueued::Ok);
+        assert_eq!(relay.pending(&bob).len(), 1, "the resend is not stored");
+        relay.enqueue(&bob, &alice, env(2));
+        relay.enqueue(&bob, &carol, env(1));
+        relay.enqueue(&bob2, &alice, env(1));
+        assert_eq!(relay.pending(&bob).len(), 3);
+        assert_eq!(relay.pending(&bob2).len(), 1);
+        // The byte accounting counts the message once.
+        let total = relay.total_bytes;
+        relay.enqueue(&bob, &alice, env(2));
+        assert_eq!(relay.total_bytes, total);
+        // Acknowledged, it is gone; the same envelope again is new.
+        assert!(relay.ack(&bob, 3));
+        assert_eq!(relay.enqueue(&bob, &alice, env(1)), Enqueued::Ok);
+        assert_eq!(relay.pending(&bob).len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -517,18 +570,29 @@ mod audit_tests {
     use super::*;
     use tacenta_wire::Kind;
 
+    /// A distinct 64-byte envelope each call, as every real ciphertext is
+    /// (an identical one still waiting is a resend, stored once).
     fn env64() -> Envelope {
+        unique(64)
+    }
+
+    fn unique(len: usize) -> Envelope {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut payload = vec![0u8; len];
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let k = len.min(8);
+        payload[..k].copy_from_slice(&n.to_le_bytes()[..k]);
         Envelope {
             kind: Kind::Dm,
-            payload: vec![0u8; 64],
+            payload,
         }
     }
 
-    /// **Acknowledged messages are freed.** `ack` advances a cursor; without
-    /// compaction the log would only grow, and a device that had acknowledged
-    /// everything would still hold every envelope. Compaction drops the
-    /// delivered prefix, so after a full ack nothing is resident — while the
-    /// absolute cursor is preserved.
+    /// **Acknowledged messages are freed.** This was the reverse assertion until
+    /// 2026-08-14, documenting the backpressure finding: `ack` advanced a cursor and the log only
+    /// grew, so a device that had acknowledged everything still held every
+    /// envelope. Compaction now drops the delivered prefix, so after a full ack
+    /// nothing is resident — while the absolute cursor is preserved.
     #[test]
     fn acknowledged_messages_are_freed_by_compaction() {
         let mut relay = Relay::new();
@@ -608,10 +672,7 @@ mod audit_tests {
     }
 
     fn payload(len: usize) -> Envelope {
-        Envelope {
-            kind: Kind::Dm,
-            payload: vec![0u8; len],
-        }
+        unique(len)
     }
 
     /// **The per-envelope cap is permanent, not backpressure.** A single
@@ -674,7 +735,7 @@ mod audit_tests {
         );
     }
 
-    /// **The per-user budget bounds a user's devices in aggregate.**
+    /// **The per-user budget bounds a user's devices in aggregate (IR-1).**
     /// `MAX_QUEUE_BYTES` bounds one device; without a per-user cap a user with
     /// many devices multiplies it. Filling two of bob's devices to their queue
     /// caps reaches `MAX_USER_BYTES`, so a *third* device — its own queue empty —
@@ -721,7 +782,7 @@ mod audit_tests {
         );
     }
 
-    /// **Invariants: `pending_bytes` equals the true
+    /// **Invariants (internal review, IR-1/IR-3): `pending_bytes` equals the true
     /// sum over each queue's pending tail, and `user_bytes[u]` equals the sum of
     /// that user's queues' `pending_bytes` — after any sequence of operations.**
     /// Both budgets are only as trustworthy as those derived fields, maintained
@@ -781,10 +842,10 @@ mod audit_tests {
         }
     }
 
-    /// **The global ceiling bounds total relay memory across distinct users.**
-    /// Neither the per-device nor the per-user budget bounds the *number* of
-    /// principals, so on a public self-service relay
-    /// `registered users × MAX_USER_BYTES` would be unbounded. Fill
+    /// **The global ceiling bounds total relay memory across distinct users
+    /// (external review; internal review IR-1).** Neither the per-device nor the
+    /// per-user budget bounds the *number* of principals, so on a public
+    /// self-service relay `registered users × MAX_USER_BYTES` was unbounded. Fill
     /// distinct single-device users until a *fresh* one — its own budget empty —
     /// is refused on its very first message: that refusal can only be the global
     /// ceiling. Total memory stays under the ceiling, the admitted user count is a

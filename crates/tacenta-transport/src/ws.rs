@@ -127,6 +127,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 // Pings are answered by the library on the next poll; pongs
                 // and raw frames carry nothing for us.
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Close(Some(frame))))
+                    if u16::from(frame.code) == crate::CLOSE_RATE_LIMITED =>
+                {
+                    return Poll::Ready(Err(crate::rate_limited()));
+                }
                 Some(Ok(Message::Close(_))) | None => self.eof = true,
                 Some(Err(e)) => return Poll::Ready(Err(io_err(e))),
             }
@@ -173,9 +178,18 @@ pub async fn connect(url: &str, tls: &ClientTls) -> io::Result<WsStream<MaybeTls
     } else {
         MaybeTls::Plain(tcp)
     };
-    let (stream, _response) = tokio_tungstenite::client_async(url, io)
-        .await
-        .map_err(io_err)?;
+    let (stream, _response) =
+        tokio_tungstenite::client_async(url, io)
+            .await
+            .map_err(|e| match e {
+                // An older gateway refuses with the HTTP status.
+                tokio_tungstenite::tungstenite::Error::Http(ref r)
+                    if r.status().as_u16() == 429 =>
+                {
+                    crate::rate_limited()
+                }
+                e => io_err(e),
+            })?;
     Ok(WsStream::new(stream))
 }
 
@@ -281,6 +295,57 @@ mod tests {
         let err = read_frame(&mut ws).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
         assert!(read_frame(&mut ws).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_close_code_is_a_rate_limit() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for code in [crate::CLOSE_RATE_LIMITED, 1000] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.close(Some(CloseFrame {
+                    code: code.into(),
+                    reason: "".into(),
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let url = format!("ws://{addr}/");
+        let mut ws = connect(&url, &ClientTls::web_pki()).await.unwrap();
+        let err = read_frame(&mut ws).await.unwrap_err();
+        assert!(crate::is_rate_limited(&err), "{err}");
+        // Any other close is an ordinary end of stream.
+        let mut ws = connect(&url, &ClientTls::web_pki()).await.unwrap();
+        assert!(read_frame(&mut ws).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_older_gateways_http_429_is_a_rate_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for status in ["429 Too Many Requests", "502 Bad Gateway"] {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = tcp.read(&mut buf).await;
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let url = format!("ws://{addr}/");
+        let Err(err) = connect(&url, &ClientTls::web_pki()).await else {
+            panic!("connected")
+        };
+        assert!(crate::is_rate_limited(&err), "{err}");
+        let Err(err) = connect(&url, &ClientTls::web_pki()).await else {
+            panic!("connected")
+        };
+        assert!(!crate::is_rate_limited(&err), "{err}");
     }
 
     #[test]

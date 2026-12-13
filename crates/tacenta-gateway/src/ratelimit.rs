@@ -15,8 +15,8 @@ const MAX_PER_WINDOW: usize = 5;
 /// The most distinct callers the limiter will hold.
 ///
 /// The key comes from a request header, so without a cap an unauthenticated
-/// caller varying it would add a permanent entry per request. Same shape as
-/// the accounts limiter's cap.
+/// caller varying it adds a permanent entry per request. Same defect as the
+/// accounts limiter, same day, same fix: internal audit 2026-08-06.
 const MAX_KEYS: usize = 64 * 1024;
 /// Default window, in seconds (one hour).
 const WINDOW_SECS: u64 = 60 * 60;
@@ -109,13 +109,13 @@ mod tests {
         let mut rl = IpRateLimiter::default();
         // Five allowed at t=1000, the sixth blocked.
         for _ in 0..MAX_PER_WINDOW {
-            assert!(!rl.check_and_record_at("192.0.2.4", 1000));
+            assert!(!rl.check_and_record_at("1.2.3.4", 1000));
         }
-        assert!(rl.check_and_record_at("192.0.2.4", 1000));
+        assert!(rl.check_and_record_at("1.2.3.4", 1000));
         // A different IP is independent.
-        assert!(!rl.check_and_record_at("192.0.2.8", 1000));
+        assert!(!rl.check_and_record_at("5.6.7.8", 1000));
         // Once the window passes, the first IP is allowed again.
-        assert!(!rl.check_and_record_at("192.0.2.4", 1000 + WINDOW_SECS + 1));
+        assert!(!rl.check_and_record_at("1.2.3.4", 1000 + WINDOW_SECS + 1));
     }
 }
 

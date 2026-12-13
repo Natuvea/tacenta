@@ -17,7 +17,8 @@ are identical either way, so the upgrade is contained.
 
 - **WebSocket + TLS now** (tokio-tungstenite, rustls). The right
   production transport, but it front-loads a TLS story (certificates,
-  trust configuration), a heavier dependency, and a handshake — none of which changes what this layer
+  the RP-ID/WebAuthn-style concerns the prototype hit), a heavier
+  dependency, and a handshake — none of which changes what this layer
   *does*: hand complete request frames to `handle_bytes`. Deferring it
   keeps the first networked milestone small and lets the socket layer
   be validated in isolation.

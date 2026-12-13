@@ -5,10 +5,11 @@ edition.workspace = true
 
 # The TypeScript head (decision 0090): the client crate
 # compiled to WebAssembly, with the byte transport supplied from JavaScript
-# (a WebSocket per service) and TLS left to the browser. Nothing of the
+# (a WebSocket per service) and TLS left to Node; decision 0150 limits the
+# head to Node. Nothing of the
 # protocol or the sessions is reimplemented; this crate is the seam between
 # the Rust facade and `@tacenta/sdk`.
-# Not published to a registry (decision 0090), like every crate.
+# Pending the licensing gate (decision 0090), like every crate.
 publish.workspace = true
 license.workspace = true
 
@@ -34,9 +35,12 @@ wasm-bindgen-futures = "0.4"
 # `Shared`, for the one in-flight receive every caller awaits.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 js-sys = "0.3"
+# Wipes the cached wrapping key when a client is dropped, as natively.
+zeroize = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "io-util"] }
-# The random backends behind the crypto need telling they are in a browser:
+# The random backends behind the crypto need telling they run on WebAssembly
+# with a JavaScript host (Node's `crypto.getRandomValues`):
 # the `js` feature for the 0.2 line open-tacenta's curves use, and the
 # `wasm_js` feature for the 0.3 line `rand` uses (enough on its own since
 # getrandom 0.3.4; no `--cfg` is needed).

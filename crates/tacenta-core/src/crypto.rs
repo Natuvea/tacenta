@@ -1,33 +1,37 @@
-//! The cryptographic provider seam.
+//! The cryptographic provider seam, and the choice of provider.
 //!
-//! This module is the seam itself: the `CryptoProvider` trait, the provider
-//! the product ships, and the one function a server needs that is not a
-//! method on a party.
+//! This module used to be a wrapper over `libsignal-protocol` with the seam
+//! bolted alongside. Decision 0075 removed libsignal entirely, so what is left
+//! is the seam itself: the `CryptoProvider` trait, the provider the product
+//! ships, and the one function a server needs that is not a method on a party.
 //!
-//! The cryptography is tacenta-core's, consumed as the pinned `open-tacenta`
-//! dependency. What this repository claims about it is in `docs/claims.md`,
-//! and what it does not claim is in tacenta-core's
-//! `tacenta-proofs/LIMITATIONS.md`.
+//! The cryptography is open-tacenta's. What this repository claims about it is
+//! in `docs/claims.md`, and what it does not claim is in open-tacenta's
+//! `LIMITATIONS.md`; neither is a claim that the primitives are novel.
 
 /// The provider the product ships with.
 ///
-/// **The single place the provider is named.** Every consumer writes
-/// `DefaultProvider` (or is generic over `CryptoProvider`) rather than a
-/// concrete type, so the name lives here and nowhere else.
+/// **The single place the choice is named**, and on 2026-08-04 it changed.
 ///
-/// The provider ratchets post-quantum: `Session` drives the Triple Ratchet
-/// and the braid through a candidate/commit path. The suite in `conformance`
-/// is what makes "the provider meets the seam's contract" a checked statement
-/// rather than a hope.
+/// One condition was set for the swap: do not make it until
+/// open-tacenta ratchets post-quantum, because until then it makes the product
+/// weaker. `Session` now drives the Triple Ratchet and the braid through a
+/// candidate/commit path, so the condition is met.
+///
+/// `Party` stays in the tree as the conformance oracle. The suite in
+/// `conformance` runs against both, which is what makes "the new provider
+/// behaves like the old one" a checked statement rather than a hope, and it is
+/// the reason to keep libsignal here rather than delete it the same day.
 pub type DefaultProvider = open::OpenParty;
 
 /// Verify a challenge signature against a published identity key.
 ///
-/// The one operation a server needs from the provider without holding a
-/// party: it holds identity bytes from the directory and asks whether a
-/// signature over its challenge verifies under them. Routed through
-/// `DefaultProvider`, so it follows the provider rather than pinning one, and
-/// so no server crate has to name a key type of its own.
+/// The seam's own answer to what the server used to reach into libsignal for.
+/// `CryptoProvider::verify_challenge` has always existed and `Party` has
+/// always implemented it; the server duplicated the body instead, which is how
+/// `IdentityKey` ended up in a crate that has no business naming it. Routed
+/// through `DefaultProvider`, so it follows the provider rather than pinning
+/// one.
 pub fn verify_challenge(identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool {
     <DefaultProvider as CryptoProvider>::verify_challenge(identity, challenge, signature)
 }
@@ -36,13 +40,10 @@ pub fn verify_challenge(identity: &[u8], challenge: &[u8], signature: &[u8]) -> 
 /// docs for why this is a concrete type rather than another
 /// `CryptoProvider` implementation.
 pub mod durable_open;
-/// Product adapter for the standalone core's bounded group commitment helpers and
-/// hosted device-inventory statements.
-pub mod groups;
-/// The tacenta-core provider.
+/// The open-tacenta provider: the one the product ships, and the only one.
 pub mod open;
 pub mod provider;
-pub use provider::{Address, CryptoOperation, CryptoProvider, CryptoStateEffect, Failure};
+pub use provider::{Address, CryptoProvider, Failure};
 
 /// The behavioural bar a provider must clear, generic over the provider.
 ///

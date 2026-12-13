@@ -4,11 +4,14 @@
 
 **A change made to satisfy the verification toolchain is a change, and it gets
 reviewed as one.** It does not inherit the assurance of the proof it was made
-for. Where such a change alters control flow, the question to ask is what the
-new shape does on inputs the old one rejected early — because that is the
+for. Where such a change alters control flow, the reviewer's question is what
+the new shape does on inputs the old one rejected early — because that is the
 class of behaviour the proofs are structurally unable to observe.
 
-## The shape of the class
+Written because the first instance has now happened, on 2026-08-04, and it was
+found by a fuzzer rather than by review.
+
+## What happened
 
 `tacenta-erasure`, `tacenta-ratchet`, and `tacenta-spqr` each decode a
 count-prefixed collection. Written the obvious way, each loop returns early when
@@ -23,8 +26,8 @@ for _ in 0..count {
 }
 ```
 
-Aeneas does not accept it: *"Early returns inside of loops are not supported
-yet."* The shape that translates removes the early exit and accumulates a flag:
+Aeneas refused it: *"Early returns inside of loops are not supported yet."* The
+shape that translated instead removes the early exit and accumulates a flag:
 
 ```rust
 for _ in 0..count {
@@ -37,31 +40,35 @@ if !ok { return Err(DecodeError::Malformed); }
 ```
 
 Every iteration stays bounds-checked, so nothing panics, and the accepted inputs
-are identical. **What changes is how long a rejected input takes.** `count` is
-attacker-chosen bytes. An input declaring a count near `u32::MAX` runs the
-loop that many times to reach a conclusion the first iteration could have
-reached. The accept set is unchanged; the cost of the reject set is not.
+are identical. **What changed is how long a rejected input takes.** `count` is
+four attacker-chosen bytes. An eight-byte input declaring 4,230,545,408 chunks
+now runs the loop 4,230,545,408 times to reach a conclusion it could have
+reached on the first iteration.
 
-## Why the proofs do not see it
+The bytes were `00 01 01 fc 27 00 00 08`. libFuzzer produced them within
+seconds of the fuzz targets existing at all, and reported them as a slow unit.
 
-Each instrument looking at such a decoder is looking somewhere else.
+## Why nothing caught it
 
-- **T1 (panic-freedom)** is a statement about what the function *cannot do*,
-  not about what it costs. A function that runs for an hour and returns `Err`
-  satisfies it exactly as well as one that returns immediately. This is not a
-  gap in the proof; it is the proof's scope, and the scope is stated.
-- **T3 (refinement)** says which inputs are accepted and what they decode to,
-  and that answer does not change.
-- **Property tests** generate from a declared shape, and nothing in the shape
-  pushes a length field toward `u32::MAX`; they would not notice the duration
-  if it did.
-- **Review of the diff** is where the class is caught or missed. A commit that
-  records the Aeneas constraint and the workaround, correctly, reads as a
-  translation detail unless the reader treats it as a control-flow change on
-  attacker input. The change is *labelled* as being for the prover, and that
-  label is what makes it read as safe.
+Four things were looking at this code, and each was looking somewhere else.
 
-The last one is why this is a record rather than a code comment.
+- **T1 (panic-freedom) held throughout, and still holds.** It is a statement
+  about what the function *cannot do*, not about what it costs. A function that
+  runs for an hour and returns `Err` satisfies it exactly as well as one that
+  returns immediately. This is not a gap in the proof; it is the proof's scope,
+  and the scope was correctly stated the whole time.
+- **T3 (refinement) held too**, for the same reason: the model says which inputs
+  are accepted and what they decode to, and the answer did not change.
+- **The property tests covered the decoder.** proptest generates from a declared
+  shape, and nothing in the shape pushed a length field toward `u32::MAX`. It
+  would not have noticed the duration if it had.
+- **Review saw the diff.** The commit message recorded the Aeneas constraint and
+  the workaround, correctly, and the reviewer — the same person — read it as a
+  translation detail rather than as a control-flow change on attacker input.
+
+The last one is the interesting failure, and it is why this record exists rather
+than a code comment. The change was *labelled* as being for the prover, and that
+label is what made it read as safe.
 
 ## The general shape
 
@@ -76,43 +83,40 @@ that was lost.** Termination-in-reasonable-time is not what T1 or T3 says, so a
 green proof after such a rewrite is not evidence the rewrite was harmless. It is
 evidence about a different question.
 
-More of these are coming. tacenta-core's upstream findings
-(`tacenta-proofs/upstream/README.md` in that repository) list the constraints
-the translation imposes — no `?` operator, opaque iterator adapters, `get_mut`
-write-back — and each one that forces a rewrite is another instance of this
-class.
+More of these are coming. `docs/aeneas-findings.md` already lists six other
+constraints the translation imposes — no `?` operator, opaque iterator adapters,
+`get_mut` write-back — and each one that forces a rewrite is another instance of
+this class.
 
-## What this requires
+## What this changes
 
 1. **A commit that rewrites code to satisfy Charon or Aeneas says so in its
    message and says what the rewrite costs**, in the same way a commit that
    changes an algorithm's complexity would. "Aeneas rejected the obvious form"
    is the beginning of the justification, not the end of it.
-2. **Coverage-guided fuzzing covers every decoder and state machine.**
-   `tacenta-core/fuzz/` carries the targets, running per push as a regression
-   gate plus nightly as a search. Fuzzing is the instrument for this class
-   because it measures the thing the proofs do not: what an input costs, not
-   only what it yields.
-3. **The upstream findings carry the consequence**, not only the constraint. A
-   findings log that records "Aeneas refuses this shape" without recording "and
-   the shape that replaced it does *this*" teaches the next person the
-   workaround and not the risk.
+2. **Coverage-guided fuzzing covers every decoder and state machine.** Built the
+   same day (`tacenta-core/fuzz/`, five targets, gate 5 of the verified-core gates) and
+   running per push as a regression gate plus nightly as a search. This is the
+   instrument that found the defect and it is the one that will find the next
+   one, because it measures the thing the proofs do not.
+3. **`docs/aeneas-findings.md` F7 carries the consequence**, not only the
+   constraint. A findings log that records "Aeneas refuses this shape" without
+   recording "and the shape that replaced it did *this*" teaches the next person
+   the workaround and not the risk.
 
 ## What this does not change
 
 **Not an argument against the verification.** The proofs are worth what they
-claim and the claim is accurate. Nor is it an argument for fighting the
-translation: the flag-accumulating rewrite is the right response to the
-constraint, and the defence against its cost is a one-line bound, not a
-redesign.
+claim and the claim was accurate. Nor is it an argument for fighting the
+translation: the rewrite was the right response to the constraint, and the fix
+was four one-line bounds checks, not a redesign.
 
 It is an argument against one specific inference — that a change made for the
 prover is a change the prover has checked. It has not, and it cannot.
 
-## The bound, for the record
+## The fix, for the record
 
-Each count-prefixed decoder bounds the count against the buffer before the
-loop:
+Each of the four sites now bounds the count against the buffer before the loop:
 
 ```rust
 if count > bytes.len() / STRIDE {
@@ -120,8 +124,8 @@ if count > bytes.len() / STRIDE {
 }
 ```
 
-This rejects nothing the decoder otherwise accepts — the exact `pos ==
-bytes.len()` check at the end already requires the count to account for the
+This rejects nothing that was previously accepted — the exact `pos ==
+bytes.len()` check at the end already required the count to account for the
 buffer — so it is behaviour-preserving on the accept set and merely prompt on
 the reject set.
 
@@ -131,5 +135,6 @@ would introduce a subtraction inside a T1-proved function, and a new panic site
 in the verified zone is a worse trade than a bound that admits a few impossible
 counts one iteration longer.
 
-Regression tests pin the bound with a maximal declared count, so whoever
-changes these decoders next has the input rather than a description of it.
+Three regression tests pin it, including the original eight bytes by value, so
+whoever changes these decoders next has the input rather than a description of
+it.

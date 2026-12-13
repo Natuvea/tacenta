@@ -2,7 +2,7 @@
 //!
 //! A relay server runs on a TCP socket. Alice and Bob each connect as
 //! clients and exchange a real end-to-end encrypted conversation: the
-//! protocol ciphertext, framed in a tacenta envelope, travels
+//! Signal Protocol ciphertext, framed in a tacenta envelope, travels
 //! over the socket through the request/response protocol to the
 //! cryptographically blind relay, which queues it in the proven
 //! per-device delivery `Session`; the recipient polls, decrypts, and

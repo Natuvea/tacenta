@@ -8,8 +8,10 @@
 //! cryptographic and does not happen here: this crate stays crypto-free,
 //! so the transport verifies possession (via injected crypto) before
 //! applying [`Directory::register`], exactly as it verifies a connection's
-//! identity before dispatching a relay request. Lookups are public — the
-//! material is public key bytes — so they carry no proof.
+//! identity before dispatching a relay request. A lookup of a handle outside
+//! any tenant is public (the material is public key bytes) and carries no
+//! proof; a tenant handle is looked up with `LookupAs`, which proves the
+//! caller, and is answered only within the caller's tenant.
 
 use crate::{Directory, Registration, Rotation};
 use tacenta_relay::DeviceAddr;
@@ -25,8 +27,21 @@ pub enum DirRequest {
         bundle: Vec<u8>,
         signature: Vec<u8>,
     },
-    /// Ask for a device's published identity key and prekey bundle.
+    /// Ask for a device's published identity key and prekey bundle. Public
+    /// only for a handle outside any tenant; a tenant handle (`acme/bob`) is
+    /// answered `Unauthorized`, and needs [`LookupAs`](DirRequest::LookupAs).
     Lookup { device: DeviceAddr },
+    /// [`Lookup`](DirRequest::Lookup) as `caller`, proven by `signature` over
+    /// the connection's challenge with the identity bound to `caller`. Only a
+    /// device in the caller's own tenant is answered; any other is
+    /// `NotFound`, exactly as a device nobody registered, so tenants are
+    /// closed to each other and cannot learn each other's users. A directory
+    /// that predates it closes the connection without answering.
+    LookupAs {
+        device: DeviceAddr,
+        caller: DeviceAddr,
+        signature: Vec<u8>,
+    },
     /// Stock a device's one-time bundle pool (decision 0074).
     ///
     /// Authenticated exactly as `Register` is, by proving possession of the
@@ -75,6 +90,17 @@ pub enum DirRequest {
     /// verifies against the key already bound, so a caller cannot witness under
     /// a key it does not own.
     Witness {
+        device: DeviceAddr,
+        generation: u64,
+        signature: Vec<u8>,
+    },
+    /// [`Witness`](DirRequest::Witness), answered with
+    /// [`Witnessed`](DirResponse::Witnessed): the verdict and the highest
+    /// generation recorded for the device (decision 0078, decision 3b rule 4).
+    /// Authenticated exactly as `Witness` is. A directory that predates it
+    /// closes the connection without answering, which is how a client knows to
+    /// fall back to `Witness`.
+    WitnessAnchor {
         device: DeviceAddr,
         generation: u64,
         signature: Vec<u8>,
@@ -131,7 +157,7 @@ pub enum DirResponse {
     /// discards its sessions (decision 0078, decision 3).
     RolledBack,
     /// A **new** handle registration was refused because this source has made too
-    /// many recently (registration admission control, decision 0079).
+    /// many recently (registration admission control, RA-1, decision 0079).
     ///
     /// **Transient — retry later.** Unlike `Rejected` (the handle belongs to
     /// another key) or `ReservedHandle` (the caller may never bind it), this says
@@ -142,7 +168,7 @@ pub enum DirResponse {
     RateLimited,
     /// A **new** raw-handle registration was refused because the deployment runs
     /// `AccountsOnly`: unauthenticated self-registration is closed, and handles are
-    /// obtained through authenticated account provisioning instead (layer 2,
+    /// obtained through authenticated account provisioning instead (RA-1 layer 2,
     /// decision 0080).
     ///
     /// **Permanent for this path, unlike `RateLimited`.** Retrying the same
@@ -150,6 +176,10 @@ pub enum DirResponse {
     /// through an account. A re-confirm of a handle the caller already holds is
     /// *not* refused this way.
     RegistrationClosed,
+    /// The answer to [`DirRequest::WitnessAnchor`]: whether the presented
+    /// generation is below the highest seen (`rolled_back`, the same verdict as
+    /// `RolledBack`), and the highest generation now recorded for the device.
+    Witnessed { rolled_back: bool, highest: u64 },
 }
 
 impl From<Registration> for DirResponse {
@@ -210,7 +240,8 @@ impl Directory {
     /// path, so it consumes a one-time bundle when one is available; that is
     /// the whole of decision 0074 and the reason a lookup now has an effect.
     /// The directory still holds only public material and still cannot read a
-    /// message, but it has stopped being stateless, amending decision 0018.
+    /// message, but it has stopped being stateless, which decision 0018 said
+    /// it was.
     pub fn lookup(&mut self, device: &DeviceAddr) -> Option<(Vec<u8>, Vec<u8>)> {
         let identity = self.identity(device)?.to_vec();
         let bundle = self.take_bundle(device)?;
@@ -252,7 +283,8 @@ pub(crate) fn take_addr(bytes: &[u8]) -> Option<(DeviceAddr, &[u8])> {
     Some((DeviceAddr { user, device }, rest))
 }
 
-/// Encode a request. Tags: 1 = Register, 2 = Lookup, 3 = Rotate.
+/// Encode a request. Tags: 1 = Register, 2 = Lookup, 3 = Rotate, ...,
+/// 8 = WitnessAnchor, 9 = LookupAs.
 pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
     let mut out = Vec::new();
     match request {
@@ -271,6 +303,16 @@ pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
         DirRequest::Lookup { device } => {
             out.push(2);
             put_addr(&mut out, device);
+        }
+        DirRequest::LookupAs {
+            device,
+            caller,
+            signature,
+        } => {
+            out.push(9);
+            put_addr(&mut out, device);
+            put_addr(&mut out, caller);
+            put_bytes(&mut out, signature);
         }
         DirRequest::Rotate {
             device,
@@ -338,6 +380,16 @@ pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
             out.extend_from_slice(&generation.to_be_bytes());
             put_bytes(&mut out, signature);
         }
+        DirRequest::WitnessAnchor {
+            device,
+            generation,
+            signature,
+        } => {
+            out.push(8);
+            put_addr(&mut out, device);
+            out.extend_from_slice(&generation.to_be_bytes());
+            put_bytes(&mut out, signature);
+        }
     }
     out
 }
@@ -361,6 +413,16 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
         2 => {
             let (device, rest) = take_addr(rest)?;
             rest.is_empty().then_some(DirRequest::Lookup { device })
+        }
+        9 => {
+            let (device, rest) = take_addr(rest)?;
+            let (caller, rest) = take_addr(rest)?;
+            let (signature, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::LookupAs {
+                device,
+                caller,
+                signature: signature.to_vec(),
+            })
         }
         3 => {
             let (device, rest) = take_addr(rest)?;
@@ -433,6 +495,17 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
                 signature: signature.to_vec(),
             })
         }
+        8 => {
+            let (device, rest) = take_addr(rest)?;
+            let (gen_bytes, rest) = rest.split_at_checked(8)?;
+            let generation = u64::from_be_bytes(gen_bytes.try_into().ok()?);
+            let (signature, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::WitnessAnchor {
+                device,
+                generation,
+                signature: signature.to_vec(),
+            })
+        }
         _ => None,
     }
 }
@@ -469,6 +542,14 @@ pub fn encode_dir_response(response: &DirResponse) -> Vec<u8> {
         DirResponse::RolledBack => out.push(16),
         DirResponse::RateLimited => out.push(17),
         DirResponse::RegistrationClosed => out.push(18),
+        DirResponse::Witnessed {
+            rolled_back,
+            highest,
+        } => {
+            out.push(19);
+            out.push(u8::from(*rolled_back));
+            out.extend_from_slice(&highest.to_be_bytes());
+        }
     }
     out
 }
@@ -505,6 +586,20 @@ pub fn decode_dir_response(bytes: &[u8]) -> Option<DirResponse> {
         16 => rest.is_empty().then_some(DirResponse::RolledBack),
         17 => rest.is_empty().then_some(DirResponse::RateLimited),
         18 => rest.is_empty().then_some(DirResponse::RegistrationClosed),
+        19 => {
+            let (&flag, rest) = rest.split_first()?;
+            let rolled_back = match flag {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let (gen_bytes, rest) = rest.split_at_checked(8)?;
+            let highest = u64::from_be_bytes(gen_bytes.try_into().ok()?);
+            rest.is_empty().then_some(DirResponse::Witnessed {
+                rolled_back,
+                highest,
+            })
+        }
         _ => None,
     }
 }
@@ -551,6 +646,11 @@ mod tests {
                 generation: 0x0102_0304_0506_0708,
                 signature: b"sig".to_vec(),
             },
+            DirRequest::WitnessAnchor {
+                device: addr(),
+                generation: 0x0102_0304_0506_0708,
+                signature: b"sig".to_vec(),
+            },
         ] {
             assert_eq!(decode_dir_request(&encode_dir_request(&r)), Some(r));
         }
@@ -578,6 +678,14 @@ mod tests {
             DirResponse::RolledBack,
             DirResponse::RateLimited,
             DirResponse::RegistrationClosed,
+            DirResponse::Witnessed {
+                rolled_back: true,
+                highest: 0x0102_0304_0506_0708,
+            },
+            DirResponse::Witnessed {
+                rolled_back: false,
+                highest: 0,
+            },
         ] {
             assert_eq!(decode_dir_response(&encode_dir_response(&r)), Some(r));
         }
@@ -591,6 +699,8 @@ mod tests {
         assert_eq!(decode_dir_request(&[12]), None); // unknown request tag
         assert_eq!(decode_dir_response(&[12]), None); // unknown response tag
         assert_eq!(decode_dir_response(&[1, 0]), None); // trailing junk
+        assert_eq!(decode_dir_response(&[19, 2, 0, 0, 0, 0, 0, 0, 0, 0]), None); // bad flag
+        assert_eq!(decode_dir_response(&[19, 1, 0, 0]), None); // truncated highest
     }
 
     #[test]

@@ -12,7 +12,13 @@
 //! The server delegates every signature check to an injected [`Possession`]
 //! verifier — the crypto stays out of the transport, just as connection
 //! auth does — then applies the trust rule through the crypto-free
-//! `Directory`. Lookups need no proof; the material is public.
+//! `Directory`. A lookup of a handle outside any tenant needs no proof (the
+//! material is public). `LookupAs` proves the caller and answers a tenant
+//! handle only within the caller's tenant. A plain `Lookup` of a tenant handle
+//! is answered as before unless the server closes it
+//! ([`DirServer::close_anonymous_tenant_lookup`]), which releases from v1.12
+//! and older, whose clients know only `Lookup`, depend on. Messaging between
+//! tenants is refused by the relay either way.
 
 use crate::{read_frame, write_frame};
 use std::sync::{Arc, Mutex};
@@ -44,7 +50,7 @@ pub trait Possession: Send + Sync + 'static {
 }
 
 /// How the unauthenticated directory `Register` path admits *new* raw handles
-/// (registration admission control). Re-confirms of an already-bound handle
+/// (registration admission control, RA-1). Re-confirms of an already-bound handle
 /// are unaffected by either mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RegistrationPolicy {
@@ -69,12 +75,19 @@ pub enum RegistrationPolicy {
 pub struct DirServer<P: Possession> {
     directory: Arc<Mutex<Directory>>,
     possession: P,
-    /// Per-source throttle on *new* handle registrations (layer 1, decision
+    /// Per-source throttle on *new* handle registrations (RA-1 layer 1, decision
     /// 0079). Consulted only for a new binding under [`RegistrationPolicy::Open`],
     /// so a returning client re-confirming its own handle is never throttled.
     reg_limiter: Mutex<RegistrationLimiter>,
-    /// How new raw-handle registration is admitted (layer 2, decision 0080).
+    /// How new raw-handle registration is admitted (RA-1 layer 2, decision 0080).
     registration_policy: RegistrationPolicy,
+    /// When set, the reply to a request that changed the directory waits
+    /// until the change is durable (the directory reports its changes to the
+    /// server's journal itself; see `Directory::record_changes`).
+    journal: std::sync::OnceLock<Arc<dyn crate::journal::Journal>>,
+    /// A plain `Lookup` of a tenant handle is refused (`Unauthorized`), so a
+    /// tenant's users are found only through `LookupAs` from that tenant.
+    closed_tenant_lookup: std::sync::atomic::AtomicBool,
 }
 
 /// Wrap a shared directory and a possession verifier for sharing across
@@ -120,6 +133,8 @@ pub fn dir_server_gated<P: Possession>(
         possession,
         reg_limiter: Mutex::new(RegistrationLimiter::with_max(max_registrations_per_hour)),
         registration_policy,
+        journal: std::sync::OnceLock::new(),
+        closed_tenant_lookup: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -136,15 +151,48 @@ pub fn dir_server_gated<P: Possession>(
 /// session, and must keep being allowed to bind `tenant/user`. It is the
 /// unauthenticated request path that may not.
 ///
-/// Without it, an unauthenticated caller could bind any unclaimed handle
-/// including an account-shaped one; `lookup` would then return their key to
-/// senders, and trust on first use would lock the rightful owner out
+/// Added 2026-08-06. Before it, an unauthenticated caller could bind
+/// any unclaimed handle including an account-shaped one; `lookup` then returned
+/// their key to senders, and trust on first use locked the rightful owner out
 /// permanently, provisioning included.
 fn is_reserved_handle(user: &str) -> bool {
     user.contains('/')
 }
 
 impl<P: Possession> DirServer<P> {
+    /// A device's published material, taking a one-time bundle if its pool
+    /// has one.
+    fn lookup(&self, device: &DeviceAddr) -> DirResponse {
+        match self
+            .directory
+            .lock()
+            .expect("directory mutex poisoned")
+            .lookup(device)
+        {
+            Some((identity, bundle)) => DirResponse::Found {
+                identity: identity.to_vec(),
+                bundle: bundle.to_vec(),
+            },
+            None => DirResponse::NotFound,
+        }
+    }
+
+    /// Hold each reply until the changes it reports are durable in
+    /// `journal`. Set once, before serving; a second call is ignored.
+    pub fn set_journal(&self, journal: Arc<dyn crate::journal::Journal>) {
+        let _ = self.journal.set(journal);
+    }
+
+    /// Refuse a plain `Lookup` of a tenant handle, registered or not, with
+    /// `Unauthorized`, so a tenant's users are found only through `LookupAs`
+    /// from inside that tenant. Clients from releases before `LookupAs` (v1.12
+    /// and older) then cannot find tenant users at all: close it once they are
+    /// no longer in use. Set before serving.
+    pub fn close_anonymous_tenant_lookup(&self) {
+        self.closed_tenant_lookup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Dispatch one request against the connection's `challenge`. A
     /// `Register` proves possession (injected crypto) before the directory
     /// applies trust on first use; a `Lookup` returns public material.
@@ -167,7 +215,7 @@ impl<P: Possession> DirServer<P> {
                     return DirResponse::PossessionFailed;
                 }
                 let mut directory = self.directory.lock().expect("directory mutex poisoned");
-                // Registration admission control . A re-confirm of a handle
+                // Registration admission control (RA-1). A re-confirm of a handle
                 // this caller already holds is never gated — only a *new* binding
                 // is. Both checks are after possession, so a caller who cannot
                 // prove the key learns nothing about the policy or the throttle.
@@ -213,18 +261,39 @@ impl<P: Possession> DirServer<P> {
                     .into()
             }
             DirRequest::Lookup { device } => {
-                match self
-                    .directory
-                    .lock()
-                    .expect("directory mutex poisoned")
-                    .lookup(&device)
+                // Closed (the default): a tenant's handles are answered only to a caller
+                // proven to be in that tenant (`LookupAs`). The same answer for
+                // every tenant handle, registered or not, so it tells nobody who
+                // exists. Open (`TACENTA_DIRECTORY_TENANT_LOOKUP=open`): answered.
+                if crate::tenant_of(&device.user).is_some()
+                    && self
+                        .closed_tenant_lookup
+                        .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    Some((identity, bundle)) => DirResponse::Found {
-                        identity: identity.to_vec(),
-                        bundle: bundle.to_vec(),
-                    },
-                    None => DirResponse::NotFound,
+                    return DirResponse::Unauthorized;
                 }
+                self.lookup(&device)
+            }
+            DirRequest::LookupAs {
+                device,
+                caller,
+                signature,
+            } => {
+                {
+                    let dir = self.directory.lock().expect("directory mutex poisoned");
+                    let Some(current) = dir.identity(&caller).map(<[u8]>::to_vec) else {
+                        return DirResponse::Unregistered;
+                    };
+                    drop(dir);
+                    if !self.possession.verify(&current, challenge, &signature) {
+                        return DirResponse::PossessionFailed;
+                    }
+                }
+                // Another tenant's device is answered as one nobody registered.
+                if !crate::same_tenant(&caller.user, &device.user) {
+                    return DirResponse::NotFound;
+                }
+                self.lookup(&device)
             }
             DirRequest::Rotate {
                 device,
@@ -242,7 +311,7 @@ impl<P: Possession> DirServer<P> {
                 }
                 // Read the current binding, verify the authorization, and
                 // rotate under one lock, so the binding cannot change between
-                // the check and the replacement. The verify is synchronous CPU work;
+                // the check and the swap. The verify is synchronous CPU work;
                 // no lock is held across an await.
                 let mut dir = self.directory.lock().expect("directory mutex poisoned");
                 let Some(current) = dir.identity(&device).map(<[u8]>::to_vec) else {
@@ -315,6 +384,28 @@ impl<P: Possession> DirServer<P> {
                 }
                 dir.witness(&device, generation).into()
             }
+            DirRequest::WitnessAnchor {
+                device,
+                generation,
+                signature,
+            } => {
+                // The same proof and the same lock as `Witness`; the answer
+                // also carries the highest generation (0078, decision 3b).
+                let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                let Some(current) = dir.identity(&device).map(<[u8]>::to_vec) else {
+                    return DirResponse::Unregistered;
+                };
+                if !self.possession.verify(&current, challenge, &signature) {
+                    return DirResponse::PossessionFailed;
+                }
+                match dir.witness_with_highest(&device, generation) {
+                    (tacenta_directory::Witness::Unregistered, _) => DirResponse::Unregistered,
+                    (verdict, highest) => DirResponse::Witnessed {
+                        rolled_back: verdict == tacenta_directory::Witness::RolledBack,
+                        highest,
+                    },
+                }
+            }
         }
     }
 }
@@ -343,7 +434,13 @@ where
         let Some(request) = decode_dir_request(&frame) else {
             return Ok(());
         };
+        // The handling is synchronous, so whatever the directory recorded
+        // while handling it is noted on this thread, with no await between.
+        crate::journal::take_noted();
         let response = server.handle(&challenge, &source, request);
+        if let (Some(seq), Some(journal)) = (crate::journal::take_noted(), server.journal.get()) {
+            journal.durable(seq).await?;
+        }
         write_frame(&mut stream, &encode_dir_response(&response)).await?;
     }
 }
@@ -524,11 +621,49 @@ impl DirConnection {
         self.exchange(&request).await
     }
 
+    /// [`witness`](DirConnection::witness), asking for the highest generation
+    /// too (decision 0078, decision 3b). Returns `Witnessed { .. }`, or
+    /// `Unregistered`/`PossessionFailed`. A directory that does not know this
+    /// request closes the connection without a response, which surfaces here
+    /// as an `UnexpectedEof` error.
+    pub async fn witness_anchor(
+        &mut self,
+        device: &DeviceAddr,
+        generation: u64,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::WitnessAnchor {
+            device: device.clone(),
+            generation,
+            signature,
+        });
+        self.exchange(&request).await
+    }
+
     /// Look up a device's published identity key and prekey bundle.
     /// Returns `Found { .. }` or `NotFound`.
     pub async fn lookup(&mut self, device: &DeviceAddr) -> std::io::Result<DirResponse> {
         let request = encode_dir_request(&DirRequest::Lookup {
             device: device.clone(),
+        });
+        self.exchange(&request).await
+    }
+
+    /// [`lookup`](DirConnection::lookup) as `caller`, which `sign` proves by
+    /// signing the connection challenge with the identity bound to it. Needed
+    /// for a tenant handle; answered only within the caller's tenant.
+    pub async fn lookup_as(
+        &mut self,
+        device: &DeviceAddr,
+        caller: &DeviceAddr,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::LookupAs {
+            device: device.clone(),
+            caller: caller.clone(),
+            signature,
         });
         self.exchange(&request).await
     }
@@ -620,7 +755,7 @@ impl DirConnection {
 
 #[cfg(test)]
 mod ra1_tests {
-    //! Registration admission control (decision 0079): the directory
+    //! Registration admission control (RA-1, decision 0079): the directory
     //! throttles *new* handle registrations per source, never re-confirms, and
     //! checks the throttle only after possession.
     use super::*;
@@ -660,22 +795,22 @@ mod ra1_tests {
         let s = server(2, true);
         let ch = vec![0u8; 16];
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::Registered
         );
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("b")),
+            s.handle(&ch, "1.1.1.1", register("b")),
             DirResponse::Registered
         );
         // Third *new* handle from the same source is over the ceiling.
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("c")),
+            s.handle(&ch, "1.1.1.1", register("c")),
             DirResponse::RateLimited
         );
         // A different source has its own budget; the same handle it refused
         // above registers fine here.
         assert_eq!(
-            s.handle(&ch, "192.0.2.2", register("c")),
+            s.handle(&ch, "2.2.2.2", register("c")),
             DirResponse::Registered
         );
     }
@@ -687,17 +822,17 @@ mod ra1_tests {
         let s = server(1, true);
         let ch = vec![0u8; 16];
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::Registered
         );
         // The source is now at its new-handle ceiling: a new handle is refused.
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("b")),
+            s.handle(&ch, "1.1.1.1", register("b")),
             DirResponse::RateLimited
         );
         // But re-confirming the handle it already holds (same key) still works.
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::Refreshed
         );
     }
@@ -710,18 +845,18 @@ mod ra1_tests {
         let s = server(1, false);
         let ch = vec![0u8; 16];
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::PossessionFailed
         );
         // A second failing attempt is still PossessionFailed, not RateLimited:
         // the ceiling of 1 was not consumed by the rejected attempt.
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::PossessionFailed
         );
     }
 
-    // ---- layer 2: account-gated registration (decision 0080) ----
+    // ---- RA-1 layer 2: account-gated registration (decision 0080) ----
 
     /// Under `AccountsOnly`, a *new* raw-handle self-registration is closed —
     /// nothing is bound — regardless of source or ceiling.
@@ -736,7 +871,7 @@ mod ra1_tests {
         );
         let ch = vec![0u8; 16];
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::RegistrationClosed
         );
         assert!(
@@ -768,7 +903,7 @@ mod ra1_tests {
         let ch = vec![0u8; 16];
         // Same key, new bundle → a refresh of the existing binding, not closed.
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::Refreshed
         );
     }
@@ -786,7 +921,7 @@ mod ra1_tests {
         );
         let ch = vec![0u8; 16];
         assert_eq!(
-            s.handle(&ch, "192.0.2.1", register("a")),
+            s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::PossessionFailed
         );
     }

@@ -107,8 +107,8 @@ fn e2ee_conversation_through_a_blind_relay() {
 
     let mut alice = DefaultProvider::generate("+alice", 1, &mut rng).unwrap();
     let mut bob = DefaultProvider::generate("+bob", 1, &mut rng).unwrap();
-    // The trait method, so the test names the seam's `Address` and not a
-    // provider type.
+    // The trait method: `Party`'s inherent `address()` returns libsignal's
+    // `ProtocolAddress`, and taking it is how tests came to name that type.
     let alice_c = CryptoProvider::address(&alice);
     let bob_c = CryptoProvider::address(&bob);
     // The relay's routing addresses (its own key type — no crypto here).
@@ -124,7 +124,7 @@ fn e2ee_conversation_through_a_blind_relay() {
     ))
     .unwrap();
 
-    // Alice → Bob, twice (a PreKey message then a ratchet message).
+    // Alice → Bob, twice (a PreKey message then a Whisper message).
     send_via_relay(
         &mut relay,
         &mut alice,
@@ -156,7 +156,7 @@ fn e2ee_conversation_through_a_blind_relay() {
     assert_eq!(relay.cursor(&bob_r), 2);
     assert!(relay.pending(&bob_r).is_empty());
 
-    // Bob → Alice (a ratchet-message reply, routed back through the relay).
+    // Bob → Alice (a Whisper reply, routed back through the relay).
     send_via_relay(
         &mut relay,
         &mut bob,

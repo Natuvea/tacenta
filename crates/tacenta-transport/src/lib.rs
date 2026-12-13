@@ -39,7 +39,50 @@ mod accounts;
 mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 mod http;
+pub mod journal;
 mod provisioning;
+
+/// The tenant a handle belongs to: what precedes its first `/` (`acme` for
+/// `acme/alice`), or none for a handle outside any tenant.
+pub fn tenant_of(handle: &str) -> Option<&str> {
+    handle.split_once('/').map(|(tenant, _)| tenant)
+}
+
+/// Whether two handles are in the same tenant, or both outside any. Tenants
+/// are closed to each other: the relay delivers, and the directory answers
+/// lookups, only within one (the accounts service already scoped everything
+/// else to a tenant's key).
+pub fn same_tenant(a: &str, b: &str) -> bool {
+    tenant_of(a) == tenant_of(b)
+}
+
+/// The WebSocket close code a gateway sends when it refuses a connection
+/// for its rate limit: a close code rather than an HTTP 429, because a
+/// JavaScript WebSocket can read a close code and cannot read the status of
+/// a refused upgrade, so every head can report the same thing.
+pub const CLOSE_RATE_LIMITED: u16 = 4429;
+
+/// The refusal the transport reports when the server rate-limited it.
+#[derive(Debug)]
+pub struct RateLimited;
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("rate limited by the server; retry later")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// An I/O error saying the server rate-limited this connection.
+pub fn rate_limited() -> std::io::Error {
+    std::io::Error::other(RateLimited)
+}
+
+/// Whether `e` is the server rate-limiting this connection.
+pub fn is_rate_limited(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<RateLimited>())
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod tls;
 #[cfg(target_arch = "wasm32")]
@@ -110,8 +153,8 @@ const TAG_PUSH: u8 = 1;
 /// **Why 2.** A response is paired with its request only by order. A
 /// `Connection` has one request in flight at a time (`request` takes
 /// `&mut self`), and the response to a request that was abandoned after its
-/// frame was written is taken and discarded before the next frame is written
-/// (0148). A relay that answers each request it reads once therefore never has
+/// frame was written is taken and discarded before the next frame is written.
+/// A relay that answers each request it reads once therefore never has
 /// more than one response on its way to this connection, and the queue never
 /// holds more than one. The bound is one past that, so that this argument is not
 /// all that stands between a conforming relay and a closed connection; the
@@ -168,8 +211,8 @@ pub trait Authenticator: Send + Sync + 'static {
     /// identity registered for `device`. `false` rejects the connection.
     fn verify(&self, device: &DeviceAddr, challenge: &[u8], signature: &[u8]) -> bool;
 
-    /// Whether `device` is a recipient this deployment knows about, so a
-    /// `Send` can be refused before it creates a queue.
+    /// Whether `device` is a recipient this deployment knows about, used to
+    /// refuse a `Send` before it creates a queue.
     ///
     /// **Defaults to `true`, which is the permissive answer, and that is
     /// deliberate.** An implementor with no registration view should not have
@@ -193,6 +236,9 @@ pub struct Server<A: Authenticator> {
     relay: Mutex<Relay>,
     auth: A,
     connected: Mutex<HashMap<DeviceAddr, mpsc::UnboundedSender<()>>>,
+    /// When set, every accepted send and applied acknowledgement is written
+    /// to it, and the reply waits until it is durable.
+    journal: std::sync::OnceLock<Arc<dyn journal::Journal>>,
 }
 
 /// Wrap a relay and an authenticator for sharing across connections.
@@ -201,16 +247,29 @@ pub fn server<A: Authenticator>(relay: Relay, auth: A) -> Arc<Server<A>> {
         relay: Mutex::new(relay),
         auth,
         connected: Mutex::new(HashMap::new()),
+        journal: std::sync::OnceLock::new(),
     })
 }
 
 impl<A: Authenticator> Server<A> {
+    /// Make every change durable in `journal` before replying. Set once,
+    /// before serving; a second call is ignored.
+    pub fn set_journal(&self, journal: Arc<dyn journal::Journal>) {
+        let _ = self.journal.set(journal);
+    }
+
     /// Snapshot the running server's relay state to bytes a caller can
     /// persist (write to disk on a schedule or at shutdown) and later
     /// hand to `Relay::restore` + `server(...)` to come back up with the
     /// queues intact. Takes the relay lock briefly and nothing else.
     pub fn snapshot(&self) -> Vec<u8> {
         self.relay.lock().expect("relay mutex poisoned").snapshot()
+    }
+
+    /// Run `f` with the relay locked: what a snapshot taken at an exact
+    /// journal position needs (no change can be recorded meanwhile).
+    pub fn with_relay<R>(&self, f: impl FnOnce(&Relay) -> R) -> R {
+        f(&self.relay.lock().expect("relay mutex poisoned"))
     }
 }
 
@@ -226,14 +285,15 @@ impl<A: Authenticator> Server<A> {
 /// 16 MiB is a deliberately generous ceiling: every legitimate frame here is a
 /// protocol message — a challenge, an auth frame, a register bundle, a message
 /// envelope — and all sit far below it, while a hostile frame is now bounded to
-/// megabytes rather than gigabytes. This is the baseline budget; the relay
-/// refines it per envelope and per queue. If a legitimate frame ever needs to
-/// exceed this, the limit moves with a reason, it is not removed.
+/// megabytes rather than gigabytes. This is the baseline budget; a per-context
+/// bound (per envelope, per queue) is the refinement the review flags as an open
+/// question. If a legitimate frame ever needs to exceed this, the limit moves
+/// with a reason, it is not removed.
 pub(crate) const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
-/// The limits every accepted server connection is served under. Without
-/// them a client could open thousands of connections, or one and never
-/// speak, and hold the resources open.
+/// The limits every accepted server connection is served under (boundary
+/// review). The listeners had none: a client could open thousands of
+/// connections, or one and never speak, and hold the resources open.
 ///
 /// - `max_connections` caps how many run at once; past it a new connection
 ///   is closed at once rather than queued, so the cost of a flood is bounded.
@@ -547,15 +607,54 @@ where
                 // needs the recipient's published bundle, so a client cannot
                 // even construct a message for an address the directory does
                 // not know.
-                let unknown = recipient
-                    .as_ref()
-                    .is_some_and(|to| !server.auth.knows_recipient(to));
+                //
+                // **Tenants are closed.** A recipient in another tenant is
+                // refused exactly as an unregistered one, before the relay sees
+                // it: a sender learns nothing about who exists there, and
+                // nothing is queued for them.
+                let unknown = recipient.as_ref().is_some_and(|to| {
+                    !same_tenant(&device.user, &to.user) || !server.auth.knows_recipient(to)
+                });
+                let mut recorded = None;
                 let response = if unknown {
                     encode_response(&Response::UnknownRecipient)
                 } else {
                     let mut relay = server.relay.lock().expect("relay mutex poisoned");
-                    encode_response(&relay.handle(device, request))
+                    let response = relay.handle(device, request);
+                    if let Some(journal) = server.journal.get() {
+                        if matches!(
+                            (&recipient, &response),
+                            (Some(_), Response::Ok) | (None, Response::Acked { accepted: true })
+                        ) {
+                            // A change is journaled under the same lock it was
+                            // made under, so the journal's order is the relay's.
+                            recorded = Some(journal.record_relay(device, &frame));
+                        } else if matches!(
+                            &response,
+                            Response::Delivered { messages, .. } if !messages.is_empty()
+                        ) {
+                            // **A poll hands out only what is durable.** A
+                            // message is in the relay from the moment its send
+                            // is handled, before its record is durable. Handed
+                            // out then lost in a crash, it would be decrypted by
+                            // a recipient whose next acknowledgement then
+                            // counts positions the restarted relay fills with
+                            // other messages. So the delivery waits for
+                            // everything recorded so far, which under this
+                            // lock includes every message it carries.
+                            recorded = journal.recorded();
+                        }
+                    }
+                    encode_response(&response)
                 };
+                // **Durable before the reply.** A sender told its message was
+                // accepted, or a recipient told its acknowledgement was
+                // applied, can rely on it across a crash. If the journal
+                // cannot say so, the connection ends without a reply and the
+                // client retries.
+                if let (Some(seq), Some(journal)) = (recorded, server.journal.get()) {
+                    journal.durable(seq).await?;
+                }
                 write_tagged(stream, TAG_RESPONSE, &response).await?;
                 // Only wake a recipient we actually enqueued for.
                 if let Some(recipient) = recipient.filter(|_| !unknown) {
@@ -666,7 +765,7 @@ pub struct Connection {
     /// Requests whose frames were written and whose responses have not been
     /// taken. A request whose future was dropped after its frame went out leaves
     /// one here; the next request drains it first, so it cannot read an older
-    /// request's response (0148).
+    /// request's response.
     outstanding: usize,
     /// A request future was dropped, or its write failed, while its frame was
     /// being written: half a frame may be on the wire, so nothing more is sent.
@@ -850,7 +949,7 @@ impl Connection {
     /// discards it before it writes, so it is never mistaken for the next
     /// call's own. A request dropped while its frame was being written may have
     /// left half a frame on the wire: the connection then refuses every request
-    /// with `BrokenPipe` and the caller reconnects (0148).
+    /// with `BrokenPipe` and the caller reconnects.
     ///
     /// A peer that sends more response frames than requests can account for
     /// ends the connection: this call, and every later one, fails with
@@ -1013,6 +1112,162 @@ mod tests {
         assert_eq!(read_frame(&mut reader).await.unwrap().unwrap(), body);
     }
 
+    /// A journal that records and holds every reply until the test opens it.
+    struct GatedJournal {
+        recorded: std::sync::Mutex<Vec<Vec<u8>>>,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+    impl journal::Journal for GatedJournal {
+        fn record_relay(&self, _device: &DeviceAddr, request: &[u8]) -> u64 {
+            let mut r = self.recorded.lock().unwrap();
+            r.push(request.to_vec());
+            r.len() as u64
+        }
+        fn recorded(&self) -> Option<u64> {
+            let n = self.recorded.lock().unwrap().len() as u64;
+            (n > 0).then_some(n)
+        }
+        fn durable(&self, _seq: u64) -> journal::Durable<'_> {
+            let mut rx = self.open.subscribe();
+            Box::pin(async move {
+                while !*rx.borrow_and_update() {
+                    rx.changed().await.map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// **Durable before the reply.** With a journal, an accepted send and an
+    /// applied acknowledgement are recorded, and neither is answered until
+    /// the journal says the record is durable; a poll changes nothing and is
+    /// neither recorded nor held.
+    #[tokio::test]
+    async fn a_change_is_answered_only_once_the_journal_has_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let journal = Arc::new(GatedJournal {
+            recorded: std::sync::Mutex::new(Vec::new()),
+            open: tokio::sync::watch::channel(false).0,
+        });
+        let hub = server(Relay::new(), NameAuth);
+        hub.set_journal(journal.clone());
+        tokio::spawn(serve(listener, hub));
+
+        let bob = DeviceAddr::new("+bob", 1);
+        let mut conn = Connection::connect_as(addr, &bob, sign_as(&bob))
+            .await
+            .unwrap();
+        let send = encode_request(&Request::Send {
+            to: bob.clone(),
+            envelope: env(0x10),
+        });
+        // Held: the journal has not said it is durable.
+        let held = tokio::time::timeout(Duration::from_millis(500), conn.request(&send)).await;
+        assert!(
+            held.is_err(),
+            "a send was answered before its record was durable"
+        );
+        assert_eq!(
+            journal.recorded.lock().unwrap().as_slice(),
+            std::slice::from_ref(&send)
+        );
+        journal.open.send_replace(true);
+
+        // Open: the next exchanges are answered, the poll unrecorded.
+        let mut conn = Connection::connect_as(addr, &bob, sign_as(&bob))
+            .await
+            .unwrap();
+        let poll = conn
+            .request(&encode_request(&Request::Poll {
+                device: bob.clone(),
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(decode_response(&poll), Some(Response::Delivered { ref messages, .. }) if messages.len() == 1),
+            "the held send was applied"
+        );
+        let ack = encode_request(&Request::Ack {
+            device: bob.clone(),
+            up_to: 1,
+        });
+        assert_eq!(
+            decode_response(&conn.request(&ack).await.unwrap()),
+            Some(Response::Acked { accepted: true })
+        );
+        assert_eq!(journal.recorded.lock().unwrap().as_slice(), [send, ack]);
+    }
+
+    /// **A poll hands out only what is durable.** A send the journal has
+    /// not yet made durable is in the relay's queue, but a poll that would
+    /// deliver it waits with the send; a poll with nothing to deliver is
+    /// answered at once.
+    #[tokio::test]
+    async fn a_poll_waits_until_what_it_delivers_is_durable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let journal = Arc::new(GatedJournal {
+            recorded: std::sync::Mutex::new(Vec::new()),
+            open: tokio::sync::watch::channel(false).0,
+        });
+        let hub = server(Relay::new(), NameAuth);
+        hub.set_journal(journal.clone());
+        tokio::spawn(serve(listener, hub));
+
+        let alice = DeviceAddr::new("+alice", 1);
+        let bob = DeviceAddr::new("+bob", 1);
+        let mut bob_conn = Connection::connect_as(addr, &bob, sign_as(&bob))
+            .await
+            .unwrap();
+        let poll = encode_request(&Request::Poll {
+            device: bob.clone(),
+        });
+        let empty = tokio::time::timeout(Duration::from_millis(500), bob_conn.request(&poll))
+            .await
+            .expect("a poll with nothing to deliver is not held")
+            .unwrap();
+        assert!(
+            matches!(decode_response(&empty), Some(Response::Delivered { ref messages, .. }) if messages.is_empty())
+        );
+
+        let mut alice_conn = Connection::connect_as(addr, &alice, sign_as(&alice))
+            .await
+            .unwrap();
+        let send = encode_request(&Request::Send {
+            to: bob.clone(),
+            envelope: env(0x10),
+        });
+        let sending = tokio::spawn(async move { alice_conn.request(&send).await });
+        // The send is in the relay (recorded, not yet durable).
+        for _ in 0..50 {
+            if !journal.recorded.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(journal.recorded.lock().unwrap().len(), 1);
+        let mut bob_conn = Connection::connect_as(addr, &bob, sign_as(&bob))
+            .await
+            .unwrap();
+        let held = tokio::time::timeout(Duration::from_millis(500), bob_conn.request(&poll)).await;
+        assert!(
+            held.is_err(),
+            "a poll delivered a message whose record was not durable"
+        );
+
+        journal.open.send_replace(true);
+        assert!(sending.await.unwrap().is_ok());
+        let mut bob_conn = Connection::connect_as(addr, &bob, sign_as(&bob))
+            .await
+            .unwrap();
+        let delivered = bob_conn.request(&poll).await.unwrap();
+        assert!(
+            matches!(decode_response(&delivered), Some(Response::Delivered { ref messages, .. }) if messages.len() == 1),
+            "once durable, it is delivered"
+        );
+    }
+
     /// A client authenticates over a real TCP socket, then exchanges
     /// frames: send two envelopes, poll them back, acknowledge, poll
     /// empty, and a cross-device poll is refused.
@@ -1142,9 +1397,10 @@ mod tests {
             })
         );
     }
+
     /// A request whose future is dropped after its frame was written leaves its response on the way.
     /// The next request must not take it for its own: the caller that cancels a wait (a timeout
-    /// around a receive) and asks again gets the answer to the second question (0148). The server
+    /// around a receive) and asks again gets the answer to the second question. The server
     /// side is scripted, so the frame is known to have been written, and the answer to it is known
     /// not to have arrived, when the future is dropped.
     #[tokio::test]
@@ -1194,7 +1450,7 @@ mod tests {
 
     /// A request dropped while its frame is being written may have left half a frame on the wire.
     /// Nothing more can be sent on that connection: the next request fails at once, so its caller
-    /// reconnects, instead of writing a second frame after a partial one (0148).
+    /// reconnects, instead of writing a second frame after a partial one.
     #[tokio::test]
     async fn a_request_dropped_half_way_through_its_frame_poisons_the_connection() {
         let (client_end, mut server_end) = tokio::io::duplex(8);

@@ -2,7 +2,7 @@
 //!
 //! Unlike the four TCP services `try` talks to, the gateway is plain
 //! HTTPS/JSON (decision record 0046), reached at `{host}/v1/...` in
-//! production — the front proxy routes `/v1/*` to the gateway on the same domain, so
+//! production — Caddy proxies `/v1/*` to the gateway on the same domain, so
 //! there is no port to know. The same gateway publishes the service document
 //! `try` and `chat` discover the four services from (decision 0090),
 //! which is why every command resolves the gateway's base URL the same way.
@@ -12,8 +12,8 @@
 use serde::{Deserialize, Serialize};
 
 /// The gateway's base URL, the one place the environment is read for it:
-/// `TACENTA_GATEWAY_URL` verbatim if set (local dev), otherwise
-/// `https://{TACENTA_HOST}`,
+/// `TACENTA_GATEWAY_URL` verbatim if set (local dev, mirroring the website's
+/// `PUBLIC_GATEWAY_URL` fallback), otherwise `https://{TACENTA_HOST}`,
 /// default `tacenta.com`. Setting both is refused rather than resolved by
 /// precedence: one of them would be silently ignored, and the one ignored
 /// would be the one typed last. Resolved once per command, then threaded
@@ -199,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn the_client_reads_the_gateways_service_document() {
         let base = spawn_gateway().await;
-        let tenant = tacenta_client::Tacenta::connect_via(
+        let tenant = tacenta_client::TenantHandle::connect_via(
             "tct_test",
             &format!("{base}/.well-known/tacenta"),
             &tacenta_client::ClientTls::web_pki(),

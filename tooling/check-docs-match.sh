@@ -6,13 +6,14 @@
 # **A note on `|| true`, which is everywhere below.** This script sets
 # `pipefail`, and `grep` exits non-zero when it matches nothing -- which here is
 # the *good* case, since no matches means no bad claims. Without the guard the
-# script would die on a clean tree.
+# script dies silently on a clean tree, which is the third time this pattern has
+# bitten this repository. It is spelled out rather than left to be rediscovered.
 #
 # **Why this exists.** Documentation drifts from the code it describes: a claim
 # about a dependency, a named module, a path, a pin, a port or a feature can
 # outlive the change that made it false. Machine checks already guard the
-# dependency graph, the tree and workflow syntax; this guards the mechanically
-# checkable claims in prose. It catches
+# dependency graph, compiled artifacts, the tree, workflow syntax and brand
+# hygiene; this guards the mechanically checkable claims in prose. It catches
 # only the subset that quotes machine-readable facts -- a crate named as a
 # dependency, a cited path, pin, port or feature -- and the rest still needs a
 # person who updates the prose in the same commit as the code.
@@ -39,22 +40,33 @@ echo "== cited paths =="
 # tacenta-core files -- the two are one system described in two places, and a
 # check that only knew about one would report half of them as missing.
 tracked=$(git ls-files)
-sibling="${OPEN_TACENTA_DIR:-${TACENTA_CORE_DIR:-$(cd .. && pwd)/tacenta-core}}"
-if [ -d "$sibling/.git" ]; then
-  tracked="$tracked
-$(git -C "$sibling" ls-files)"
+# The core is a clone of Natuvea/tacenta-core, the repository CI checks out at
+# the pin. Beside this repo it is named after that repository; `open-tacenta` is
+# the name it had before, still accepted so an older layout keeps working.
+parent=$(cd .. && pwd)
+if [ -n "${OPEN_TACENTA_DIR:-}" ]; then
+  sibling="$OPEN_TACENTA_DIR"
+elif [ -e "$parent/tacenta-core/.git" ]; then
+  sibling="$parent/tacenta-core"
 else
-  # **This is not a skip.** Nothing below filters citations by which
-  # repository they belong to -- it cannot, without the file list that is
-  # missing. An absent sibling therefore means every tacenta-core citation is
-  # reported as a path that does not exist. Set TACENTA_CORE_DIR, or clone it
-  # beside this repo.
-  note "tacenta-core not found beside this repo (set TACENTA_CORE_DIR)."
+  sibling="$parent/open-tacenta"
+fi
+if [ -e "$sibling/.git" ]; then
+tracked="$tracked
+$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_PREFIX \
+  git -C "$sibling" ls-files)"
+else
+  # **This is not a skip, and saying so cost seven red CI runs.** Nothing below
+  # filters citations by which repository they belong to -- it cannot, without
+  # the file list that is missing. An absent sibling therefore means every
+  # tacenta-core citation is reported as a path that does not exist. Set
+  # OPEN_TACENTA_DIR, or clone tacenta-core beside this repo.
+  note "tacenta-core not found beside this repo (clone it there, or set OPEN_TACENTA_DIR)."
   note "  Citations into it will be reported as missing -- they are not."
 fi
 missing_paths=$(
   python3 - "$sibling" <<'PYEOF'
-import re, subprocess, sys, pathlib
+import os, re, subprocess, sys, pathlib
 
 root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
                       capture_output=True, text=True).stdout.strip()
@@ -62,8 +74,11 @@ tracked = set(subprocess.run(["git", "ls-files"], capture_output=True, text=True
                              cwd=root).stdout.split())
 sib = sys.argv[1] if len(sys.argv) > 1 else ""
 if sib and pathlib.Path(sib, ".git").exists():
+    clean_env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+        clean_env.pop(key, None)
     tracked |= set(subprocess.run(["git", "ls-files"], capture_output=True,
-                                  text=True, cwd=sib).stdout.split())
+                                  text=True, cwd=sib, env=clean_env).stdout.split())
 
 # A citation resolves if any tracked path is it, or ends with it after a slash.
 suffixes = set()
@@ -93,7 +108,9 @@ fi
 # A document citing a test as evidence -- "reproduced in `a_forged_..._refused`"
 # -- is quoting a fact with one source of truth: a `fn` of that name. When a test
 # is renamed, the citation goes stale and the evidence a reviewer would grep for
-# is not there.
+# is not there. This check caught nothing until a note cited
+# `a_same_generation_rollback_still_resumes_the_old_ratchet` after it had been
+# renamed; the reviewer would have found the gap by hand.
 #
 # Heuristic: a backticked all-lowercase snake identifier with four or more
 # segments (three or more underscores) is, in these documents, a test or function
@@ -103,14 +120,18 @@ fi
 echo "== cited test names =="
 missing_tests=$(
   python3 - "$sibling" <<'PYEOF'
-import re, subprocess, sys, pathlib
+import os, re, subprocess, sys, pathlib
 
 root = subprocess.run(["git", "rev-parse", "--show-toplevel"],
                       capture_output=True, text=True).stdout.strip()
 
 def ls(repo, glob):
+    env = os.environ.copy()
+    if repo != root:
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+            env.pop(key, None)
     return subprocess.run(["git", "ls-files", glob], capture_output=True,
-                          text=True, cwd=repo).stdout.split()
+                          text=True, cwd=repo, env=env).stdout.split()
 
 repos = [root]
 sib = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -160,9 +181,9 @@ if [ -n "$missing_tests" ]; then
   # resolution here is heuristic (a four-segment snake identifier, matched against
   # Rust `fn`, Lean declarations and SQL objects), so a stray config key or a
   # since-removed symbol can surface without being a live defect, and a hard gate
-  # with any false-positive rate is one people learn to switch off. A citation
-  # used as evidence must resolve, and that is checked with judgment against
-  # this list.
+  # with any false-positive rate is one people learn to switch off. The teeth are
+  # in the `pre-send` skill: a citation used as *evidence* in a document about to
+  # be sent must resolve, and that is checked with judgment against this list.
   review_notes=1
   note "cited names with no matching fn / Lean decl / SQL object (review before"
   note "citing them as evidence -- a renamed test cited as proof is a stale claim):"
@@ -173,8 +194,8 @@ fi
 
 # --- 2. Quoted dependency pins match the manifest ---------------------------
 # A document that quotes the tacenta-core revision is quoting a fact with one
-# source of truth, and a stale pin in prose sends a reader to the wrong
-# revision.
+# source of truth. This is the check that would have caught a stale pin cited in
+# prose, which is how a reader ends up auditing the wrong revision.
 echo "== quoted pins =="
 real_rev=$(grep -oE 'rev = "[0-9a-f]{40}"' Cargo.toml | head -1 | grep -oE '[0-9a-f]{40}')
 bad_pins=$(
@@ -210,15 +231,43 @@ else
   note "every documented feature is declared somewhere"
 fi
 
-# --- 4. Named dependencies are actually dependencies -------------------------
+# --- 4. Published ports and opened ports agree ------------------------------
+# **Machine against machine, which is why it is the sharpest check here.**
+# `docker-compose.yml` says what is served; the firewall says what is reachable.
+# A port in one and not the other is either an opening nothing uses or a service
+# nobody can reach, and on 2026-08-05 the disagreement between them was what a
+# reviewer found by reading `deploy/README.md` against the compose file.
+echo "== published ports against the firewall =="
+published=$({ grep -oE '^\s+- "[0-9]+:[0-9]+"' deploy/docker-compose.yml 2>/dev/null || true; } \
+  | { grep -oE '"[0-9]+:' || true; } | tr -d '":' | sort -un)
+opened=$({ grep -oE 'port[[:space:]]*=[[:space:]]*"[0-9:-]+"' infra/main.tf 2>/dev/null || true; } \
+  | { grep -oE '[0-9]+(-[0-9]+)?' || true; } | sort -u)
+for p in $published; do
+  if ! printf '%s\n' "$opened" | awk -v p="$p" '
+      /-/ { split($0,r,"-"); if (p+0 >= r[1]+0 && p+0 <= r[2]+0) { found=1 } ; next }
+      { if ($0+0 == p+0) found=1 }
+      END { exit !found }'; then
+    fail "Port $p is published by docker-compose.yml and not opened in infra/main.tf."
+  fi
+done
+[ "$status" -eq 0 ] && note "every published port is opened in the firewall"
+
+# --- 5. Named dependencies are actually dependencies -------------------------
 # **A crate named in backticks and called a dependency, or described as
 # pinned, is a claim about `Cargo.lock`** and can be checked against it.
-# Blockquoted lines are excluded: a quotation is not a claim of the document
-# that quotes it.
+# **Blockquoted lines are excluded, and that exclusion is the interesting
+# part.** Corrections are written as blockquotes -- a record that opens by
+# quoting the sentence it is retracting. Without the exclusion this check
+# fires on the very claim a correction exists to withdraw. A checker that
+# cannot tell "we claim X" from "we used to claim X, and here is why that was
+# wrong" punishes the documents that were maintained best.
 echo "== named dependencies =="
-# Lines that deny a dependency are excluded too, by a small vocabulary of
-# negation words, since they state the opposite of the claim being checked.
-# This is a heuristic and can miss in both directions.
+# Lines that *deny* a dependency are excluded too, by a small vocabulary of
+# removal words: a document that says a dependency was *removed* states the
+# opposite of the claim being checked, and would otherwise fail forever.
+# **This is a heuristic and will miss in both directions**: a genuinely stale
+# claim phrased with the word "removed" nearby slips through, and that is the
+# price of not failing on every correction the repository has ever written.
 claimed=$(
   { grep -rhE '^[^>]' $docs 2>/dev/null || true; } \
     | { grep -vE 'remov|no longer|gone|dropped|withdraw|used to|gains|instead of' || true; } \
@@ -228,8 +277,7 @@ claimed=$(
 absent=""
 for c in $claimed; do
   # A crate counts as present if the lock names it, or if the lock reaches it
-  # through a renamed package (the tacenta-core git dependency is aliased
-  # `open-tacenta` in Cargo.toml).
+  # through a renamed package -- `open-tacenta` ships as `tacenta-core`.
   if ! grep -qE "^name = \"$c\"$" Cargo.lock && ! grep -q "$c" Cargo.lock; then
     absent="$absent $c"
   fi
@@ -248,8 +296,8 @@ if [ "$status" -ne 0 ]; then
 fi
 if [ "$review_notes" -ne 0 ]; then
   # Green, but not silent: the hard checks pass, yet a soft note above lists
-  # names to review. Saying "everything matches" here would be a stronger
-  # claim than the output supports.
+  # names to review. Saying "everything matches" here would be the stronger
+  # claim than the output supports (external review, IR/P3).
   echo "check-docs-match: no contradictions; some cited names need review (see notes above)"
   exit 0
 fi

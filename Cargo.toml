@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-# tooling/check-licences.sh enforces the licence policy: no strong-copyleft
-# crate in the product graph.
-members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay", "crates/tacenta-directory-core", "crates/tacenta-directory", "crates/tacenta-transport", "crates/tacenta-core", "crates/tacenta-accounts", "crates/tacenta-discovery", "crates/tacenta-client", "crates/tacenta-group", "crates/tacenta-ffi", "crates/uniffi-bindgen", "crates/tacenta-server", "crates/tacenta-gateway", "crates/tacenta-cli", "crates/tacenta-echo", "crates/tacenta-demo", "crates/tacenta-wasm"]
+# tooling/check-no-agpl.sh enforces that the product graph carries no AGPL or
+# GPL code.
+exclude = ["oracle"]
+members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay", "crates/tacenta-directory-core", "crates/tacenta-directory", "crates/tacenta-transport", "crates/tacenta-core", "crates/tacenta-accounts", "crates/tacenta-discovery", "crates/tacenta-client", "crates/tacenta-ffi", "crates/uniffi-bindgen", "crates/tacenta-server", "crates/tacenta-gateway", "crates/tacenta-cli", "crates/tacenta-echo", "crates/tacenta-demo", "crates/tacenta-wasm"]
 
 [workspace.package]
 # The Rust crates are not published to crates.io: the SDK ships as the npm,
@@ -11,14 +12,14 @@ members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay"
 publish = false
 # The version the next release tag carries; tooling/check-versions.sh keeps
 # every package at it and refuses a tag that disagrees (decision 0090).
-version = "1.11.5"
+version = "1.13.1"
 edition = "2024"
 # The SDK is Apache-2.0, matching open-tacenta. Every crate inherits it via
 # license.workspace = true.
 license = "Apache-2.0"
 
-# Single pin point for the protocol library. Bump the revision here and
-# nowhere else.
+# Single pin point for the protocol library. Bump the tag here and nowhere
+# else.
 [workspace.dependencies]
 tacenta-wire = { path = "crates/tacenta-wire", version = "1" }
 tacenta-state = { path = "crates/tacenta-state", version = "1" }
@@ -30,12 +31,16 @@ tacenta-core = { path = "crates/tacenta-core", version = "1" }
 tacenta-accounts = { path = "crates/tacenta-accounts", version = "1" }
 tacenta-discovery = { path = "crates/tacenta-discovery", version = "1" }
 tacenta-client = { path = "crates/tacenta-client", version = "1" }
-tacenta-group = { path = "crates/tacenta-group", version = "1" }
 tacenta-server = { path = "crates/tacenta-server", version = "1" }
 tacenta-gateway = { path = "crates/tacenta-gateway", version = "1" }
-# tacenta-core, pinned by revision. Aliased because both crates are called
-# `tacenta-core`.
-open-tacenta = { git = "https://github.com/Natuvea/tacenta-core", rev = "dea57eaff4e516b6f56df08f7ced44d0ee87d024", package = "tacenta-core" }
+# The open-tacenta protocol implementation, pinned by revision
+# above. Renamed because both crates are called `tacenta-core`.
+open-tacenta = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7", package = "tacenta-core" }
+# Two of open-tacenta's own crates, at the same revision, used directly by the
+# client to encrypt the unconfirmed messages a sealed state carries (decision
+# 0153): its verified AES-256-CBC + HMAC-SHA256 and its HKDF.
+tacenta-boundary = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7" }
+tacenta-kdf = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7" }
 # The `rand_core` generation open-tacenta's curve dependencies still require.
 # See `crypto::open::RngBridge` for why both are present.
 rand_core_06 = { package = "rand_core", version = "0.6" }
@@ -54,7 +59,7 @@ strip = "symbols"
 # open-tacenta sets overflow checks on its own release profile,
 # but a dependency takes the root workspace's profile, so the setting is
 # restated here for its crates: the product ships the protocol code with the
-# checks tacenta-core sets.
+# checks its authors intended.
 [profile.release.package."tacenta-core@0.0.0"]
 overflow-checks = true
 [profile.release.package.tacenta-ratchet]

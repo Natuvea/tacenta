@@ -33,7 +33,7 @@ password on that call.
   a stateful table gives for free), and there is a single in-memory store
   today anyway. Revisit when the store is durable and multi-process (0030) —
   at which point a stateless token or a shared session table is the fork.
-- **Return no token, just success.** Rejected: it
+- **Return no token, just success.** What sign-in did before. Rejected: it
   proves the password over the wire but hands back nothing to act with, so the
   next authenticated call would have to re-authenticate regardless.
 

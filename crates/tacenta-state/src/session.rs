@@ -49,7 +49,7 @@ impl<T> Session<T> {
     /// **Not the same as `pending().len()`, and the difference is the point.**
     /// `ack` advances the cursor and never truncates, so this is every message
     /// ever appended. Exposed so a test can observe the growth rather than
-    /// describe it.
+    /// describe it: internal audit, 2026-08-06.
     pub fn retained(&self) -> usize {
         self.log.len()
     }

@@ -8,8 +8,9 @@ three Apple slices — macOS (Apple Silicon), iOS device, iOS simulator —
 generates the UniFFI Swift bindings once, and assembles
 `dist/TacentaFFI.xcframework`. `Package.swift` wraps that framework and the
 generated Swift as the `Tacenta` library and builds a runnable `quickstart`
-example. A CI job on a macOS runner builds the
-xcframework and compiles the package + example on every push.
+example. A `swift-package` job in the project's private CI, on a macOS
+runner, builds the xcframework and compiles the package + example on every
+push.
 
 The FFI gains the TLS constructors this requires: `sign_up_tls` and
 `Client.sign_in_tls`, which trust the public web PKI — so a packaged app
@@ -27,7 +28,7 @@ hosted Tacenta."
 
 ## Considered
 
-- **A separate SDK repository.** Decision 0029 imagined the artifact and
+- **A separate SDK repository.** The backlog imagined the artifact and
   example living in their own repos. Kept in-tree instead: the package must
   build from *this* commit's FFI, and an in-tree CI job is what keeps it
   from rotting. A public mirror can be split out later without moving the
@@ -39,15 +40,15 @@ hosted Tacenta."
 - **Exposing `ClientTls` to the foreign side.** Overbuilt for the hosted
   case, which is always a public CA. The TLS constructors take just a
   `serverName` and use web-PKI trust internally; certificate pinning can be
-  added later if a deployment with a private CA needs it.
+  added later if a self-hosted deployment needs it.
 
 ## Why
 
 The three-slice xcframework is the standard Apple distribution unit, and
-building all three in CI establishes a useful fact: the whole stack —
-`tacenta-core`, `ring` (via rustls, for the TLS path), libcrux —
-cross-compiles cleanly to iOS, so there is no native-toolchain blocker
-for mobile. The example is a
+building all three in CI proved a useful fact: the whole stack —
+libsignal, `ring` (via rustls, for the TLS path), libcrux — cross-compiles
+cleanly to iOS, so there is no native-toolchain blocker for mobile (the
+same finding that retired the Windows/BoringSSL premise). The example is a
 package target, not a doc snippet, so it is compiled on every push and
 cannot drift from the exported API.
 

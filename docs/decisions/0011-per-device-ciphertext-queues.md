@@ -9,8 +9,9 @@ a cursor per device) is *not* the carrier for ciphertext. It models
 logical, user-level delivery accounting; the on-the-wire encrypted
 messages live in per-device queues.
 
-The full-stack integration (`tests/delivery_crypto.rs`) necessarily
-uses `Session`, not `User`.
+Surfaced by the first full-stack integration
+(`tests/delivery_crypto.rs`), which necessarily used `Session`, not
+`User`.
 
 ## Considered
 
@@ -23,7 +24,7 @@ uses `Session`, not `User`.
 
 ## Why
 
-In the per-device model a message fans out to N device sessions and
+In the Signal model a message fans out to N device sessions and
 produces N distinct ciphertexts; the server stores N per-device queues.
 The `Session` machine — proven for exactly the properties a queue needs
 (no loss, no replay, cursor never rewinds; `docs/claims.md`) — is the

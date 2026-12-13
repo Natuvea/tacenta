@@ -3,7 +3,7 @@
 ## Decision
 
 `tacenta-client` is a high-level `Client` that wraps everything a caller
-would otherwise orchestrate by hand — an identity and its protocol store,
+would otherwise orchestrate by hand — an identity and its libsignal store,
 a directory connection, an authenticated relay connection, and per-peer
 sessions — behind three calls:
 
@@ -11,9 +11,9 @@ sessions — behind three calls:
   directory, and authenticate to the relay; returns a client ready to use.
 - **`client.send(to, message)`** — open a session on first contact (a
   directory lookup of the recipient's bundle) if needed, encrypt, and route.
-- **`client.receive()`** — await the next inbound mail, then decrypt and
-  acknowledge every pending message, returning each as `Received { from,
-  plaintext }`.
+- **`client.receive()`** — await the next inbound mail, then decrypt
+  every pending message, returning each as `Received { from, plaintext }`.
+  (Amended by 0151: the batch is acknowledged with the next call, not this one.)
 
 This is the surface the platform bindings (UniFFI / wasm) will export. It
 turns the ~200-line orchestration the demo performs into a handful of calls,

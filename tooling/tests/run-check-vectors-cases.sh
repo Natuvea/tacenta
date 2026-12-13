@@ -8,9 +8,9 @@
 # change: a zero-byte file, a whitespace-only file, a file cut off mid-way, a
 # top-level array, a repeated key, a wrong format name, a missing or empty
 # case list, a list cut to one case or below its floor, a case that is not an
-# object or lacks a field, a group trace with no steps, a file whose every
-# trace is empty, a file that lost every case of one kind, a file whose cases
-# were hollowed out, a file with no floor, and a floor with no file.
+# object or lacks a field, a file whose every trace is empty, a file that lost
+# every case of one kind, a file whose cases were hollowed out, a file with no
+# floor, a floor with no file, and no vector directory.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -88,8 +88,8 @@ PY
 refuse repeated-key "envelope-v1.json: not valid JSON: repeats the key 'vectors'"
 
 make_case wrong-format
-edit wrong-format group-v1.json 'data["format"] = "group-v2"'
-refuse wrong-format "group-v1.json: format is 'group-v2'"
+edit wrong-format session-v1.json 'data["format"] = "session-v2"'
+refuse wrong-format "session-v1.json: format is 'session-v2'"
 
 make_case list-missing
 edit list-missing session-v1.json 'del data["traces"]'
@@ -108,8 +108,8 @@ edit cut-to-one user-v1.json 'data["traces"] = data["traces"][:1]'
 refuse cut-to-one 'user-v1.json: 1 case(s) in `traces`, the floor is 4'
 
 make_case one-below-the-floor
-edit one-below-the-floor group-v1.json 'data["traces"] = data["traces"][:-1]'
-refuse one-below-the-floor 'group-v1.json: 9 case(s) in `traces`, the floor is 10'
+edit one-below-the-floor envelope-v1.json 'data["vectors"] = data["vectors"][:-1]'
+refuse one-below-the-floor 'envelope-v1.json: 4 case(s) in `vectors`, the floor is 5'
 
 make_case case-not-an-object
 edit case-not-an-object stream-v1.json 'data["streams"][2] = "aa"'
@@ -118,10 +118,6 @@ refuse case-not-an-object 'stream-v1.json: streams[2] is not an object'
 make_case case-lacks-a-field
 edit case-lacks-a-field envelope-v1.json 'del data["vectors"][0]["encoded"]'
 refuse case-lacks-a-field 'envelope-v1.json: vectors[0] lacks encoded'
-
-make_case group-trace-without-steps
-edit group-trace-without-steps group-v1.json 'data["traces"][0]["steps"] = []'
-refuse group-trace-without-steps 'group-v1.json: traces[0] has an empty `steps`'
 
 make_case every-trace-empty
 edit every-trace-empty session-v1.json '
@@ -143,22 +139,14 @@ for v in data["vectors"]:
 refuse kind-lost "envelope-v1.json: 0 case(s) of kind 'receipt', the floor is 1"
 
 make_case hollowed-out
-edit hollowed-out group-v1.json '
+edit hollowed-out user-v1.json '
 for t in data["traces"]:
-    t["steps"] = t["steps"][:1]'
-refuse hollowed-out 'group-v1.json: 10 `steps` item(s) in all, the floor is 104'
+    t["ops"] = t["ops"][:1]'
+refuse hollowed-out 'user-v1.json: 3 `ops` item(s) in all, the floor is 14'
 
-make_case wire-vectors-emptied
-edit wire-vectors-emptied group-wire-v1.json 'data["vectors"] = []'
-refuse wire-vectors-emptied 'group-wire-v1.json: 0 case(s) in `vectors`, the floor is 377'
-
-make_case wire-vector-one-below-the-floor
-edit wire-vector-one-below-the-floor group-wire-v1.json 'data["vectors"] = data["vectors"][:-1]'
-refuse wire-vector-one-below-the-floor 'group-wire-v1.json: 376 case(s) in `vectors`, the floor is 377'
-
-make_case wire-vector-lacks-a-result
-edit wire-vector-lacks-a-result group-wire-v1.json 'del data["vectors"][5]["result"]'
-refuse wire-vector-lacks-a-result 'group-wire-v1.json: vectors[5] lacks result'
+make_case session-hollowed-out
+edit session-hollowed-out session-v1.json 'data["traces"][0]["ops"] = []'
+refuse session-hollowed-out 'session-v1.json: 8 `ops` item(s) in all, the floor is 12'
 
 make_case unlisted-file
 cp "$root/contracts/vectors/user-v1.json" "$work/unlisted-file/contracts/vectors/new-v1.json"

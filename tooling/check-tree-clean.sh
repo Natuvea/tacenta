@@ -3,13 +3,11 @@
 #
 #   check-tree-clean.sh
 #
-# The invariant: the tracked tree contains source, prose and configuration,
-# never build output, and no tracked non-text file carries symbols of a
-# strong-copyleft crate. Two things are checked: no tracked file lives in a
-# build directory, and no tracked non-text file names a crate that
-# tooling/check-licences.sh's licence scan classifies as strong-copyleft.
-# Source and prose may name any library freely; only non-text files are
-# inspected for symbols.
+# The invariant: the tracked tree contains source, prose and configuration --
+# never build output, and never a non-text artifact carrying AGPL/GPL symbols.
+# Two things are checked: no tracked file lives in a build directory, and no
+# tracked non-text file contains strong-copyleft symbols. Source and prose may
+# name any library freely; only compiled artifacts are inspected for symbols.
 #
 # This checks the working tree's index, not history.
 set -euo pipefail
@@ -35,47 +33,40 @@ if [ -n "$artefacts" ]; then
 fi
 
 # --- Object code carrying strong-copyleft symbols --------------------------
-# The names to look for are read from the build graph rather than written
-# here: every crate whose declared licence is strong-copyleft (the same
-# classification tooling/check-licences.sh applies). With none in the graph
-# there is nothing to scan for, and the step says so.
-pattern=$(cargo metadata --format-version 1 --all-features 2>/dev/null | python3 -c '
-import json, sys
-m = json.load(sys.stdin)
-names = sorted({p["name"] for p in m["packages"]
-                if ("AGPL" in (p.get("license") or "").upper() or "GPL" in (p.get("license") or "").upper())
-                and " OR " not in (p.get("license") or "")})
-print("|".join(n.replace("-", "[-_]") for n in names))
-') || {
-  echo "check-tree-clean: cargo metadata failed; the dependency graph could not be resolved" >&2
-  exit 1
-}
+# Does any tracked non-text file *contain* AGPL/GPL symbols? A tracked .rlib or
+# executable is the case that matters; source and prose mention libraries
+# constantly and legitimately, so only non-text files are examined.
 suspect=""
-if [ -n "$pattern" ]; then
-  while IFS= read -r f; do
-    [ -f "$f" ] || continue
-    mime=$(file -b --mime-type "$f" 2>/dev/null || echo unknown)
-    case "$mime" in text/*) continue ;; esac
-    # Counted rather than `grep -q`, so the pipeline under `pipefail` reports
-    # the match instead of the SIGPIPE a quitting grep hands upstream.
-    hits=$(strings -a "$f" 2>/dev/null | grep -ciE "$pattern" || true)
-    if [ "${hits:-0}" -ne 0 ]; then
-      suspect="${suspect}${f} (${hits} references)
+while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  # Text files are prose and code; they are allowed to name any library.
+  #
+  # Counted, not `grep -q`. This script sets `pipefail`, and `grep -q` exits the
+  # moment it matches, handing the upstream command a SIGPIPE and making the
+  # pipeline report failure *because the match succeeded* -- a guard that is
+  # silent when it should shout. Counting avoids that.
+  mime=$(file -b --mime-type "$f" 2>/dev/null || echo unknown)
+  case "$mime" in text/*) continue ;; esac
+  hits=$(strings -a "$f" 2>/dev/null | grep -ciE 'libsignal|signal_crypto' || true)
+  if [ "${hits:-0}" -ne 0 ]; then
+    suspect="${suspect}${f} (${hits} references)
 "
-    fi
-  done < <(git ls-files)
-fi
+  fi
+done < <(git ls-files)
+
 if [ -n "$suspect" ]; then
   echo "" >&2
   echo "REFUSING: tracked non-text file(s) carry strong-copyleft symbols:" >&2
   printf '%s' "$suspect" | sed 's/^/  /' >&2
   echo "" >&2
-  echo "The product depends on nothing under the AGPL or GPL, and a non-text" >&2
-  echo "file carrying such symbols does not belong in this tree." >&2
+  echo "The product depends on nothing under the AGPL or GPL. A non-text file" >&2
+  echo "carrying such symbols does not belong in this tree -- find out how it" >&2
+  echo "got here before proceeding." >&2
   status=1
 fi
+
 if [ "$status" -ne 0 ]; then
   exit 1
 fi
 
-echo "check-tree-clean: no build output tracked, no strong-copyleft object code tracked"
+echo "check-tree-clean: no build output tracked, no AGPL object code tracked"

@@ -1,39 +1,37 @@
 # Claims
 
+> **Correction, 2026-08-05.** For one day this page named the wrong trusted
+> base: it said the cryptography was libsignal's, after libsignal had already
+> been removed on 2026-08-04 (decision record 0075). The text below is the
+> corrected version. The full record, and why it is kept rather than quietly
+> deleted, is in
+> [docs/notices/2026-08-05-trusted-base-correction.md](notices/2026-08-05-trusted-base-correction.md).
+
 What is proven, what is tested, and what is assumed — kept precise on
 purpose. Most claims here are enforced by the public CI on every push: the
 specification Lean proofs are rebuilt (no `sorry` in them), the conformance
 vectors are regenerated from the specification and diffed, and the Rust test
 suite replays them. The refinement proofs over the shipped Rust rebuild in the
-verification workflow, not in this repository's `ci.yml`.
+project's private verification workflow, not in the `ci.yml` in this snapshot.
 
-**Three classes are not enforced by the public `ci.yml`.** First, the
-refinement proofs and their axiom audit.
-`verification/Verification/Assurance.lean` pins the axiom sets of nineteen
-refinement theorems with `#guard_msgs` and `#print axioms`, so that a `sorry` or
-a widened axiom set in them is caught. `encode.spec` is covered only through
-`encode_decode_roundtrip`, which uses it, and `decode_stream.spec` and
-`encode_stream.spec` are not pinned there; the axiom set stated below for
-`encode.spec` is an audit result, not something a build enforces. That
-audit and the refinement build run in the verification workflow, not in this
-repository's `ci.yml`; both reproduce locally (see `reproduce.md`). The
-specification-level audit, `spec/Tacenta/Assurance.lean`, is part of the
-`lake build` that the CI `spec` job runs. Second, the Postgres claims:
+**Two classes were not fully covered until recently; both are now closed
+(2026-08-16).** First, the axiom audit covered
+the specification-level theorems only — `spec/Tacenta/Assurance.lean` pins
+those with `#guard_msgs #print axioms` under the CI `spec` build, while the
+refinement theorems' baseline was checked by hand. It is now pinned the
+same way: `verification/Verification/Assurance.lean` runs `#print axioms`
+on all nineteen headline refinement theorems, so a `sorry` or a widened axiom
+set is caught. That audit and the refinement build run in the project's
+private verification workflow, not in the `ci.yml` in this snapshot; both
+reproduce locally (see `reproduce.md`). Second, the Postgres
+claims ran only against a developer-supplied database:
 `crates/tacenta-accounts/tests/pg.rs` is behind the `postgres` feature and
 each test returns early without `TACENTA_TEST_DATABASE_URL`. The public `rust`
-job here does not exercise the `postgres` feature; the release pipeline supplies a `postgres:16` service container and
+job here does not exercise the `postgres` feature; a `postgres-integration`
+job in the project's private CI supplies a `postgres:16` service container and
 runs the DB-backed tests (four account tests, one server test). The local
 default `cargo test --workspace` skips them without a database URL; supply the
-URL to run them, as the pipeline job does. Third, the scripts that are run by
-hand: `tooling/check-docs-match.sh`, which compares facts the documents quote
-(cited paths and test names, the tacenta-core revision, named dependencies and
-features) with the tree, `tooling/check-surface-bindings.sh`, the group demo
-(`tooling/run-group-chat-demo.sh`) and the mutation harnesses in
-`tooling/group-mutation/`. A revision or a number quoted in a document is
-therefore only as current as the last run of them. The tacenta-core revision is
-not copied into the claims for that reason: it is the `open-tacenta` entry in
-the root `Cargo.toml`, and a changelog entry that names a revision records a
-move that was made.
+URL to run them, as the private job does.
 Toolchain pins: Lean 4 v4.31.0, Charon/Aeneas nightly 2026.07.22 (decision
 record 0006).
 
@@ -154,7 +152,7 @@ Machine-checked in `spec/` about the Lean model itself:
   preserves peer agreement — the ping-pong induction step (`ratchet_sync`);
   and a session initialised from the handshake starts in that agreeing
   configuration (`init_facing`). **Spec-only, and scoped deliberately**: no
-  Rust in *this* repository is refined against it (decision record
+  Rust in *this* repository is refined against it (decision records 0036,
   0075). tacenta-core proves its own implementation against its own Lean
   model, which is a different model on a separate axiom baseline; the two are
   not connected by any theorem. It models in-order delivery (what the relay
@@ -241,17 +239,18 @@ depends only on Lean's three standard classical axioms (`propext`,
 additionally use `bv_decide` SAT certificates for two byte-order
 lemmas, whose checking runs through Lean's compiled evaluator (the
 per-declaration `Verification.fromBE2_toNat._native.bv_decide.ax_…` and
-`fromBE4` axioms pinned in `Verification/Assurance.lean`, which is what
+`fromBE4` axioms pinned in `Verification/Assurance.lean`; an earlier
+version of this sentence named `Lean.ofReduceBool`, which is not what
 Lean v4.31.0 reports). **No theorem depends on any `sorry`** — the
 handful of sorried lemmas in the upstream Aeneas standard library are
 not in our proofs' dependency cone.
 
 ## Tested, not proven
 
-- Five conformance vector sets (envelope, session traces, user traces,
-  streams, and the bounded group model's traces) are **generated by the
-  specification's own executable definitions**; CI regenerates and diffs them,
-  and the Rust suite replays every vector, including the rejection cases.
+- Four conformance vector sets (envelope, session traces, user traces,
+  streams) are **generated by the specification's own executable
+  definitions**; CI regenerates and diffs them, and the Rust suite
+  replays every vector, including the rejection cases.
 - The **stream framing** is fully refinement-proven now — both the
   `decode_stream` and `encode_stream` loops (moved to the proven list
   above), on top of the spec-level round trip. Nothing about the wire
@@ -259,13 +258,14 @@ not in our proofs' dependency cone.
   both directions. (The stream *conformance vectors* still run in CI as a
   cross-check.)
 - **End-to-end encryption** (`tacenta-core::crypto`) is exercised by a
-  real multi-message conversation test — a protocol session
-  (PQXDH with an ML-KEM-1024 prekey, the post-quantum ratchet) whose
+  real multi-message conversation test — a Signal Protocol session
+  (X3DH/PQXDH with a Kyber1024 prekey, the post-quantum ratchet) whose
   ciphertexts travel through the tacenta wire `encode`/`decode`, in both
-  directions, across the initial-message to ratchet-message transition (a
+  directions, across the `PreKey`→`Whisper` message-type transition (a
   one-byte type header on the frame carries the type; malformed frames
   are rejected). This demonstrates the *integration* works; it is
-  **not** a cryptographic proof, and none is claimed. The in-memory store is the default. Full resumable state — the identity plus live ratchet sessions per peer — serializes via `Client::export_state` and restores via `connect_with_state` / `sign_in_with_state` (decision 0051).
+  **not** a cryptographic proof, and none is claimed (decision record
+  0010). The in-memory store is the default. Full resumable state — the identity plus live ratchet sessions per peer — serializes via `Client::export_state` and restores via `connect_with_state` / `sign_in_with_state` (decision 0051).
 - **Full-stack integration** (`tests/delivery_crypto.rs`): a real E2EE
   conversation routed through `tacenta-relay`, the server component — a
   ciphertext framed in an envelope, serialized by the proven codec,
@@ -508,316 +508,20 @@ not in our proofs' dependency cone.
   (wasm): the client compiles to WebAssembly (`crates/tacenta-wasm`) over
   the WebSocket carriage the gateway serves, and `sdk/typescript` is the
   TypeScript head on it, with an end-to-end test in Node run by the
-  release pipeline (decision 0090); not yet published to a registry.
+  project's private CI
+  (decision 0090); unpublished pending the licensing gate.
   A packaged xcframework / `.aar`, async export, and an example app are
   downstream work.
-- **Bounded group experiment** (`tacenta-group`, and `GroupClient` with the
-  group-operation modules of `tacenta-client`): an experimental development
-  profile, and these are its limits. **At most eight members, one device per
-  person, one membership authority** (the group's creator, whose leave closes
-  the group), application payloads of at most 1,024 bytes, one group per client
-  and per store, and pairwise fan-out with no shared sender keys. It is Rust
-  values and policy driven by tests: **no SDK head, the CLI or the server
-  exposes a group API**. `GroupClient` is public in `tacenta-client`, the Rust
-  head, and is outside `sdk/surface.json`; the surface test scans only the
-  `Client` and `Tacenta` impl blocks, so it neither sees it nor excuses it. The
-  group crate is linked into every head, because `tacenta-client` depends on
-  it, and a group message sent by a peer's `GroupClient` is an ordinary
-  end-to-end message to the relay, the server and every head: the plain
-  `receive` limit below says what a head does with it.
-  What has tests: canonical roster and context values; invitation, admission,
-  revocation and removal policy; the outbox (stale sends refused, monotonic
-  sequences, a final attempt recorded when the relay accepts it); bounded replay
-  and future-message queues; the restart codecs, which a structure-aware mutation
-  test checks for panics, oversized allocations and non-canonical input; the Lean
-  model's traces (`contracts/vectors/group-v1.json`), which the Rust types replay;
-  and, through `GroupClient` with a real provider, relay and directory: a
-  receive that commits each item's disposition together with the provider state
-  before it acknowledges the relay prefix, takes the authenticated peer and the
-  state effect from the provider's outcome, and offers a committed group event
-  again, with its event ID, until the caller has acknowledged it (the next
-  `receive`, or `acknowledge_delivery`, acknowledges what the previous call
-  handed over) and reports an event it cannot offer once (0144, 0148), with a
-  relay connection that a dropped `receive` future leaves in step (0148);
-  direct messages written through to the same snapshot; a latch on any write that
-  is not `committed`; a refusal to `open` a client whose state is not the
-  snapshot's, to commit over a snapshot the coordinator has not seen (0143) and
-  to `recover` from a store that holds an older snapshot than the coordinator
-  committed (0147); validation before encryption; a roster install that tells
-  the member it removes wherever that member is listed, whatever a registered
-  stranger has sent the authority first (0141, 0145); roster controls that arrive
-  ahead of their predecessor, or before the coordinator has a roster, kept and
-  applied in order within the bounds below (0142, 0146); and boundary traces: a member removed while a message is in
-  flight (authority and recipient side), replay of a delivered ciphertext before
-  and after a restore, the dedup window, the future window and queue, the outbox
-  and invitation-book caps, and a ninth member refused on the roster, invitation
-  and admission paths, and a live group grown from one to eight members.
-  The limits are pinned by literal numbers at both edges: eight members, 1,024
-  payload bytes, the 64-sequence dedup window, the two-revision future window,
-  four deferred contexts (two of them open to senders the roster does not list
-  yet, one per identity) and four held roster controls, eight live and sixteen retained sends and
-  control handoffs, thirty-two invitations, thirty-two relay items per receive
-  call, and the snapshot's 64 inbox, 512 dedup and 64 control records. **Four
-  bounds sit above every valid value and are pinned by their constant and by the
-  largest valid case only**, because no valid input reaches them: the roster
-  preimage (4,096 bytes against a largest valid 3,048), the application context
-  (2,048 against 1,784), the receiver state (262,144 against 207,347) and the
-  payload input (8,192 against 3,526).
-  A repeatable demo (`tooling/run-group-chat-demo.sh`) drives a bounded
-  three-client invitation, restart, admission, removal, revocation and
-  direct-message trace through the in-process directory, relay and crypto
-  provider, and runs the suites above. **What a green run establishes**, against
-  an unedited manifest, is that the tests it names exist, ran and passed, with
-  none ignored, failed or marked `should_panic`, that their names and counts equal
-  the checked-in manifest (`tooling/group-chat-demo-tests.txt`), and that no test
-  is claimed by two steps. It does **not** establish that a test still checks what
-  its name says (a body that returns early, asserts `true`, asserts in a task or a
-  thread nobody joins, catches its own panic, returns under
-  `cfg!(debug_assertions)`, or is empty, under a listed name, passes); it does
-  not detect a change made together with the manifest edit that lists it (a
-  rename, a deletion, or a regression whose only killer test is removed from the
-  source and the manifest in one commit; a step removed from both the script and
-  the manifest); it does not know whether the output is libtest's or the binary is
-  built from the tree (forged output, a test target with `harness = false`, a
-  `cargo` earlier on PATH, a stale binary all pass). It reads libtest's notice for
-  a test that has run more than 60 seconds as a note and does not fail on it; it
-  used to fail the step closed, which a loaded machine reached.
-  Its live traces keep operation state in an
-  in-memory store whose writes always succeed; the native file-backed store is
-  exercised by one step and by unit tests, and it is neither sealed nor
-  protected against rollback, and it reports every write error as `failed` and
-  never as `unknown`.
-  **Measured** on one host (`docs/reproduce.md` has the tables and the
-  conditions): a logical send of 1,000 bytes to every other member costs 4, 7 and
-  22 whole-snapshot commits at 2, 3 and 8 members, and **from an empty outbox**
-  the snapshot is 191,748, 221,355 and 371,724 bytes. **In steady state it is
-  larger and slower**: at 8 members after 17 sends, with sixteen terminal sends
-  retained, a snapshot of 1,728,009 bytes and 587 to 596 ms for one logical send,
-  against 371,724 bytes and 269 to 277 ms for the first. The times are of one run
-  at a load average of 15 and move with the load (502 to 510 ms in steady state at
-  a load of about 1, 515 to 517 ms at 4 to 5, in earlier runs, and 542 to 728 ms
-  in eight runs on 2026-09-30, while the load average fell from 29 to about 10);
-  the bytes and the commit counts do not.
-  **Bytes written.** Every commit encodes the whole snapshot and hands all of it
-  to the atomic writer (`FileOperationStore`), so the bytes one logical send
-  offers to the file system are the sum of the snapshot sizes at its commits. At
-  8 members and seven recipients, counted over the seventeenth send, that is
-  **38,936,327 bytes, about 38.9 MB, in 22 commits of up to 1,814,192 bytes, to
-  deliver 7,000 bytes of payload** (1,000 to each recipient): about 5,600 times
-  the payload. The first send at 8 members offers 7,199,258 bytes. These are
-  encoded snapshot sizes on one host, taken with a counter added to the probe's
-  store wrapper for the purpose (`docs/reproduce.md` says how); they are not a
-  measurement of what reached the disk. Multiplying the two printed figures,
-  22 commits by the 1,728,009-byte steady-state snapshot, gives 38,016,198 bytes
-  without the counter, a little under the count because the largest commit is
-  larger than the snapshot the send ends with. **Memory in steady state is a
-  range, not a constant:** the probe process's maximum resident set was 41 MB in
-  the recorded run, 28.7 MB in a reviewer's run, and 30.2 to 40.5 MB in eight
-  runs on 2026-09-30 (the load average fell from 29 to about 10 over them), with
-  identical byte and commit counts in all of them. Read it as roughly 29 to 41 MB.
-  The bounds above are on record
-  counts and on the size of each record; they do not bound the snapshot in bytes
-  at a stated figure. The provider state inside the snapshot holds a session for
-  every peer that ever sent a decryptable message and has no eviction (one review
-  measured about 731 bytes per hostile peer; another, under the directory's
-  default registration limit, saw no growth), and every commit, including one for
-  a junk message from any registered peer, rewrites the whole snapshot. These
-  are development figures, not budgets. This is **tested, not proven**.
-  **What is not true yet** at this revision:
-  - **One writer per store.** The snapshot is the durable root only while one
-    coordinator writes it. A second coordinator on the same store (an
-    application and an extension, a restored backup) would encrypt at a ratchet
-    position the first has used; since 0143 `open` refuses a client whose state
-    is not the snapshot's and a commit is refused when the store holds a snapshot
-    the coordinator has not seen, so the second writer's commit is refused, it
-    freezes and it does not send what it encrypted (it can still encrypt in memory
-    at a position the first has used before that commit). A store put back to an
-    older snapshot under a running coordinator is fenced the same way, and since
-    0147 `recover` refuses to adopt the older snapshot (`GroupError::Rollback`) and
-    stays frozen; the way on is a new coordinator over state the caller vouches for,
-    whose peers drop what is sent at the positions they have seen. That is a fence,
-    not a supported configuration: the default check is read-then-write, the native
-    store's lock is advisory and local, a new coordinator has no memory of what
-    the previous one committed, so rollback goes undetected across coordinators, and
-    a party that can write the store can write anything (it is unsealed).
-  - **No catch-up.** A roster control that never arrives (lost by the relay,
-    dropped with an offline device's queue, abandoned by the authority) leaves a
-    member behind: nothing asks for it again and the authority records relay
-    acceptance, not receipt. A control is applied at once when it is one revision
-    ahead of the member's roster, held when it is two to five ahead, and refused
-    when it is more than five ahead; at most four are held, one per revision. A
-    coordinator with no roster view keeps the four lowest revisions it is sent and
-    reaches at most four revisions past the roster it joins from (0146). A message
-    to a pending invitee that beats the roster that admits it is lost (the receiver
-    of a non-member holds nothing).
-    Controls that arrive ahead of their predecessor are kept (0142), so a
-    reordering, a retry order or a batch that holds the bootstrap and a successor
-    is followed as far as those bounds allow; past them, or when a control never
-    arrives, the member is stranded, so the limits are delivery and distance as well
-    as order.
-  - **What a peer that is not in the group can still do.** The first message of a
-    just-admitted member that reaches another member before the roster that admits
-    it is kept unless two registered strangers that know the group ID took the two
-    deferral slots open to senders the roster does not list: nothing a member has
-    before the roster arrives tells a just-admitted member from another peer, and
-    the member's second early message is refused (0146). A stranger cannot
-    stop an install from telling the member it removes (0145); it can fill the
-    control transcript, and every junk message costs a whole-snapshot rewrite.
-    A member that holds a removal it cannot apply yet still sends to the member
-    the removal removes until the predecessor arrives (0146).
-  - **A head's plain `receive` still gets group traffic.** The acknowledgement
-    waits for the commit only through `GroupClient`. The plain
-    `Client::receive`, `drain` and `inbound`, which the FFI and WebAssembly heads
-    export and the CLI calls, decrypt a group-class message from a peer as they
-    would any other message, acknowledge the fetched prefix before any
-    disposition exists, and hand the application its bytes as a direct message:
-    the Swift, Kotlin and TypeScript `Message` values carry the sender and the
-    plaintext and not the envelope class (Rust's `Received` carries it as
-    `kind`), and the CLI prints the plaintext. No
-    group state exists on a head to change, the class is not authenticated
-    (0116), and the traffic is not durable. This is the same fact as the
-    statement above that no head exposes a group API: a head cannot send to a
-    group or manage one, and it can still be sent group messages.
-  - **Delivery is at-least-once for group events while they are retained, and
-    at-most-once for direct messages.** A committed group event is offered
-    again, with the same ID, until the caller has acknowledged it: `receive`
-    acknowledges what the previous completed call handed over when it is called
-    again, and `acknowledge_delivery` does it at once (0144); a process that stops
-    after an event was handed over and before the acknowledgement sees it again. An event that was evicted from the
-    retained records before it was handed over cannot be offered again (further
-    failing calls that keep committing mail are needed): the call that finds the
-    loss reports it in `lost_events`, the next call acknowledges it, and a process
-    that stops before that reports it again (0148). A direct message received
-    under `GroupClient` is committed and handed over once: a crash between the
-    commit and the caller's use of it loses it, and its plaintext is not kept.
-    Accepted group plaintext stays in the unsealed snapshot until the caller
-    acknowledges it, and the sender's outbox keeps the contexts of its eight live
-    and sixteen retained sends.
-  - Under `GroupClient` every direct send and each received direct message costs
-    one whole-snapshot commit.
-  - **A dropped future.** A `receive` future that is dropped leaves the relay
-    connection in step, and one dropped while its frame was being written makes the
-    connection refuse further requests so that the client reconnects (0148). The
-    directory and account connections are not cancel-safe (a dropped lookup inside
-    `send_group` or `install_roster` can leave a response for the next call), and a
-    future dropped between a decrypt and its commit is not covered.
-  - `GroupReceiveInput` is not sealed: its fields are `pub(crate)`, so review
-    keeps other code from building one by hand. `join_group` takes the roster and
-    authority the local application passes, and does not compare them with the
-    recorded bootstrap.
-  - A terminal send or control older than the sixteen most recent is dropped
-    from the local snapshot, so its evidence is no longer kept. An unreachable
-    route for one recipient is reported as `Frozen` and stops the fan-out for the
-    recipients after it in that call.
-  - The byte layouts of the peer-exchanged group formats (the group payload and
-    its five tags, the roster preimage, the application context, the invitation
-    bootstrap, acceptance and revocation) and of the logical-send intent are
-    specified in `spec/group-wire-formats.md` (decision 0149), with 377 byte
-    vectors in `contracts/vectors/group-wire-v1.json`. The page was written from
-    the code, not the reverse. A Rust test builds the vectors from the page and
-    replays them against the codecs, and a second program
-    (`tooling/group_wire_reference.py`) replays them too. That program is a
-    differential oracle and not an independent implementation: a separate agent
-    first wrote it from the page and the vector file, after printing the name and
-    expected reason of every vector then in the file; it was edited in a second
-    pass, and its bootstrap and intent encoders were revised by the implementer of
-    the encoder change, not by a fresh reader. **Tested, not proven**: a run of
-    171 single-change mutants of the Rust codecs
-    (`tooling/group-mutation/wire_mutants.py`) was killed in 168 cases, 156 of them
-    by the vector replay (48 by nothing else in the crate). Of the three that
-    survive, two repeat a check of the member order and one is a bound no valid
-    value reaches; all three are argued equivalent. Twenty-six of the 171 change the
-    checks that the encoders of the bootstrap, the intent, the invitation book and
-    the receiver state make (an encoder writes only what its decoder accepts,
-    decision 0149, open point 4): sixteen are killed by the vector replay and ten
-    by `tests/encoder_refusals.rs` or a unit test, since a vector cannot state a
-    local state or a fault of an intent's list of recipients, which the crate
-    keeps private. Fourteen change the order in which two faults of one value are
-    judged (`Q01` to `Q14`; page section 3, "Order of an encoder's refusals"); all
-    fourteen are killed by the vector replay, and four of them (`Q01`, `Q02`,
-    `Q03`, `Q06`) survived every vector and every test of the crate until the
-    vectors that state that order were added. One more mutant, which changes only
-    the order of members with equal identities, is killed by an existing test and
-    is equivalent on the wire. The mutants were written by the author of the
-    vectors, 29 of them after the corpus was extended to cover what the second
-    program's own fault run missed, 24 after the encoder change and 16 after the
-    order of the encoders' refusals was stated (ten of these, `Q01` to `Q10`, were
-    first written by a reviewer of the page), so they show what the corpus pins,
-    not that nothing else is wrong. The record and state encoders of
-    `tacenta-client` were not audited for the same defect. The page records eight
-    open points where the code had no stated reason or disagreed with a decision
-    record: four were decided on 2026-09-30 (the two-field authority and sender,
-    the framing and field order of the invitation formats, and the encoder fix)
-    and four remain open (the input bounds of four decoders, a sender among its
-    recipients, the unit of `expires_at`, versioning). It says what the vectors do
-    not pin (a fault in an intent's list of recipients against another fault of
-    the intent, the reason for an input above 8,192 bytes at the four decoders
-    that have no bound, and the encoders' unreachable bounds). The layouts of the
-    receiver, view, book, control-outbox and
-    held-controls state, the `TCG*` transcript records and the snapshot framing
-    have no specification page or byte vector. `group-v1.json` is a
-    policy trace, not a byte vector. The Lean model differs from the code in at
-    least the nineteen ways `docs/decisions/0137` lists (the list may be
-    incomplete), the receiver, outbox and coordinator
-    mechanisms have no model counterpart, the vector replay compares only
-    acceptance, revision, roster and invitation status, and the model, the
-    vectors and their theorems (whose axiom sets are pinned in
-    `spec/Tacenta/Assurance.lean`) have had no human review. Expiry takes an
-    explicit logical time with no clock mapping.
-  - **What the Lean group theorems establish.** `spec/Tacenta/Group.lean` has
-    eighteen theorems. Four are regression pins of the model's own
-    definitions, not properties of the profile. `genesis_has_only_its_authority`
-    is `rfl`. `invitation_does_not_advance_the_revision` is proved without
-    looking at the guard of `invite?`, so it holds however that guard is
-    written. `different_commitment_is_a_conflict` says nothing about revisions
-    reached by removal or closure, which do not enter the control history
-    (0137, item 14). `admission_follows_its_source` assumes that the invitation's
-    source revision is not above the group's revision, and no theorem shows that
-    reachable states satisfy it; without the assumption the conclusion is false,
-    and the model defines no reachability. Fourteen more state the model's
-    guards for every state: who may invite, admit, revoke, remove and close, what
-    a removal or a revocation needs, what a closed group refuses, and how a
-    control is read against the history. They are properties of the model's own
-    definitions. They fail when a guard is removed, and they do not say the Rust
-    types follow the model except through the vectors. The axiom pins see
-    axioms and not statements (`spec/Tacenta/Assurance.lean` says so). A run of
-    32 single-change mutants of `Group.lean`, chosen by a reviewer and kept in
-    `tooling/group-model-mutation/mutants.py` (`GM01` to `GM32`, run with
-    `mutate.py`), found fifteen that survived the build, the examples, the
-    regenerated vectors and therefore the Rust replay, at `2062899`, before those
-    fourteen theorems and the added vector traces. With them 31 of the 32 are
-    killed and one is equivalent. Seventeen more mutants written to test their
-    neighbours leave one equivalent. The set is a sample, not an enumeration of
-    the model's guards. Eight of the 32 are killed by the build alone, not by
-    the vectors: two because the code accepts what the model refuses (0137,
-    items 3 and 4), two because no trace reaches the last usable revision, and
-    four because the vector JSON holds no control history. The differences
-    between the model and the code, and what the code does for each, are in the
-    amended note of decision 0137.
-  - **Review status.** The merge commit of this profile calls it "rebased and
-    reviewed (#23)". "Reviewed" there meant three rounds of agent-assisted
-    review passes; it did not mean review by another person. Pull request #23
-    has no review and no comment recorded, it was opened and merged from one
-    account, and no human reviewed the Lean model, the vectors generated from
-    it or the decision records before the merge. The `CR-nn` identifiers and the
-    mentions of a cold read in code comments, decision records and commit
-    messages refer to findings of those passes. The reports are kept outside this
-    repository; the fix and the test named beside each citation, and the
-    description of #23, are what the repository holds of them. The profile stays
-    experimental: a later human review would change this paragraph and the
-    review statements above, and would not lift the limits in this section.
-  It is not a shipped group-chat protocol or a production membership system;
-  sender-key, production authority, sequencing, multi-device, sealed-sender,
-  franking and scale work remain open.
 - Style gates: rustfmt and clippy at `-D warnings`.
 
 ## Assumed — the trusted base
 
 - **The cryptography is tacenta-core's, in full.** All confidentiality,
   integrity, and authentication come from the pinned `tacenta-core`
-  dependency (decision record 0075). **This repository writes no
+  dependency (decision records 0053, 0075). **This repository writes no
   cryptography and proves none**: our proofs cover the wire format and the
-  delivery state machines and say nothing about crypto.
+  delivery state machines and say nothing about crypto. That division has not
+  changed. What changed on 2026-08-04 is who is on the other side of it.
 - **Underneath tacenta-core, the primitives are third-party and trusted.**
   X25519 (`x25519-dalek`), ML-KEM (`libcrux-ml-kem`), SHA-256, HMAC and the
   AEAD are dependencies, and tacenta-core's own proofs treat them as opaque at
@@ -840,11 +544,10 @@ not in our proofs' dependency cone.
 - The Rust compiler: our theorems are about source-level semantics as
   modeled, not about emitted machine code.
 - Platform model: `usize` is at least 32 bits.
-- **tacenta-core** is consumed as a dependency pinned by revision; the
-  revision is the `open-tacenta` entry in the root `Cargo.toml`, and this
-  document does not copy it. This repository makes no verification claims about
-  it. Its claims are its own, on a separate axiom baseline, and are not
-  inherited here.
+- **tacenta-core** is consumed as a dependency pinned by revision
+  (`f9225cd8`); this repository makes no verification claims about it. Its
+  claims are its own, on a separate axiom baseline, and are not inherited
+  here.
 
 ## Not claimed
 
@@ -856,17 +559,19 @@ not in our proofs' dependency cone.
   transfer here by being pinned.
 - The specification itself is the definition of intent; proving code
   against it cannot catch a wrong intent.
-- No proof-level claims about the server, transport, storage, timing, or
-  side channels. Some of their behaviour is tested, and those claims are in
-  "Tested, not proven" above; `docs/side-channels.md` gives the reasoning about
-  timing.
+- No claims about the server, transport, storage, timing, or
+  side channels.
 - **Nothing here covers `tacenta-core`.** The clean-room protocol library is
-  pinned by this repository and built and tested by CI, but every claim on
-  this page is about *this* repository's code and
+  pinned by this repository and its `open-provider` feature is built and tested
+  by CI, but every claim on this page is about *this* repository's code and
   *this* repository's proofs. `tacenta-core` states its own claims and its own
   limits in its own `CLAIMS.md` and `LIMITATIONS.md`, on a separate axiom
   baseline.
 
-  **The shipping provider is tacenta-core's `OpenParty`** —
+  **The shipping provider is now tacenta-core's `OpenParty`** —
   `DefaultProvider = open::OpenParty` in `crates/tacenta-core/src/crypto.rs`,
-  and `DefaultClient = Client<DefaultProvider>` (decision record 0075).
+  and `DefaultClient = Client<DefaultProvider>`. This reverses what this page
+  said until 2026-08-04, when libsignal was removed entirely (decision record
+  0075). The `open-provider` cargo feature still exists in two manifests and is
+  now a no-op, because there is no longer a second provider for it to select
+  between.

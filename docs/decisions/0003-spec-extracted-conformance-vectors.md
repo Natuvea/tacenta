@@ -10,9 +10,10 @@ file. The direction is one-way: Lean specifies, Rust conforms.
 
 ## Considered
 
-- **Hand-written vectors.** They catch cross-implementation drift, but
-  the vectors themselves are only as right as the hand that wrote them —
-  when spec and vector disagree, nothing says which one is wrong.
+- **Hand-written vectors.** What the prototype did (its "golden wire
+  vectors"). They caught real cross-implementation drift, but the
+  vectors themselves were only as right as the hand that wrote them —
+  when spec and vector disagreed, nothing said which one was wrong.
 - **Rust generates, Lean checks.** Inverts authority: the implementation
   would define the format and the spec would trail it. That ordering is
   how specifications rot into documentation.

@@ -1,12 +1,13 @@
 # Protocol specification references
 
 The Signal protocol specifications, as published at signal.org and retrieved
-on 2026-07-24. These published documents are what
-`spec/Tacenta/Handshake.lean` and `spec/Tacenta/Ratchet.lean` were written
-from. The table pins the exact revision the Lean model targets by its SHA-256:
-fetch the linked PDF and compare its digest. The documents are not
-redistributed here; this file carries only the links and digests, since the
-documents are Signal's to distribute.
+on 2026-07-24. These published documents — never libsignal's source code —
+are what `spec/Tacenta/Handshake.lean` and `spec/Tacenta/Ratchet.lean` were
+written from. The table pins the exact revision the
+Lean model targets by its SHA-256, so an upstream revision can never silently
+move the goalposts: fetch the linked PDF and compare its digest. The private
+repository archives copies beside this file; the public repository carries
+only the links and digests, since the documents are Signal's to distribute.
 
 | Document | Revision (as published) | SHA-256 |
 | --- | --- | --- |
@@ -31,5 +32,6 @@ signed prekey (abstracted in our model, implemented by tacenta-core);
 **Sesame** is multi-device session management, relevant to the
 device/session model but not yet modelled.
 
-Contributors extending the protocol spec work from these documents and the
-standards they cite (tacenta-core's ADR-0003).
+Clean-room note: contributors extending the protocol spec should work
+from these documents. libsignal source code must not be used as a
+reference for spec work.

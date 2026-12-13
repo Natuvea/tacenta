@@ -66,6 +66,10 @@ fn server_outcomes_land_in_the_kind_an_app_expects() {
         ),
         (Error::SecureStore("altered".into()), ErrorKind::State),
         (
+            Error::UnexpectedIdentity(DeviceAddr::new("acme/twin", 1)),
+            ErrorKind::IdentityMismatch,
+        ),
+        (
             Error::StoreUnavailable("locked".into()),
             ErrorKind::StoreUnavailable,
         ),

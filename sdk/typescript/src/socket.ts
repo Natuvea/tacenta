@@ -26,8 +26,10 @@ export function openSocket(
   ws.onmessage = (event: MessageEvent) => {
     channel.push(new Uint8Array(event.data as ArrayBuffer));
   };
-  ws.onclose = () => channel.close();
-  ws.onerror = () => channel.close();
+  // The close code reaches the SDK: the gateway's rate-limit refusal is a
+  // close code, since a refused upgrade's HTTP status is not readable here.
+  ws.onclose = (event: CloseEvent) => channel.close(event.code);
+  ws.onerror = () => channel.close(undefined);
   return {
     send(bytes: Uint8Array) {
       if (open) ws.send(bytes);
@@ -41,19 +43,24 @@ export function openSocket(
 
 let initialised: Promise<void> | undefined;
 
-/** Load the WebAssembly module once: from the file next to it in Node, over fetch in a browser. */
+/** Load the WebAssembly module once, from the file next to it (Node only). */
 export function ready(): Promise<void> {
   if (!initialised) {
     initialised = (async () => {
-      const isNode = typeof process !== "undefined" && process.versions?.node !== undefined;
-      if (isNode) {
-        const { readFile } = await import("node:fs/promises");
-        const bytes = await readFile(new URL("../wasm/tacenta_bg.wasm", import.meta.url));
-        await init({ module_or_path: bytes });
-      } else {
-        await init();
-      }
+      const { readFile } = await import("node:fs/promises");
+      const bytes = await readFile(new URL("../wasm/tacenta_bg.wasm", import.meta.url));
+      await init({ module_or_path: bytes });
     })();
   }
   return initialised;
+}
+
+/**
+ * The document's URL for `server`: HTTPS, or plain HTTP for a development
+ * server on this machine (`localhost:4780`), as on every head.
+ */
+export function documentUrl(server: string): string {
+  const host = server.startsWith("[") ? server.slice(1, server.indexOf("]")) : server.split(":")[0];
+  const loopback = host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  return `${loopback ? "http" : "https"}://${server}/.well-known/tacenta`;
 }

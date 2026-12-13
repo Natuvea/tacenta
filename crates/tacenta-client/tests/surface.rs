@@ -1,7 +1,7 @@
 //! The Rust head checks itself against the surface manifest (decision 0090), in both directions: every Rust symbol `sdk/surface.json`
-//! names must be a public function in the named type's own `impl` block,
-//! and every public function in those blocks must be a row of the manifest
-//! or listed under `unlisted` with its reason. Parity with the other heads
+//! names must be a public function in the named facade type's own `impl`
+//! block (decision 0157), and every public function in those blocks must be
+//! a row of the manifest or listed under `unlisted` with its reason. Parity with the other heads
 //! is therefore a failing test, not a table someone updates, and the facade
 //! cannot grow unrecorded.
 
@@ -14,8 +14,8 @@ fn read(rel: &str) -> String {
 }
 
 /// The `pub fn` / `pub async fn` names inside every inherent `impl` block
-/// whose header matches `header` (a substring such as `impl Tacenta {` or
-/// `Client<P> {`), located by brace depth from the header line. Trait impls
+/// whose header matches `header` (a substring such as `impl Client {`),
+/// found by brace depth from the header line. Trait impls
 /// (`impl X for Y`) never match because the header test excludes ` for `.
 fn methods_of(source: &str, header: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -57,12 +57,11 @@ fn methods_of(source: &str, header: &str) -> BTreeSet<String> {
 fn the_rust_facade_and_the_manifest_agree_both_ways() {
     let manifest: serde_json::Value =
         serde_json::from_str(&read("../../sdk/surface.json")).expect("sdk/surface.json parses");
+    let facade = read("src/facade.rs");
     let pools = [
-        (
-            "Tacenta",
-            methods_of(&read("src/tenant.rs"), "impl Tacenta {"),
-        ),
-        ("Client", methods_of(&read("src/lib.rs"), "Client<P> {")),
+        ("Tenant", methods_of(&facade, "impl Tenant {")),
+        ("Client", methods_of(&facade, "impl Client {")),
+        ("Messages", methods_of(&facade, "impl Messages {")),
     ];
     assert!(
         pools.iter().all(|(_, p)| !p.is_empty()),
@@ -199,6 +198,7 @@ fn the_kind_names_are_the_manifests_typescript_column() {
         ErrorKind::ServerFailure,
         ErrorKind::State,
         ErrorKind::StoreUnavailable,
+        ErrorKind::UnsupportedPlatform,
         ErrorKind::InvalidArgument,
         ErrorKind::Internal,
     ];

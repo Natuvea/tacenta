@@ -1,7 +1,5 @@
 # 0029 — the first SDK binding: UniFFI (Swift / Kotlin)
 
-> The WebAssembly head (sdk/typescript) has since been built.
-
 ## Decision
 
 `tacenta-ffi` binds the [`tacenta-client`](../../crates/tacenta-client)
@@ -29,8 +27,8 @@ Two shape decisions:
 The Rust surface is exercised by `tests/binding.rs` — a full two-client
 conversation through the exact exported functions (`Client::connect`,
 `send`, `receive`), driven synchronously as a foreign caller would. The
-generated Swift is checked to compile: the `swift` CI job on a macOS
-runner builds `tacenta-ffi`, generates the Swift
+generated Swift is checked to compile: the `swift` CI job on the macOS
+runner (`tacenta-macos-1`) builds `tacenta-ffi`, generates the Swift
 bindings, and `swiftc -typecheck`s them. The type-check wires the generated
 modulemap explicitly (`-Xcc -fmodule-map-file=…`); a bare `-I` leaves the
 FFI module unresolved and the check silently passes over undefined symbols.

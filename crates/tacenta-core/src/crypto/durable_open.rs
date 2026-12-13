@@ -1,17 +1,24 @@
-//! A durable, crash-atomic wrapper around [`OpenParty`].
+//! A durable, crash-atomic wrapper around [`OpenParty`](crate::crypto::open::OpenParty).
 //!
 //! Nothing in `open-tacenta` or `OpenParty` writes to disk: `Session::export`,
 //! `PrekeyStore::to_bytes`, and `export_sessions`/`export_prekeys` all produce
 //! bytes and stop there. This module is what a real caller persists those
-//! bytes with, with the crash-safety the protocol asks for:
+//! bytes with, with the crash-safety gate 3 asks for:
 //! "authenticate, save session, mark the KEM prekey used, delete the
 //! one-time prekey" lands as one atomic unit, or none of it does.
 //!
-//! **This module has no production caller, and the reason is structural:**
+//! **This module has no production caller, and the reason is no longer the one
+//! written here until 2026-08-06.** That paragraph said `OpenParty` was behind
+//! the `open-provider` feature and off by default, and that `tacenta-echo` used
+//! `Client<Party>` over libsignal. Neither is true: `DefaultProvider` *is*
+//! `OpenParty` (decision 0075 removed libsignal entirely), and `open-provider`
+//! survives in two manifests as a no-op.
+//!
+//! The real reason is structural and was found by external review:
 //! `DurableOpenParty` is not a `CryptoProvider`, so `Client<P>` cannot take it
-//! at all. It is unusable from `Client` rather than merely unused. Decision
-//! 0077 makes the exported blob the persistence contract and puts the write
-//! sequence in [`crate::persist`], where every caller reaches it.
+//! at all. It is unusable rather than merely unused. Decision 0077 resolves that
+//! by making the exported blob the persistence contract and moving the write
+//! sequence into [`crate::persist`], where every caller reaches it.
 //!
 //! What stays here is the fault-injection harness: a full two-party
 //! conversation across a real restart of both sides, and a simulated crash
@@ -32,9 +39,8 @@
 //!
 //! ## At-rest scope
 //!
-//! Nothing here encrypts the files it writes. tacenta-core's
-//! `tacenta-spec/protocol/key-deletion.md` already states that erasure
-//! guarantees are in-memory-only and that
+//! Nothing here encrypts the files it writes. `key-deletion.md` (open-tacenta)
+//! already states that erasure guarantees are in-memory-only and that
 //! `Session::export`/`import` is a deliberate exception to that boundary, not
 //! a quiet expansion of it; this wrapper inherits that same boundary rather
 //! than resolving it. At-rest protection (disk encryption, or an
@@ -73,25 +79,29 @@ pub enum DurableError {
 ///
 /// # This type is not on a shipping path
 ///
-/// **Nothing a customer runs constructs it, and that is deliberate.** It is
-/// the reference integration and the fault-injection harness: its tests are
-/// the evidence that the write sequence in [`crate::persist`] is correct, and
-/// they are why that sequence can be trusted where it *is* used.
+/// **Nothing a customer runs constructs it, and that is now deliberate rather
+/// than pending.** It is the reference integration and the fault-injection
+/// harness: its tests are the evidence that the write sequence in
+/// [`crate::persist`] is correct, and they are why that sequence can be trusted
+/// where it *is* used.
 ///
 /// It is not a `CryptoProvider`, so `Client<P>` cannot take it. The trait's
 /// `generate`/`from_identity` have no room for a directory argument, and a
-/// durable store is a deployment choice layered on the provider rather than
-/// a provider of its own. Using this type directly means abandoning `Client`,
-/// which no shipping path does and no SDK user would.
+/// durable store is a deployment choice about one provider rather than another
+/// interchangeable provider the conformance oracle should compare against. That
+/// reasoning was sound when written; what did not happen is the sentence that
+/// followed it, "a real caller uses this type directly". Using it directly means
+/// abandoning `Client`, which no shipping path does and no SDK user would.
 ///
-/// **Decision 0077 makes the exported blob the persistence contract and puts
-/// the valuable part -- the write sequence -- in [`crate::persist`], where
-/// every caller reaches it.** Crash-atomic storage that only a type the SDK's
-/// own client cannot construct could reach would leave shipping callers to
-/// write bytes however they liked.
+/// External review found the consequence: careful crash-atomic storage,
+/// behind a type the SDK's own client cannot construct, while the path that
+/// ships left callers to write bytes however they liked. **Decision 0077 chose
+/// the blob as the persistence contract and moved the valuable part -- the
+/// write sequence -- into [`crate::persist`], where every caller reaches it.**
 ///
-/// If this type ever goes a release without being exercised, it should be
-/// deleted rather than left to imply an integration that does not exist.
+/// If this type ever goes a release without being either used or exercised, it
+/// should be deleted rather than left to imply an integration that does not
+/// exist.
 pub struct DurableOpenParty {
     inner: OpenParty,
     dir: PathBuf,
@@ -207,7 +217,7 @@ impl DurableOpenParty {
     }
 
     /// Decrypt from `peer`. If `framed` is an initial message, this is
-    /// exactly the protocol's named transaction: authenticate, save the new
+    /// exactly gate 3's named transaction: authenticate, save the new
     /// session, and consume the one-time prekeys it named, all reflected in
     /// the one atomic write `persist` performs -- so a crash before it
     /// completes leaves the prekeys and the session both as they were
@@ -404,7 +414,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The named write sequence, run for real rather than
+    /// Gate 3's own named sequence, run for real rather than
     /// assumed from the atomic-write primitive being sound in isolation:
     /// establishing a session as a responder both consumes a one-time
     /// prekey and creates a session, in one call. If the process dies after

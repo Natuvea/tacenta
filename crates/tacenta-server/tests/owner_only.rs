@@ -1,4 +1,5 @@
-//! The data directory and the snapshot files in it are owner-only.
+//! The data directory, the snapshot files and the journal in it are
+//! owner-only.
 //!
 //! **Why these tests start the server binary under `umask 000`.** The mode a
 //! new file or directory gets is the mode the program asks for with the
@@ -47,6 +48,7 @@ fn config(data_dir: &Path) -> Config {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     }
 }
@@ -88,7 +90,7 @@ fn run_server_under_open_umask(data_dir: &Path, probe: &Path) {
     assert!(status.success());
 
     // The shutdown snapshot is written before the process exits, so waiting for
-    // the exit waits for all three files.
+    // the exit waits for every file.
     let start = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -104,8 +106,19 @@ fn run_server_under_open_umask(data_dir: &Path, probe: &Path) {
     assert_eq!(mode(probe), 0o666, "the umask was not relaxed to 000");
 }
 
-fn assert_snapshots_owner_only(data_dir: &Path) {
-    for name in ["directory.snapshot", "relay.snapshot", "accounts.snapshot"] {
+const SNAPSHOTS: [&str; 4] = [
+    "accounts.snapshot",
+    "directory.snapshot",
+    "relay.snapshot",
+    "state.snapshot",
+];
+
+fn is_segment(name: &str) -> bool {
+    name.starts_with("journal-") && name.ends_with(".log")
+}
+
+fn assert_files_owner_only(data_dir: &Path) {
+    for name in SNAPSHOTS {
         let file = data_dir.join(name);
         assert!(file.exists(), "{name} was not written");
         assert_eq!(mode(&file), 0o600, "{name}");
@@ -114,16 +127,20 @@ fn assert_snapshots_owner_only(data_dir: &Path) {
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
+    let segments: Vec<&String> = names.iter().filter(|n| is_segment(n)).collect();
+    assert_eq!(segments.len(), 1, "one journal segment: {names:?}");
+    assert_eq!(mode(&data_dir.join(segments[0])), 0o600, "{}", segments[0]);
+    names.retain(|n| !is_segment(n));
     names.sort();
     assert_eq!(
-        names,
-        ["accounts.snapshot", "directory.snapshot", "relay.snapshot"],
-        "nothing but the snapshots should be left in the data directory"
+        names, SNAPSHOTS,
+        "nothing but the snapshots and the journal should be left in the data directory"
     );
 }
 
 /// A data directory the server creates is `0700`, and the files it writes
-/// there are `0600`, when the umask would allow anyone to read them.
+/// there (the snapshots and the journal segment) are `0600`, when the umask
+/// would allow anyone to read them.
 #[test]
 fn a_new_data_directory_and_its_snapshots_are_owner_only() {
     let base = scratch_dir();
@@ -134,13 +151,13 @@ fn a_new_data_directory_and_its_snapshots_are_owner_only() {
     run_server_under_open_umask(&data_dir, &probe);
 
     assert_eq!(mode(&data_dir), 0o700);
-    assert_snapshots_owner_only(&data_dir);
+    assert_files_owner_only(&data_dir);
     std::fs::remove_dir_all(&base).ok();
 }
 
 /// A directory that already exists keeps the mode it has: the server does not
-/// change it. Snapshot files that exist with a wide mode are replaced by
-/// `0600` ones the next time the server writes them.
+/// change it. Snapshot and journal files that exist with a wide mode are
+/// replaced by `0600` ones the next time the server writes them.
 #[tokio::test]
 async fn an_existing_directory_keeps_its_mode_and_its_files_are_tightened() {
     let base = scratch_dir();
@@ -148,19 +165,22 @@ async fn an_existing_directory_keeps_its_mode_and_its_files_are_tightened() {
     let data_dir = base.join("data");
     let probe = base.join("probe");
 
-    // Snapshots as an earlier version could have left them: valid, and
-    // with a wide mode, in a directory the operator made `0755`.
+    // Files as an earlier version could have left them: valid, and with a
+    // wide mode, in a directory the operator made `0755`.
     let seed = Server::bind(&config(&data_dir)).await.unwrap();
     seed.persist().unwrap();
     drop(seed);
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for name in ["directory.snapshot", "relay.snapshot", "accounts.snapshot"] {
-        std::fs::set_permissions(data_dir.join(name), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
+    let mut widened = 0;
+    for entry in std::fs::read_dir(&data_dir).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        widened += 1;
     }
+    assert_eq!(widened, SNAPSHOTS.len() + 1, "the snapshots and a segment");
     run_server_under_open_umask(&data_dir, &probe);
 
     assert_eq!(mode(&data_dir), 0o755, "an existing directory was changed");
-    assert_snapshots_owner_only(&data_dir);
+    assert_files_owner_only(&data_dir);
     std::fs::remove_dir_all(&base).ok();
 }

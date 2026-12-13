@@ -27,7 +27,7 @@ impl Lcg {
 }
 
 /// Drive `decode` over exhaustive short inputs and many random longer ones. A
-/// decoded value is passed to `check` (which asserts re-encode round-trips).
+/// decoded value is passed to `check` (used to assert re-encode round-trips).
 /// The test passing at all is the panic-freedom assertion.
 fn fuzz<T>(decode: impl Fn(&[u8]) -> Option<T>, check: impl Fn(&T)) {
     let _ = decode(&[]);

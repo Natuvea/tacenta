@@ -127,12 +127,13 @@ impl Relay {
     /// stream framing; only the surrounding headers are new. Devices are
     /// emitted in a deterministic order so snapshots are diffable.
     ///
-    /// **The format carries a version marker.** A queue has a `base` (messages
-    /// compacted away) as well as a resident tail and an inner cursor, and all
-    /// three must persist or a restored queue would report the wrong absolute
-    /// cursor and desync every client ack. The marker lets [`Relay::restore`]
-    /// still read a pre-compaction snapshot rather than treating it as corrupt
-    /// and refusing to boot.
+    /// **The format carries a version marker as of the compaction work.** A
+    /// queue now has a `base` (messages compacted away) as well as a resident
+    /// tail and an inner cursor, and all three must persist or a restored queue
+    /// would report the wrong absolute cursor and desync every client ack. The
+    /// marker lets [`Relay::restore`] still read a pre-compaction snapshot — the
+    /// one already on a running server — rather than treating it as corrupt and
+    /// refusing to boot.
     pub fn snapshot(&self) -> Vec<u8> {
         let mut devices: Vec<&DeviceAddr> = self.queues.keys().collect();
         devices.sort_by(|a, b| a.user.cmp(&b.user).then(a.device.cmp(&b.device)));
@@ -203,7 +204,7 @@ impl Relay {
         rest.is_empty().then_some(relay)
     }
 
-    /// Pre-versioned restore: per queue `[addr][u64 absolute_cursor][lp whole_log]`,
+    /// Legacy restore: per queue `[addr][u64 absolute_cursor][lp whole_log]`,
     /// `base = 0`. Replays the whole log and acks up to the cursor.
     fn restore_legacy(bytes: &[u8]) -> Option<Relay> {
         let (count, mut rest) = take_u32(bytes)?;

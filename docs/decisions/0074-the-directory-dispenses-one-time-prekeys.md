@@ -8,27 +8,34 @@ removes one from the pool and serves it; when the pool is empty the multi-use
 bundle is served instead, which is the sound fallback the protocol already
 relies on.
 
+(As first written this said "a pool of public one-time prekeys", served
+alongside a stored bundle. See *Refinement while implementing* below for why
+the pool holds whole bundles and why that is the better shape.)
+
 This is the record decision 0050 said this "deserves". 0050 chose to publish no
-one-time prekey at all rather than serve the same one to everybody, and called
-directory dispensing "correct, and where this ends up".
+one-time prekey at all rather than serve the same one to everybody, called
+directory dispensing "correct, and where this ends up", and deferred it. It has
+been deferred through the whole gate programme and is now the largest untouched
+item in the remediation ledger.
 
-## The problem a dispenser solves
+## What is wrong today
 
-A stored bundle that carries a one-time prekey is served to every requester
-until the first authenticated use, so a stateless directory hands the same
-"one-time" identifier to everyone who fetches in that window. The consequences
-run in both directions:
+`PrekeyStore::publish` takes `&self`. It returns the *last* one-time curve and
+KEM prekeys in the store and reserves nothing, so every requester between now
+and the first authenticated use is handed the same "one-time" identifiers.
+
+The consequences run in both directions:
 
 - **Legitimate messages fail.** The first initial message to arrive consumes
-  the prekey. Every other peer holding that bundle sends a message naming an
-  identifier the store no longer has, and gets `UnknownPrekeyId`.
+  the prekey. Every other peer already holding that bundle sends a message
+  naming an identifier the store no longer has, and gets `UnknownPrekeyId`.
 - **The property the key exists for does not hold.** A one-time prekey is
   supposed to be used once. Served repeatedly, it is a shared secret among
   everyone who fetched the bundle in that window.
 
-What a stateless directory lacks is an *allocation protocol*: an inventory
-contract, and an owner for the question of who is allowed to hand out which
-identifier.
+Internal review filed this, and named the missing piece precisely: there
+is no *allocation protocol*, no inventory contract, and no owner for the
+question of who is allowed to hand out which identifier.
 
 ## Why the directory, and why that is allowed
 
@@ -63,12 +70,12 @@ rather than a commit.
   which this does not remove. Dispensing makes that path rarer, which is what
   keeps the record's 1024-entry bound generous, but it does not replace it.
 
-## Why the pool holds whole bundles
+## Refinement while implementing: a pool of whole bundles
 
-A pool of bare one-time prekeys, with each lookup serving one *alongside* the
-stored bundle, would mean the directory parsing a bundle and rebuilding it with
-a prekey spliced in, and the directory holds opaque bytes precisely so it
-cannot do that (decision 0018).
+This record first said "a pool of public one-time prekeys", with each lookup
+serving one *alongside* the stored bundle. Implementing it showed that means the
+directory parsing a bundle and rebuilding it with a prekey spliced in, and the
+directory holds opaque bytes precisely so it cannot do that (decision 0018).
 
 **The pool holds complete bundles instead**, each carrying a one-time prekey no
 other entry carries. A lookup pops one whole bundle. Three things follow, all
@@ -76,7 +83,7 @@ of them better:
 
 - The directory never looks inside a cryptographic blob, so 0018's character
   survives the change in every sense except statelessness.
-- It works for any bundle format without knowing what it holds.
+- It works for either provider's bundle format without knowing which it holds.
 - It dispenses the one-time *curve* prekey and the one-time *KEM* prekey
   together. tacenta-core has both, and a pool of bare prekeys would have needed
   to special-case that; a pool of bundles gets it for free.
@@ -103,19 +110,25 @@ That is a directory holding more bytes, which is the cheap side of the trade.
 
 **The atomicity in step 2 is the whole decision.** A dispenser that reads then
 writes without a transaction serves duplicates under concurrency, which is the
-duplication this decision exists to prevent, wearing a server hat.
+defect being fixed wearing a server hat.
 
 ## Cost, stated rather than discovered
 
 - `tacenta-directory` gains per-device state and a mutating lookup, and the pop
-  must be atomic. The directory is in memory with file-snapshot persistence;
-  Postgres backs `tacenta-accounts` and nothing else. The atomicity therefore
-  comes from `&mut self` plus the mutex the server already holds. If the
-  directory is ever moved to a database, the pop must be a single statement.
+  must be atomic.
+
+  **This record first said the Postgres-backed directory needed the pop as a
+  single statement. There is no Postgres-backed directory.** The directory is
+  in memory with file-snapshot persistence; Postgres backs `tacenta-accounts`
+  and nothing else. The atomicity therefore comes from `&mut self` plus the
+  mutex the server already holds, and the phantom work item is withdrawn rather
+  than left for someone to go looking for. If the directory is ever moved to a
+  database, the single-statement requirement returns with it.
 - The directory protocol grows a deposit request carrying a batch of bundles.
   The bundle-fetch response does not change shape at all, which is a further
   dividend of pooling whole bundles. This is *our* directory protocol, not the
-  message layer.
+  message layer, so bundle-layer compatibility does not apply and no interoperability claim
+  is at stake.
 - `PrekeyStore::publish` splits: the client still needs a bundle-without-pool
   for the fallback path, and a way to emit a batch for upload.
 - Tests must include the concurrent case. A dispenser that is correct
@@ -135,7 +148,10 @@ the multi-use bundle to everyone, which is sound and costs only the extra
 forward secrecy a one-time key would have added; refusing to connect over it
 would trade a working session for a stronger one that is not available.
 
-**One behaviour to carry forward.** `publish_bundle` returns the multi-use
-bundle without a one-time prekey. A bundle served repeatedly must not carry
-one, which is decision 0050's position and this record's premise. One-time
-prekeys travel in the batch and are handed out singly.
+**One behavioural change to carry forward.** `publish_bundle` returns the
+multi-use bundle and no longer offers a one-time prekey. A bundle served
+repeatedly must not carry one, which was decision 0050's position and is this
+record's premise. One-time prekeys now travel in the batch and are handed out
+singly.
+
+The remediation ledger closes this item with it.

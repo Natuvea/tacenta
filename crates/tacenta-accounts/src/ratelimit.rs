@@ -29,15 +29,16 @@ const WINDOW_SECS: u64 = 60;
 /// The most keys the limiter will hold.
 ///
 /// **The map is keyed on an attacker-chosen identifier**, so without a cap an
-/// unauthenticated caller cycling identifiers would add a permanent entry per
-/// attempt. Sixty-four thousand keys is far above any honest failure volume
-/// and bounds the structure absolutely.
+/// unauthenticated caller cycling identifiers adds a permanent entry per
+/// attempt: found by internal audit 2026-08-06, with a test that left ten
+/// thousand dead entries resident. Sixty-four thousand keys is far above any
+/// honest failure volume and bounds the structure absolutely.
 const MAX_KEYS: usize = 64 * 1024;
 
 /// Failures per tenant per window above which the credential check is skipped
 /// entirely.
 ///
-/// **This exists because two correct defences combine into a lever.** Every
+/// **This exists because two correct defences compose into a lever.** Every
 /// failed sign-in runs argon2 at 19 MiB, including for identifiers that do not
 /// exist -- deliberately, since the dummy verify is what stops response time
 /// leaking whether an account exists. The per-identifier limiter cannot
@@ -144,7 +145,7 @@ impl RateLimiter {
     ///
     /// **This trades enumeration resistance for availability, and only while
     /// the flood lasts.** Above the ceiling the caller returns the same generic
-    /// error without running argon2 at all -- so response time stops masking
+    /// error without running argon2 at all -- so response time no longer masks
     /// whether the account exists, and an observer who can sustain two hundred
     /// failures a minute against one tenant can learn which identifiers are
     /// real. That is a worse position than the dummy verify gives, and a far
@@ -218,16 +219,16 @@ mod tests {
 }
 
 #[cfg(test)]
-mod limiter_tests {
+mod audit_tests {
     use super::*;
 
     /// **Dead entries are shed, so cycling identifiers cannot grow the map.**
     ///
-    /// `record_failure` prunes timestamps inside an entry and also removes
-    /// entries that can no longer block; pruning alone would leave ten
-    /// thousand distinct identifiers as ten thousand permanent entries. The
-    /// key is `(tenant, identifier)` and the identifier is attacker-chosen, so
-    /// that is reachable without authenticating.
+    /// Before 2026-08-06 `record_failure` pruned timestamps inside an entry and
+    /// never removed the entry, so ten thousand distinct identifiers left ten
+    /// thousand permanent entries. The key is `(tenant, identifier)` and the
+    /// identifier is attacker-chosen, so that was reachable without
+    /// authenticating.
     #[test]
     fn cycling_identifiers_does_not_grow_the_map_without_bound() {
         let mut limiter = RateLimiter::default();

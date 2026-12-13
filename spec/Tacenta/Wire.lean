@@ -58,7 +58,7 @@ strings the reader accepts. These say the accepted set is exactly the
 written one: re-encoding what a reader returned reproduces the very
 bytes it read, so no value has two spellings.
 
-That is what `encodeStream_decodeStream` is built from, and it is the
+That is what `decodeStream_canonical` is built from, and it is the
 property an authenticator over exact bytes needs. Without it a peer
 could re-spell a frame, keep its meaning, and change its bytes. -/
 
@@ -197,7 +197,7 @@ The reassembly is its own lemma rather than a block inside the main
 proof, and that is not a matter of taste. Inline, the closing step
 unfolds `encode` and rebuilds the byte string in a context carrying the
 whole case analysis, and the resulting term is large enough to trip the
-kernel's recursion limit. Stated over
+kernel's recursion limit -- the backlog records the bisect. Stated over
 abstract header bytes it has no case analysis to carry, and the main
 proof closes by applying it. -/
 

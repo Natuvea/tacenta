@@ -16,7 +16,7 @@
 //!   follow `TACENTA_*_PORT`, the server's own names. The document is what a
 //!   client fetches at `/.well-known/tacenta` to learn where to connect
 //!   (decision 0090). The gateway asserts the server's TLS mode; it
-//!   cannot see it, so the two must be configured together.
+//!   cannot see it, so the two must be configured together (compose does).
 //! - `GATEWAY_SERVICE_WS` — the WebSocket base URL the document offers:
 //!   derived as `wss://{host}/v1/ws` for a named host with TLS and as
 //!   `ws://127.0.0.1:{bind port}/v1/ws` for the loopback development
@@ -24,7 +24,10 @@
 //!   paths then answer 404.
 //! - `GATEWAY_UPSTREAM_HOST` — where the gateway itself dials the four
 //!   services for that carriage, when the document's public host is not
-//!   the way to reach them from here (an internal name).
+//!   the way to reach them from here (`server`, in compose).
+//! - `GATEWAY_DIRECTORY_UPGRADES_PER_HOUR` — directory connections over the
+//!   WebSocket carriage allowed per client IP per hour (default 120). Raise
+//!   it where many clients share one address (carrier-grade NAT, an office).
 //!
 //! Terminate TLS at a front proxy that also sets `X-Forwarded-For`; the request
 //! body carries a plaintext password.
@@ -250,7 +253,7 @@ mod tests {
         )
         .unwrap();
         let doc = with(&[
-            ("GATEWAY_SERVICE_HOST", "chat.example"),
+            ("GATEWAY_SERVICE_HOST", "chat.internal"),
             ("GATEWAY_SERVICE_TLS", "private-ca"),
             ("GATEWAY_SERVICE_CERT", pem.to_str().unwrap()),
         ])
@@ -260,14 +263,14 @@ mod tests {
         );
         assert_eq!(doc.to_owned().tls.to_string(), "private-ca");
         let err = with(&[
-            ("GATEWAY_SERVICE_HOST", "chat.example"),
+            ("GATEWAY_SERVICE_HOST", "chat.internal"),
             ("GATEWAY_SERVICE_TLS", "private-ca"),
         ])
         .unwrap_err();
         assert!(err.contains("GATEWAY_SERVICE_CERT"), "{err}");
         std::fs::write(&pem, "not a certificate").unwrap();
         let err = with(&[
-            ("GATEWAY_SERVICE_HOST", "chat.example"),
+            ("GATEWAY_SERVICE_HOST", "chat.internal"),
             ("GATEWAY_SERVICE_TLS", "private-ca"),
             ("GATEWAY_SERVICE_CERT", pem.to_str().unwrap()),
         ])

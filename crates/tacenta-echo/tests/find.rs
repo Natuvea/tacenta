@@ -25,6 +25,7 @@ async fn a_user_finds_the_echo_bot_and_messages_it() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await

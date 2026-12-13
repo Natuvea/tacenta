@@ -24,8 +24,8 @@ makes it provable, and the mission alone does not.
 
 Layer 4 is what makes the other three worth anything. **Lean proofs without it
 do not prove the code; Aeneas translation without security theorems proves only
-local behaviour.** The two halves are separate deliverables and are never
-described as one thing.
+local behaviour.** This repository has had both halves separately and has been
+tempted to describe them as one thing.
 
 ## What the core avoids
 
@@ -44,31 +44,33 @@ fn receive(
 ```
 
 Authentication and durable commit happen outside it. **This makes rollback a
-structural property rather than a convention**: a convention is written down
-and depends on every caller honouring it; a candidate state that is adopted
-only on success depends on nothing.
+structural property rather than a convention**, which is the whole lesson of the
+four state-commitment defects found this week: each was a convention, each was
+written down, and each was broken.
 
-## The current scope of the principle
+## What violates this today
 
-Stated plainly, because a principle whose current scope is unlisted is an
+Stated plainly, because a principle whose current violations are unlisted is an
 aspiration.
 
-**Two receive paths in tacenta-core are not yet proof-shaped.**
-`tacenta-ratchet::receive` and `tacenta-spqr::State::receive` take `&mut`. They are safe because every caller
-clones first, and `tacenta-core/AUTHENTICATION-BOUNDARY.md` records that as a
-property of the callers. Under this principle that is a boundary to close
-rather than a caveat to document: the whole point is that safety stops
-depending on who calls.
+**Two receive paths are not proof-shaped.** `tacenta-ratchet::receive` and
+`tacenta-spqr::State::receive` take `&mut`. They are safe today because every
+caller clones first, and `AUTHENTICATION-BOUNDARY.md` records that as a property
+of the callers. Under this principle that is a violation to fix rather than a
+caveat to document: the whole point is that safety stops depending on who calls.
 
-**The translation pipeline runs in tacenta-core's verification workflow.**
-Under this principle, fresh translation and every refinement proof run on
-every change that could affect them.
+**The translation pipeline is not required CI.** the verification workflow runs nightly and on
+a path filter. Worse, `main` has no branch protection at all, so no check is
+required on either repository. Fresh translation and every refinement proof must
+run on every change that could affect them.
 
-**Serialization is outside the verified core.** Nothing is proved from wire
-bytes, which is exactly the gap the protobuf decision below turns on.
+**Serialization is outside the verified core.** Nothing is proved from wire bytes
+today, which is exactly the gap the protobuf decision below turns on.
 
-**The session orchestration is outside the core entirely.** That is the shape
-of the current boundary and it is where the next tier of work belongs.
+**The session orchestration is outside the core entirely.** All four
+state-commitment defects lived there, and none was reachable by any proof. That
+is the honest shape of the current boundary and it is where the next tier of
+work belongs.
 
 ## The protobuf fork, and its consequence for claims
 
@@ -82,9 +84,8 @@ Two branches, and they differ in what may be said afterwards:
    no end-to-end refinement from wire bytes may be claimed.**
 
 Either is defensible. What is not defensible is taking the second and describing
-the result as the first. Whichever is chosen goes in
-`tacenta-proofs/LIMITATIONS.md` and the claim ledger before the code lands, not
-after.
+the result as the first. Whichever is chosen goes in `LIMITATIONS.md` and the
+claim ledger before the code lands, not after.
 
 ## What Lean and Aeneas will not give us
 
@@ -95,8 +96,8 @@ assumes an unforgeable MAC proves nothing about the MAC, and a proof about a
 state machine says nothing about whether its secrets were erased or how long a
 comparison took.
 
-`tacenta-proofs/LIMITATIONS.md` carries these in prose. Prose is the starting
-form of a contract, not its final one.
+Some of this exists in prose in `LIMITATIONS.md`. Prose is where it started for
+the state-commitment rule too.
 
 ## The compact form
 
@@ -104,7 +105,8 @@ form of a contract, not its final one.
 > core; Lean specification and refinement; explicit trusted boundaries; no
 > security claim beyond the proved scope.
 
-The last clause is the one that binds hardest.
+The last clause is the one that binds hardest, and it is the one this project
+has needed most.
 
 ## What would reopen this
 

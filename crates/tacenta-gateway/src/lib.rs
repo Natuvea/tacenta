@@ -38,7 +38,11 @@
 //! directory's per-source registration throttle (decision 0079) would pool
 //! all carriage clients into one bucket; the gateway therefore throttles
 //! directory upgrades per client IP itself, with a ceiling loose enough for
-//! reconnects and tight enough to bound a single abuser.
+//! reconnects and tight enough to bound a single abuser. A connection over
+//! the ceiling is accepted and closed at once with code 4429, which every
+//! head reports as `rateLimited`: a JavaScript WebSocket cannot read the
+//! status of a refused upgrade, so an HTTP 429 reached TypeScript as an
+//! unexplained close.
 //!
 //! Signup is throttled **per client IP** (the source address the account TCP
 //! service never sees), which is the natural home for the signup-throttling the
@@ -82,10 +86,25 @@ pub struct GatewayState {
 /// abuser well above what a flapping network costs a real user.
 const DIRECTORY_UPGRADES_PER_HOUR: usize = 120;
 
+/// The close code for a rate-limited carriage connection; the transport's,
+/// which every head maps to `rateLimited`.
+const CLOSE_RATE_LIMITED: u16 = tacenta_transport::CLOSE_RATE_LIMITED;
+
+/// The directory-upgrade ceiling: `GATEWAY_DIRECTORY_UPGRADES_PER_HOUR` if
+/// set to a positive number, else [`DIRECTORY_UPGRADES_PER_HOUR`]. Raise it
+/// where many clients share one address (carrier-grade NAT, an office).
+fn directory_upgrades_per_hour() -> usize {
+    std::env::var("GATEWAY_DIRECTORY_UPGRADES_PER_HOUR")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DIRECTORY_UPGRADES_PER_HOUR)
+}
+
 /// Where the gateway itself dials the four services for the WebSocket
 /// carriage, and how it trusts them: the document's addresses and trust,
-/// with the host optionally replaced by an internal name that the document's
-/// public name resolves to from outside.
+/// with the host optionally replaced by an internal name (`server`, in
+/// compose) that the document's public name resolves to from outside.
 pub struct Upstream {
     directory: String,
     relay: String,
@@ -165,7 +184,7 @@ impl GatewayState {
             store,
             limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
             directory_limiter: Arc::new(Mutex::new(IpRateLimiter::with_limit(
-                DIRECTORY_UPGRADES_PER_HOUR,
+                directory_upgrades_per_hour(),
             ))),
             service: Arc::new(service),
             upstream: Arc::new(upstream),
@@ -201,7 +220,17 @@ async fn ws_service(
             .expect("gateway directory limiter poisoned")
             .check_and_record(&ip);
         if over {
-            return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            // Refused with a close code, not an HTTP 429: a JavaScript
+            // WebSocket cannot read a refused upgrade's status, and every
+            // head reads a close code, so each reports `rateLimited`.
+            return ws.on_upgrade(|mut socket| async move {
+                let _ = socket
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: CLOSE_RATE_LIMITED,
+                        reason: "rate_limited".into(),
+                    })))
+                    .await;
+            });
         }
     }
     // Dial first: a service that is down is a 502 the client and the
@@ -396,19 +425,19 @@ fn throttled(state: &GatewayState, headers: &HeaderMap) -> bool {
     limiter.check_and_record(&ip)
 }
 
-/// The address to throttle on: the rightmost `X-Forwarded-For` entry, the
-/// one the nearest proxy appended, or a single shared bucket if the header
-/// is absent (no proxy in front; a single bucket is the safe, if blunt,
-/// default).
+/// The client IP for rate-limiting: the left-most `X-Forwarded-For` entry a
+/// trusted front proxy set, or a single shared bucket if absent. (Absent means
+/// no proxy in front — a single bucket is the safe, if blunt, default.)
+/// The address to throttle on.
 ///
-/// **`x-forwarded-for` is written by the client, and only its rightmost
-/// element is trusted.** A front proxy *appends* the peer it saw rather than
-/// replacing the header, so a request arriving with `x-forwarded-for:
-/// 10.0.0.1` reaches the gateway as `10.0.0.1, <real client>` and the first
-/// element is whatever the caller chose. Trusting it would have two
-/// consequences, both reachable without authenticating on a public endpoint:
-/// the throttle could be bypassed entirely by varying the header per request,
-/// and every distinct value would add a permanent entry to the limiter's map.
+/// **`x-forwarded-for` is written by the client, and this used to trust the
+/// first element of it.** Caddy *appends* the peer it saw rather than replacing
+/// the header, so a request arriving with `x-forwarded-for: 10.0.0.1` reaches
+/// the gateway as `10.0.0.1, <real client>` and the first element is whatever
+/// the attacker chose. Two consequences, both reachable without
+/// authenticating on a public endpoint: the throttle could be bypassed
+/// entirely by varying the header per request, and every distinct value added a
+/// permanent entry to the limiter's map. Internal audit, 2026-08-06.
 ///
 /// **The rightmost element is the trustworthy one**, because it is the one the
 /// nearest proxy added; everything to its left is hearsay from further out.
@@ -428,19 +457,21 @@ fn client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "shared".to_owned())
 }
 
-/// Emit one signup event to stderr. **Aggregate signal only** — never an
-/// email, IP, username, key, or any other field from the request. The whole
-/// line is `event` + `outcome`, so counting signup outcomes is a grep over
-/// the log without the instrumentation ever touching a user's data. The
-/// browser sends nothing to anyone; the server counts its own outcomes.
-/// Counts are the process's stderr history, not a
-/// persisted metric — durable only as far as the log is.
+/// Emit one funnel event to stderr (captured durably by journald under
+/// systemd). **Aggregate signal only** — never an email, IP, username, key, or
+/// any other field from the request. The whole line is `event` + `outcome`, so
+/// counting conversions and drop-offs is a `journalctl | grep 'funnel '` away
+/// without the instrumentation ever touching a user's data. This is the
+/// first-party, no-third-party, no-cookie funnel visibility the site's privacy
+/// posture requires (the browser sends nothing to anyone; the server counts its
+/// own outcomes). Counts are the process's stderr history, not a persisted
+/// metric — restart-durable only via the log, which is the honest first cut.
 fn funnel(event: &str, outcome: &str) {
     eprintln!("funnel event={event} outcome={outcome}");
 }
 
 /// The coarse outcome label for a signup result — the single source of truth for
-/// both the client-facing reason and the stderr event, so the two cannot drift.
+/// both the client-facing reason and the funnel event, so the two cannot drift.
 fn signup_outcome(e: &SignupError) -> &'static str {
     match e {
         SignupError::UsernameTaken => "username_taken",
@@ -492,7 +523,7 @@ async fn create_tenant(
 /// Map a signup failure to an HTTP status + coarse reason. `409` for a taken
 /// identifier, `422` for invalid input; `UnknownTenant` cannot occur here
 /// (tenant signup has no parent tenant). The reason string is `signup_outcome`,
-/// shared with the stderr event.
+/// shared with the funnel event.
 fn signup_error(e: SignupError) -> Response {
     let status = match e {
         SignupError::UsernameTaken | SignupError::EmailTaken => StatusCode::CONFLICT,
@@ -591,7 +622,7 @@ async fn create_key(
     match state.store.create_api_key(&tenant, label).await {
         Ok(key) => {
             // Activation: a signed-up tenant is now minting a key to use, the
-            // step past signup that matters most.
+            // funnel step past signup that matters most.
             funnel("activation", "key_created");
             (
                 StatusCode::CREATED,
@@ -766,7 +797,7 @@ mod tests {
         let app = app(state(), &["http://localhost:4321".to_string()]);
         let (status, json) = post_tenants(
             app,
-            "192.0.2.4",
+            "1.2.3.4",
             r#"{"username":"acme","email":"admin@acme.example","password":"correct horse"}"#,
         )
         .await;
@@ -781,7 +812,7 @@ mod tests {
         let app1 = app(st.clone(), &[]);
         let _ = post_tenants(
             app1,
-            "192.0.2.4",
+            "1.2.3.4",
             r#"{"username":"acme","email":"a@acme.example","password":"correct horse"}"#,
         )
         .await;
@@ -789,7 +820,7 @@ mod tests {
         let app2 = app(st, &[]);
         let (status, json) = post_tenants(
             app2,
-            "192.0.2.8",
+            "5.6.7.8",
             r#"{"username":"acme","email":"other@acme.example","password":"correct horse"}"#,
         )
         .await;
@@ -802,7 +833,7 @@ mod tests {
         let app = app(state(), &[]);
         let (status, json) = post_tenants(
             app,
-            "192.0.2.4",
+            "1.2.3.4",
             r#"{"username":"acme","email":"not-an-email","password":"correct horse"}"#,
         )
         .await;
@@ -815,7 +846,7 @@ mod tests {
         let st = state();
         // The default ceiling is small; exhaust it from one IP with invalid
         // bodies (cheap — they never reach argon2) and confirm the next is 429.
-        let ip = "198.51.100.9";
+        let ip = "9.9.9.9";
         let mut last = StatusCode::OK;
         for _ in 0..10 {
             let app = app(st.clone(), &[]);
@@ -832,7 +863,7 @@ mod tests {
         let app = app(st, &[]);
         let (status, _) = post_tenants(
             app,
-            "198.51.100.8",
+            "8.8.8.8",
             r#"{"username":"ab","email":"x","password":"short"}"#,
         )
         .await;
@@ -938,14 +969,14 @@ mod client_ip_tests {
         h
     }
 
-    /// **The bypass a first-element read would allow.** A front proxy appends
-    /// the peer it saw, so a client that sends its own `x-forwarded-for` puts a
-    /// value of its choosing to the *left* of the real one. Reading the first
-    /// element would let a caller pick a fresh throttle bucket per request.
+    /// **The bypass, as it worked until 2026-08-06.** Caddy appends the peer it
+    /// saw, so a client that sends its own `x-forwarded-for` puts a value of its
+    /// choosing to the *left* of the real one. Reading the first element let a
+    /// caller pick a fresh throttle bucket per request.
     #[test]
     fn a_client_supplied_prefix_cannot_choose_the_bucket() {
-        let spoofed = client_ip(&headers("192.0.2.4, 203.0.113.7"));
-        let also_spoofed = client_ip(&headers("192.0.2.9, 203.0.113.7"));
+        let spoofed = client_ip(&headers("1.2.3.4, 203.0.113.7"));
+        let also_spoofed = client_ip(&headers("9.9.9.9, 203.0.113.7"));
         assert_eq!(
             spoofed, also_spoofed,
             "varying the prepended value must not change the bucket"

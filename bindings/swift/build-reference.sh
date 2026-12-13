@@ -6,8 +6,9 @@
 # Needs dist/ from build-xcframework.sh (the module compiles against it).
 # Builds from the symbol graph `swift build` emits and runs `docc` directly,
 # rather than `xcodebuild docbuild -scheme`: the latter needs a full-Xcode
-# scheme and destination, while `swift build` and `xcrun docc` are the same
-# tools the package already builds with. The output is a self-contained site whose
+# scheme/destination that a CI runner may not resolve ("Supported platforms
+# ... empty"), while `swift build` and `xcrun docc` are the same tools the
+# package already builds with. The output is a self-contained site whose
 # links assume the hosting path below.
 set -euo pipefail
 # Resolve the output path against the caller's directory *before* cd, so a

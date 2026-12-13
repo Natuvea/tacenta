@@ -16,6 +16,11 @@ name = "tacenta_ffi"
 # xcframework (an iOS app links the SDK statically), lib for the tests.
 crate-type = ["cdylib", "staticlib", "lib"]
 
+[features]
+# What the cross-language harness drives beyond the app surface; never
+# enabled in a release build.
+harness = []
+
 [dependencies]
 tacenta-client = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

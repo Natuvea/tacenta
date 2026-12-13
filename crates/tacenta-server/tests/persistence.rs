@@ -40,6 +40,7 @@ async fn registrations_survive_a_restart() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     };
 
@@ -135,6 +136,7 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     };
 
@@ -142,9 +144,10 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
     server.persist().unwrap();
 
     // Junk where the snapshot is, and a second name for that same file. If it
-    // ended up as the snapshot the load below would reject it.
-    let snapshot = data_dir.join("relay.snapshot");
-    let held = data_dir.join("relay.snapshot.held");
+    // ended up as the snapshot the load below would reject it. The combined
+    // state snapshot is the one a start loads.
+    let snapshot = data_dir.join("state.snapshot");
+    let held = data_dir.join("state.snapshot.held");
     std::fs::write(&snapshot, b"not a snapshot").unwrap();
     std::fs::hard_link(&snapshot, &held).unwrap();
 
@@ -161,10 +164,17 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
         b"not a snapshot",
         "the persist did not replace the junk snapshot"
     );
+    // The journal segment's name carries a sequence number; count it apart.
     let mut names: Vec<String> = std::fs::read_dir(&data_dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
+    let segments = names
+        .iter()
+        .filter(|n| n.starts_with("journal-") && n.ends_with(".log"))
+        .count();
+    assert_eq!(segments, 1, "{names:?}");
+    names.retain(|n| !n.starts_with("journal-"));
     names.sort();
     assert_eq!(
         names,
@@ -172,7 +182,8 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
             "accounts.snapshot",
             "directory.snapshot",
             "relay.snapshot",
-            "relay.snapshot.held"
+            "state.snapshot",
+            "state.snapshot.held"
         ],
         "a temp file was left behind"
     );
@@ -209,6 +220,7 @@ async fn a_truncated_snapshot_stops_the_server_starting() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     };
 
@@ -217,18 +229,25 @@ async fn a_truncated_snapshot_stops_the_server_starting() {
     server.persist().unwrap();
     drop(server);
 
-    let relay_snapshot = data_dir.join("relay.snapshot");
-    let good = std::fs::read(&relay_snapshot).unwrap();
-    assert!(
-        good.len() > 1,
-        "need a snapshot long enough to truncate meaningfully"
-    );
-    std::fs::write(&relay_snapshot, &good[..good.len() - 1]).unwrap();
+    // The combined snapshot the server reads, and then, with that gone,
+    // the separate file an older server wrote: either, truncated, stops it.
+    for (name, remove_state) in [("state.snapshot", false), ("relay.snapshot", true)] {
+        if remove_state {
+            std::fs::remove_file(data_dir.join("state.snapshot")).unwrap();
+        }
+        let snapshot = data_dir.join(name);
+        let good = std::fs::read(&snapshot).unwrap();
+        assert!(
+            good.len() > 1,
+            "need a snapshot long enough to truncate meaningfully"
+        );
+        std::fs::write(&snapshot, &good[..good.len() - 1]).unwrap();
 
-    let Err(err) = Server::bind(&config).await else {
-        panic!("a truncated snapshot must not be accepted");
-    };
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let Err(err) = Server::bind(&config).await else {
+            panic!("a truncated {name} must not be accepted");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}");
+    }
 
     std::fs::remove_dir_all(&data_dir).ok();
 }

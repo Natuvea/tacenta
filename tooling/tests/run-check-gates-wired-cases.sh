@@ -5,12 +5,12 @@
 #   bash tooling/tests/run-check-gates-wired-cases.sh
 #
 # First the real tree, which must pass, and the same tree with the step that
-# runs the group-chat demo script taken out, which must be refused: that is the
-# gate that was once documented as "CI does not run this script". Then a small
+# runs tooling/check-vectors.py taken out, which must be refused. Then a small
 # scratch tree, one change at a time: a gate no step names, one named only in a
 # comment or in a step's `name:`, one whose step is allowed to fail or switched
 # off (at step or job level), one whose name is only a prefix of a wired one,
-# an excuse that has gone stale either way, a missing workflow directory, an
+# an excuse that has gone stale either way, an excuse with no reason, a script
+# excused twice, a missing excuse list, a missing workflow directory, an
 # unparseable workflow, and a machine without PyYAML.
 set -euo pipefail
 
@@ -42,21 +42,25 @@ expect_fail() {
 # The real tree.
 bash "$root/tooling/check-gates-wired.sh" >/dev/null
 
-# The real gates and workflow, with the demo step replaced by a no-op.
-real="$work/real-without-the-demo"
+# The real gates, excuse list and workflows, with the vector-floor step in
+# ci.yml replaced by a no-op.
+real="$work/real-without-the-vector-step"
 mkdir -p "$real/tooling" "$real/.github/workflows"
-cp "$root/tooling/check-gates-wired.sh" "$real/tooling/"
-for f in "$root"/tooling/check-* "$root"/tooling/run-*demo* "$root"/tooling/tests; do
+for f in "$root"/tooling/check-* "$root"/tooling/run-*demo* "$root"/tooling/tests "$root/tooling/gates-excused.txt"; do
+  [ -e "$f" ] || continue
   cp -R "$f" "$real/tooling/"
 done
-python3 - "$root/.github/workflows/ci.yml" "$real/.github/workflows/ci.yml" <<'PY'
+cp "$root"/.github/workflows/*.yml "$real/.github/workflows/"
+bash "$real/tooling/check-gates-wired.sh" >/dev/null
+python3 - "$real/.github/workflows/ci.yml" <<'PY'
 import pathlib, sys
-text = pathlib.Path(sys.argv[1]).read_text()
-needle = "run: sh tooling/run-group-chat-demo.sh"
-assert needle in text, "the real workflow no longer runs the demo script"
-pathlib.Path(sys.argv[2]).write_text(text.replace(needle, "run: 'true'"))
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+needle = "run: python3 tooling/check-vectors.py"
+assert text.count(needle) == 1, "the real ci.yml does not run the vector check exactly once"
+path.write_text(text.replace(needle, "run: 'true'"))
 PY
-expect_fail "$real" 'tooling/run-group-chat-demo.sh is not run by any workflow step'
+expect_fail "$real" 'tooling/check-vectors.py is not run by any workflow step'
 
 # A scratch tree: two gates, a demo, a runner, and the two excused scripts, all
 # wired by one workflow.
@@ -67,6 +71,12 @@ make_tree() {
   for f in check-a.sh check-b.py run-a-demo.sh check-docs-match.sh check-surface-bindings.sh tests/run-check-a-cases.sh; do
     : > "$dir/tooling/$f"
   done
+  cat > "$dir/tooling/gates-excused.txt" <<'TXT'
+# A comment, then the two excused scripts.
+
+tooling/check-docs-match.sh  needs a sibling checkout
+tooling/check-surface-bindings.sh  needs generated bindings
+TXT
   cat > "$dir/.github/workflows/ci.yml" <<'YAML'
 name: ci
 on: push
@@ -154,6 +164,18 @@ make_tree stale-excuse-is-gone
 rm "$work/stale-excuse-is-gone/tooling/check-surface-bindings.sh"
 expect_fail "$work/stale-excuse-is-gone" 'tooling/check-surface-bindings.sh is excused but is not a gate script'
 
+make_tree excuse-without-reason
+printf 'tooling/check-a.sh\n' >> "$work/excuse-without-reason/tooling/gates-excused.txt"
+expect_fail "$work/excuse-without-reason" 'excuses tooling/check-a.sh without a reason'
+
+make_tree excused-twice
+printf 'tooling/check-docs-match.sh  again\n' >> "$work/excused-twice/tooling/gates-excused.txt"
+expect_fail "$work/excused-twice" 'excuses tooling/check-docs-match.sh a second time'
+
+make_tree no-excuse-list
+rm "$work/no-excuse-list/tooling/gates-excused.txt"
+expect_fail "$work/no-excuse-list" 'cannot read tooling/gates-excused.txt'
+
 make_tree no-workflows
 rm -r "$work/no-workflows/.github"
 expect_fail "$work/no-workflows" 'no workflow files'
@@ -168,4 +190,4 @@ mkdir "$work/no-yaml-module"
 printf 'raise ImportError("no yaml here")\n' > "$work/no-yaml-module/yaml.py"
 expect_fail "$work/no-pyyaml" 'PyYAML is not installed' PYTHONPATH="$work/no-yaml-module"
 
-echo "check-gates-wired-cases: pass controls and $refusals refusal cases (unwired gates and runners, comment and step-name mentions, steps and jobs that may fail or are off, a longer file name, another directory, both stale excuses, no workflows, an unparseable workflow, no PyYAML, the group-chat demo step removed) gave the expected result"
+echo "check-gates-wired-cases: pass controls and $refusals refusal cases (unwired gates and runners, comment and step-name mentions, steps and jobs that may fail or are off, a longer file name, another directory, both stale excuses, an excuse with no reason, a script excused twice, no excuse list, no workflows, an unparseable workflow, no PyYAML, the vector-floor step removed from the real ci.yml) gave the expected result"

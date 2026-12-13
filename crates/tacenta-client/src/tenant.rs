@@ -1,11 +1,11 @@
 //! The tenant handle: the first layer of the SDK surface (decision 0090).
 //!
-//! An app holds one [`Tacenta`] per tenant. It is built from the API key and
+//! Under the [`Tenant`](crate::Tenant) an app holds, one [`TenantHandle`] per tenant. It is built from the API key and
 //! the server's name, fetches the server's service document once to learn
 //! where the four services are, and hands out signed-in
 //! [`Client`](crate::Client)s. Nothing
-//! above this layer sees a host or a port: the four `host:port` pairs a
-//! sample would otherwise carry live in the document the server publishes at
+//! above this layer sees a host or a port: the four `host:port` pairs that
+//! every sample used to carry live in the document the server publishes at
 //! `/.well-known/tacenta` (`tacenta-discovery` is the shared definition), and
 //! a deployment that moves a service moves it there.
 //!
@@ -32,7 +32,7 @@
 //! machine. Anywhere else, plaintext discovery would let one intercepted GET
 //! redirect the credentials, and is refused; a caller that has a document
 //! it vouches for by other means builds the handle from it with
-//! [`Tacenta::from_document`].
+//! [`TenantHandle::from_document`].
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub struct Endpoints {
 /// One tenant's handle on one server: the API key, where the services are,
 /// and how the server is trusted. Cheap to clone; hold one per tenant.
 #[derive(Clone)]
-pub struct Tacenta {
+pub struct TenantHandle {
     api_key: String,
     endpoints: Endpoints,
     /// The name the certificate presents and the trust to check it against,
@@ -96,9 +96,9 @@ impl std::fmt::Debug for Carriage {
 /// Hand-written so the API key never reaches a log line: a `{:?}` on a handle
 /// shows where it points and how it trusts the server, and a redaction where
 /// the key would be.
-impl std::fmt::Debug for Tacenta {
+impl std::fmt::Debug for TenantHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tacenta")
+        f.debug_struct("TenantHandle")
             .field("server_name", &self.server_name())
             .field("endpoints", &self.endpoints)
             .field("tls", &self.is_tls())
@@ -108,23 +108,30 @@ impl std::fmt::Debug for Tacenta {
     }
 }
 
-impl Tacenta {
+impl TenantHandle {
     /// The hosted service.
     pub const DEFAULT_SERVER: &'static str = "tacenta.com";
 
     /// Connect to hosted Tacenta: fetch its service document over HTTPS and
     /// trust its certificate through the public web PKI.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn connect(api_key: &str) -> Result<Tacenta> {
-        Tacenta::connect_to(api_key, Tacenta::DEFAULT_SERVER).await
+    pub async fn connect(api_key: &str) -> Result<TenantHandle> {
+        TenantHandle::connect_to(api_key, TenantHandle::DEFAULT_SERVER).await
     }
 
-    /// Connect to the Tacenta server at `server` (a host name), fetching
-    /// `https://{server}/.well-known/tacenta` with web-PKI trust.
+    /// Connect to the Tacenta server at `server`: a host name (fetching
+    /// `https://{server}/.well-known/tacenta` with web-PKI trust), or, for a
+    /// development server on this machine, `localhost:PORT` or
+    /// `127.0.0.1:PORT` (plain HTTP, accepted from loopback only).
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn connect_to(api_key: &str, server: &str) -> Result<Tacenta> {
-        let url = format!("https://{server}{}", tacenta_discovery::WELL_KNOWN_PATH);
-        Tacenta::connect_via(api_key, &url, &ClientTls::web_pki()).await
+    pub async fn connect_to(api_key: &str, server: &str) -> Result<TenantHandle> {
+        let scheme = if is_loopback(host_of(server)) {
+            "http"
+        } else {
+            "https"
+        };
+        let url = format!("{scheme}://{server}{}", tacenta_discovery::WELL_KNOWN_PATH);
+        TenantHandle::connect_via(api_key, &url, &ClientTls::web_pki()).await
     }
 
     /// Connect by fetching the service document at an explicit URL, with
@@ -133,9 +140,9 @@ impl Tacenta {
     /// gateway's own port; `http://` is accepted from loopback only) and the
     /// path for a private certificate on the discovery host itself.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn connect_via(api_key: &str, url: &str, tls: &ClientTls) -> Result<Tacenta> {
-        let doc = Tacenta::fetch_document(url, tls).await?;
-        Tacenta::from_discovered(api_key, url, &doc, tls).await
+    pub async fn connect_via(api_key: &str, url: &str, tls: &ClientTls) -> Result<TenantHandle> {
+        let doc = TenantHandle::fetch_document(url, tls).await?;
+        TenantHandle::from_discovered(api_key, url, &doc, tls).await
     }
 
     /// Fetch and parse the service document at `url`, without building a
@@ -159,9 +166,9 @@ impl Tacenta {
         url: &str,
         doc: &ServiceDocument,
         tls: &ClientTls,
-    ) -> Result<Tacenta> {
+    ) -> Result<TenantHandle> {
         check_against_origin(url, doc)?;
-        Tacenta::from_document(api_key, doc, tls).await
+        TenantHandle::from_document(api_key, doc, tls).await
     }
 
     /// Build a handle from a service document already in hand, exactly as it
@@ -172,7 +179,7 @@ impl Tacenta {
         api_key: &str,
         doc: &ServiceDocument,
         tls: &ClientTls,
-    ) -> Result<Tacenta> {
+    ) -> Result<TenantHandle> {
         if doc.version != tacenta_discovery::VERSION {
             return Err(Error::Discovery(format!(
                 "service document version {} is not one this client reads",
@@ -191,7 +198,7 @@ impl Tacenta {
             resolve(&doc.accounts),
             resolve(&doc.provisioning),
         )?;
-        Ok(Tacenta {
+        Ok(TenantHandle {
             api_key: api_key.to_owned(),
             endpoints: Endpoints {
                 directory,
@@ -212,7 +219,7 @@ impl Tacenta {
     /// their TCP ports: the path a browser or Node client takes, available to
     /// a native client too (to test it, or to cross a network that admits
     /// only HTTPS). Fails if the document offered no carriage.
-    pub fn websocket(mut self) -> Result<Tacenta> {
+    pub fn websocket(mut self) -> Result<TenantHandle> {
         self.carriage = match self.carriage {
             Carriage::Offered(base) | Carriage::Active(base) => Carriage::Active(base),
             Carriage::Tcp | Carriage::Custom(_) => {
@@ -224,11 +231,21 @@ impl Tacenta {
         Ok(self)
     }
 
+    /// The carriage every head takes (decision 0157): the WebSocket the
+    /// document offers (port 443, through networks that admit only HTTPS),
+    /// or TCP when it offers none.
+    pub fn preferred_carriage(mut self) -> TenantHandle {
+        if let Carriage::Offered(base) = self.carriage {
+            self.carriage = Carriage::Active(base);
+        }
+        self
+    }
+
     /// Reach the services through streams `connector` opens, one per
     /// service, ignoring the document's addresses and carriage: the way a
     /// host that owns the sockets (a browser page, a test harness) lends
     /// them to the client.
-    pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> Tacenta {
+    pub fn with_connector(mut self, connector: Arc<dyn Connector>) -> TenantHandle {
         self.carriage = Carriage::Custom(connector);
         self
     }
@@ -254,8 +271,8 @@ impl Tacenta {
         api_key: &str,
         endpoints: Endpoints,
         trust: Option<(&str, &ClientTls)>,
-    ) -> Tacenta {
-        Tacenta {
+    ) -> TenantHandle {
+        TenantHandle {
             api_key: api_key.to_owned(),
             endpoints,
             trust: trust.map(|(name, tls)| (name.to_owned(), tls.clone())),
@@ -404,7 +421,7 @@ fn check_against_origin(url: &str, doc: &ServiceDocument) -> Result<()> {
         }
         return refuse(
             "plaintext discovery is accepted from loopback only; use https, or build \
-             the handle from a document you vouch for with Tacenta::from_document"
+             the handle from a document you vouch for with TenantHandle::from_document"
                 .to_owned(),
         );
     };
@@ -505,7 +522,7 @@ mod tests {
     #[test]
     fn debug_output_redacts_the_api_key() {
         let tls = ClientTls::web_pki();
-        let t = Tacenta::from_endpoints(
+        let t = TenantHandle::from_endpoints(
             "tct_secret_value",
             loopback(),
             Some(("tacenta.example", &tls)),
@@ -517,7 +534,7 @@ mod tests {
             "{shown}"
         );
         assert_eq!(t.server_name(), Some("tacenta.example"));
-        let plain = Tacenta::from_endpoints("tct_x", loopback(), None);
+        let plain = TenantHandle::from_endpoints("tct_x", loopback(), None);
         assert_eq!(plain.server_name(), None);
         assert!(!plain.is_tls());
     }
@@ -527,11 +544,11 @@ mod tests {
         let mut doc = ServiceDocument::local("127.0.0.1");
         doc.version = 2;
         assert!(matches!(
-            Tacenta::from_document("tct_x", &doc, &ClientTls::web_pki()).await,
+            TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki()).await,
             Err(Error::Discovery(_))
         ));
         doc.version = 1;
-        let t = Tacenta::from_document("tct_x", &doc, &ClientTls::web_pki())
+        let t = TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki())
             .await
             .unwrap();
         assert!(!t.is_tls());
@@ -542,13 +559,13 @@ mod tests {
     async fn bad_private_trust_anchors_are_a_discovery_error() {
         let doc = ServiceDocument::on(
             "127.0.0.1",
-            "dev.example",
+            "dev.internal",
             [1, 2, 3, 4],
             Tls::PrivateCa {
                 trust_anchors_pem: "not a certificate".into(),
             },
         );
-        let err = Tacenta::from_document("tct_x", &doc, &ClientTls::web_pki())
+        let err = TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki())
             .await
             .unwrap_err();
         assert!(
@@ -587,8 +604,8 @@ mod tests {
         assert!(err.to_string().contains("from_document"), "{err}");
         assert!(
             check_against_origin(
-                "http://gateway.example/.well-known/tacenta",
-                &ServiceDocument::local("gateway.example")
+                "http://gateway.internal/.well-known/tacenta",
+                &ServiceDocument::local("gateway.internal")
             )
             .is_err()
         );
@@ -649,7 +666,7 @@ mod tests {
             r#"{"version":1,"server_name":"127.0.0.1","directory":"127.0.0.1:1","relay":"127.0.0.1:2","accounts":"127.0.0.1:3","provisioning":"127.0.0.1:4","tls":"none","ws":"ws://127.0.0.1:4780/v1/ws/"}"#,
         )
         .unwrap();
-        let t = Tacenta::from_document("tct_x", &doc, &ClientTls::web_pki())
+        let t = TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki())
             .await
             .unwrap();
         assert!(!t.is_websocket());
@@ -659,7 +676,7 @@ mod tests {
         assert!(
             matches!(t.dialer(), Dialer::WebSocket { base, .. } if base == "ws://127.0.0.1:4780/v1/ws")
         );
-        let plain = Tacenta::from_document(
+        let plain = TenantHandle::from_document(
             "tct_x",
             &ServiceDocument::local("127.0.0.1"),
             &ClientTls::web_pki(),

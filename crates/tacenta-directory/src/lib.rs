@@ -8,8 +8,8 @@
 //! opaque blobs (the client does the serialization and the crypto), so,
 //! like the relay, it never touches a private key or a plaintext.
 //!
-//! In-memory at runtime; `snapshot`/`restore` persist it, and
-//! `tacenta-transport` serves it over the network.
+//! In-memory today; a persistent, networked directory service is later
+//! work.
 //!
 //! Registration trust here is *trust on first use*: the first registration
 //! of a device address binds it to an identity key, and that binding is
@@ -21,13 +21,16 @@
 //! registrant holds the private key for the identity it submits — is
 //! cryptographic and belongs to the caller admitting the registration
 //! (decision record 0019). Authorized identity *rotation* (replacing the
-//! bound key, signed by the old one) is offered through [`Directory::rotate`].
+//! bound key, signed by the old one) is deliberately not offered yet.
 
 use std::collections::{HashMap, VecDeque};
 use tacenta_relay::DeviceAddr;
 
+mod journal;
 mod persist;
 mod protocol;
+
+pub use journal::{Change, ChangeSink};
 mod registration_limit;
 pub use protocol::{
     DirRequest, DirResponse, decode_dir_request, decode_dir_response, encode_dir_request,
@@ -83,7 +86,7 @@ struct Entry {
     /// prekey into a stored bundle would make the directory parse and rebuild
     /// a cryptographic blob, and it holds opaque bytes precisely so it cannot
     /// (decision 0018). Whole bundles keep it from ever looking inside, work
-    /// for whatever the provider publishes, and dispense the one-time curve prekey
+    /// for either provider's format, and dispense the one-time curve prekey
     /// and the one-time KEM prekey together, which is what open-tacenta needs
     /// and a bare-prekey pool would have had to special-case.
     pool: VecDeque<Vec<u8>>,
@@ -110,6 +113,10 @@ pub struct Directory {
     /// apart too, untouched by `register`, and only [`Directory::witness`]
     /// reads or advances it. Monotone: it never decreases.
     generations: HashMap<DeviceAddr, u64>,
+    /// Told of every change as it is made, under the same `&mut self`, so the
+    /// server can write it to its journal before it replies (crash
+    /// durability). None in tests and when nothing is persisted.
+    sink: journal::Sink,
 }
 
 /// The verdict of witnessing a device's presented persisted-state generation.
@@ -166,6 +173,24 @@ impl Directory {
     }
 
     pub fn register(
+        &mut self,
+        device: &DeviceAddr,
+        identity: Vec<u8>,
+        bundle: Vec<u8>,
+    ) -> Registration {
+        let change = self.sink.wants().then(|| Change::Register {
+            device: device.clone(),
+            identity: identity.clone(),
+            bundle: bundle.clone(),
+        });
+        let outcome = self.register_unrecorded(device, identity, bundle);
+        if matches!(outcome, Registration::Registered | Registration::Refreshed) {
+            self.sink.record(change);
+        }
+        outcome
+    }
+
+    fn register_unrecorded(
         &mut self,
         device: &DeviceAddr,
         identity: Vec<u8>,
@@ -231,6 +256,24 @@ impl Directory {
         new_identity: Vec<u8>,
         new_bundle: Vec<u8>,
     ) -> Rotation {
+        let change = self.sink.wants().then(|| Change::Rotate {
+            device: device.clone(),
+            identity: new_identity.clone(),
+            bundle: new_bundle.clone(),
+        });
+        let outcome = self.rotate_unrecorded(device, new_identity, new_bundle);
+        if matches!(outcome, Rotation::Rotated) {
+            self.sink.record(change);
+        }
+        outcome
+    }
+
+    fn rotate_unrecorded(
+        &mut self,
+        device: &DeviceAddr,
+        new_identity: Vec<u8>,
+        new_bundle: Vec<u8>,
+    ) -> Rotation {
         let current = self.entries.get(device).map(|e| e.identity.clone());
         let (outcome, binding) = rotate_core(current, new_identity);
         match (outcome, binding) {
@@ -245,8 +288,8 @@ impl Directory {
                         pool: VecDeque::new(),
                     },
                 );
-                // Rotation is a fresh trust epoch, so the rollback anchor
-                // resets. Without this, a generation anchor an attacker poisoned
+                // Rotation is a fresh trust epoch, so the rollback anchor resets
+                // Without this, a generation anchor an attacker poisoned
                 // to u64::MAX under the old key would outlive the rotation and
                 // keep the recovered device rolled back on every reconnect —
                 // rotation is the recovery path from that poisoning, and it must
@@ -268,6 +311,12 @@ impl Directory {
     pub fn set_recovery(&mut self, device: &DeviceAddr, key: Vec<u8>) -> RecoverySet {
         if !self.entries.contains_key(device) {
             return RecoverySet::Unregistered;
+        }
+        if self.sink.wants() {
+            self.sink.record(Some(Change::SetRecovery {
+                device: device.clone(),
+                key: key.clone(),
+            }));
         }
         self.recovery.insert(device.clone(), key);
         RecoverySet::Set
@@ -300,12 +349,27 @@ impl Directory {
     /// [`Witness::Unregistered`], which also bounds this map to devices that
     /// exist rather than to anything an unauthenticated caller names.
     pub fn witness(&mut self, device: &DeviceAddr, generation: u64) -> Witness {
+        self.witness_with_highest(device, generation).0
+    }
+
+    /// [`witness`](Directory::witness), also returning the highest generation
+    /// recorded for the device after this witness (decision 0078, decision 3b
+    /// rule 4), so a client told `RolledBack` can adopt that generation in the
+    /// same round trip. The highest is `0` for an unregistered device, where
+    /// nothing is recorded.
+    pub fn witness_with_highest(&mut self, device: &DeviceAddr, generation: u64) -> (Witness, u64) {
         if !self.entries.contains_key(device) {
-            return Witness::Unregistered;
+            return (Witness::Unregistered, 0);
         }
         let (verdict, highest) = witness_core(self.generations.get(device).copied(), generation);
+        if self.generations.get(device) != Some(&highest) {
+            self.sink.record(self.sink.wants().then(|| Change::Witness {
+                device: device.clone(),
+                generation: highest,
+            }));
+        }
         self.generations.insert(device.clone(), highest);
-        verdict
+        (verdict, highest)
     }
 
     /// The highest generation witnessed for a device. Test-only: snapshotting
@@ -345,6 +409,14 @@ impl Directory {
         if entry.identity != identity {
             return Deposit::Rejected;
         }
+        if self.sink.wants() {
+            self.sink.record(Some(Change::Deposit {
+                device: device.clone(),
+                identity: identity.to_vec(),
+                bundles: bundles.clone(),
+            }));
+        }
+        let entry = self.entries.get_mut(device).expect("checked above");
         entry.pool.extend(bundles);
         Deposit::Deposited(entry.pool.len())
     }
@@ -369,9 +441,17 @@ impl Directory {
     /// `&mut self` means the borrow checker will not let a read and a write
     /// straddle anything, and the server holds the directory behind a mutex,
     /// so the pop is indivisible. A read-then-write dispenser would serve
-    /// duplicates under concurrency, which is what this rules out on the
-    /// server's side rather than the client's.
+    /// duplicates under concurrency, which is the defect this closes wearing
+    /// a server's hat rather than a client's.
     pub fn take_bundle(&mut self, device: &DeviceAddr) -> Option<Vec<u8>> {
+        // Dispensing a one-time bundle is a change, and the one that matters
+        // most after a crash: restored into the pool, it could be handed out
+        // twice. Recorded before it leaves.
+        if self.entries.get(device).is_some_and(|e| !e.pool.is_empty()) {
+            self.sink.record(self.sink.wants().then(|| Change::Take {
+                device: device.clone(),
+            }));
+        }
         let entry = self.entries.get_mut(device)?;
         Some(match entry.pool.pop_front() {
             Some(one_time) => one_time,
@@ -379,11 +459,56 @@ impl Directory {
         })
     }
 
+    /// Send every later change to `sink` (crash durability: the server's
+    /// journal). Set after restoring, so a restore is not recorded again.
+    pub fn record_changes(&mut self, sink: std::sync::Arc<dyn ChangeSink>) {
+        self.sink = journal::Sink(Some(sink));
+    }
+
+    /// Apply a recorded change, as replay after a restart does. Unrecorded:
+    /// it is already in the journal.
+    pub fn apply(&mut self, change: Change) {
+        let sink = std::mem::take(&mut self.sink);
+        match change {
+            Change::Register {
+                device,
+                identity,
+                bundle,
+            } => {
+                self.register(&device, identity, bundle);
+            }
+            Change::Rotate {
+                device,
+                identity,
+                bundle,
+            } => {
+                self.rotate(&device, identity, bundle);
+            }
+            Change::SetRecovery { device, key } => {
+                self.set_recovery(&device, key);
+            }
+            Change::Witness { device, generation } => {
+                self.witness_with_highest(&device, generation);
+            }
+            Change::Deposit {
+                device,
+                identity,
+                bundles,
+            } => {
+                self.deposit_prekeys(&device, &identity, bundles);
+            }
+            Change::Take { device } => {
+                self.take_bundle(&device);
+            }
+        }
+        self.sink = sink;
+    }
+
     /// A device's published prekey bundle bytes **without dispensing**.
     ///
     /// The multi-use fallback as stored, for callers that need to see what is
     /// published without consuming anything: persistence, diagnostics, tests.
-    /// A peer opening a session wants [`take_bundle`] instead; this one hands
+    /// A peer opening a session wants [`take_bundle`](Self::take_bundle) instead; this one hands
     /// the same bytes to everybody, which is what decision 0074 exists to stop
     /// happening on the session path. `None` if the device is not registered.
     pub fn bundle(&self, device: &DeviceAddr) -> Option<&[u8]> {
@@ -392,9 +517,11 @@ impl Directory {
 
     /// The device ids registered for a user, sorted. Empty for an unknown user.
     ///
-    /// **Nothing calls this yet.** The client's `send` takes a single
-    /// `DeviceAddr`, so a message reaches the one device the caller named and
-    /// no other. The index is here; the fan-out is future work.
+    /// **Nothing calls this yet.** It said "a sender fans a message out to all
+    /// of these", which described an intention rather than a behaviour: the
+    /// client's `send` takes a single `DeviceAddr`, so a message reaches the one
+    /// device the caller named and no other. The index is here and the fan-out
+    /// is not. See the backlog.
     pub fn devices_of(&self, user: &str) -> &[u32] {
         self.devices.get(user).map_or(&[], Vec::as_slice)
     }
@@ -425,6 +552,13 @@ mod tests {
         // ...so even after the rollback attempt, 7 is still the floor.
         assert_eq!(dir.witness(&bob, 6), Witness::RolledBack);
         assert_eq!(dir.witness(&bob, 8), Witness::Fresh);
+        // The highest comes back with the verdict, and it is the new anchor.
+        assert_eq!(dir.witness_with_highest(&bob, 3), (Witness::RolledBack, 8));
+        assert_eq!(dir.witness_with_highest(&bob, 9), (Witness::Fresh, 9));
+        assert_eq!(
+            dir.witness_with_highest(&DeviceAddr::new("+nobody", 1), 4),
+            (Witness::Unregistered, 0)
+        );
     }
 
     #[test]

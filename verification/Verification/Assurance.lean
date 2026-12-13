@@ -7,11 +7,13 @@ import Verification.DirectoryRefinement
 /-!
 # Axiom audit for the refinement theorems -- machine-enforced
 
-This file pins the refinement theorems' axiom baseline the same way
+`docs/verification-tcb.md` recorded that there was "no `#print axioms` audit
+under `verification/` at all": the refinement theorems' axiom baseline lived in
+`docs/claims.md` and was checked by hand. This file closes that gap the same way
 `../spec/Tacenta/Assurance.lean` does for the spec-level theorems. `#guard_msgs`
 pins the exact axiom set each headline refinement theorem depends on, so a
 `sorry` (which would add `sorryAx`) or any unexpected axiom fails this file and
-the verification build, rather than widening the trusted base unnoticed.
+the CI `verification` build, rather than silently widening the trusted base.
 
 The baseline is Lean's three standard classical axioms -- `propext`,
 `Classical.choice`, `Quot.sound` -- and several theorems use a strict subset.

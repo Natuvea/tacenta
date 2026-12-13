@@ -1,8 +1,8 @@
-# 0080 — the absolute-bound registration layer: account-gated registration (layer 2)
+# 0080 — the absolute-bound registration layer: account-gated registration (RA-1 layer 2)
 
-## The residual layer 1 leaves
+## The finding
 
-Layer 1 (decision 0079) throttles *new* handle registrations per source IP.
+RA-1 layer 1 (decision 0079) throttles *new* handle registrations per source IP.
 Its stated residual: an attacker with many source addresses defeats a per-source
 throttle, so layer 1 makes mass registration *costly*, not *impossible*. It is not
 a hard cap on the handle count. A deployment that needs a genuine absolute bound —

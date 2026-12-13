@@ -55,9 +55,11 @@ attacks being turned away, one by each layer.
 
 ## Why
 
-A directory that took registration on faith would let any caller claim
-any address with any key. The two-check model keeps every piece in the
-layer that should own it — the directory stays a crypto-free store
+Until now the directory took registration on faith: any caller could
+claim any address with any key. That is the same fail-open shape the auth
+registry once had, and it is exactly the kind of gap the intended
+audience looks for. Closing it with the two-check model keeps every piece
+in the layer that should own it — the directory stays a crypto-free store
 that only enforces a byte-level binding invariant, and the cryptography
 stays in the crypto layer and the admitting server. The result is an
 honest, minimal trust model with a clear statement of what it does and
@@ -72,7 +74,7 @@ does not defend.
 - **The admitting server is demonstrated in a test, not yet a service.**
   The two-check admission lives in
   `tests/registration_trust.rs`; folding it into the networked directory
-  service gives it a permanent home, with the server issuing
+  service (backlog) gives it a permanent home, with the server issuing
   real per-registration challenges.
 - **Trust on first use trusts the first registrant.** If an attacker
   registers an address before its legitimate owner, they hold it. A

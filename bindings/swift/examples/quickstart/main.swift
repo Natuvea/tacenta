@@ -4,7 +4,8 @@
 //
 // Run against hosted Tacenta with a tenant API key:
 //     swift run quickstart tct_your_key_here
-// or against a local gateway with `Tenant.connectVia(apiKey:url:)`.
+// or against a local gateway with `Tenant.connect(apiKey:server:)`, the
+// server named as `127.0.0.1:PORT`.
 //
 // This is the Swift analogue of `tacenta try` — proof the packaged SDK is
 // usable from a plain Swift Package, not just that the bindings compile.
@@ -34,16 +35,20 @@ do {
     let clientA = try await tenant.signIn(username: alice, password: password)
     let clientB = try await tenant.signIn(username: bob, password: password)
 
-    guard let bobContact = try await clientA.find(username: bob) else {
+    guard let toBob = try await clientA.find(username: bob) else {
         print("could not find \(bob)"); exit(1)
     }
-    try await clientA.send(to: bobContact.address, message: Data("hello from swift".utf8))
+    try await clientA.send(to: toBob, content: .text(text: "hello from swift"))
     print("→ \(alice) sent an encrypted message to \(bob)")
 
-    for message in try await clientB.receive() {
-        let text = String(decoding: message.plaintext, as: UTF8.self)
-        print("← \(bob) received \"\(text)\", decrypted on device")
+    for try await item in clientB.messages() {
+        if case let .message(_, .text(text), _) = item {
+            print("← \(bob) received \"\(text)\", decrypted on device")
+        }
+        break
     }
+    await clientA.shutdown()
+    await clientB.shutdown()
     print("end to end: the server only ever saw ciphertext.")
 } catch {
     print("error: \(error)")

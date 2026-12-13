@@ -21,6 +21,7 @@ async fn start_server() -> (SocketAddr, SocketAddr) {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await

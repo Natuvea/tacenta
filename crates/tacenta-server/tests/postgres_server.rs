@@ -41,6 +41,7 @@ async fn the_server_runs_accounts_on_postgres() {
         relay_max_total_bytes: None,
         registration_max_per_hour: None,
         registration_policy: None,
+        close_tenant_lookup: true,
         max_connections: None,
     })
     .await
@@ -92,11 +93,20 @@ async fn the_server_runs_accounts_on_postgres() {
         },
     );
 
-    // The directory resolves the account's handle to the provisioned identity.
+    // The directory refuses an anonymous lookup of a tenant handle, and
+    // resolves it for a signed-in member of the tenant: here alice herself.
+    let alice = DeviceAddr::new("acme/alice", 1);
+    let mut dir = DirConnection::connect(directory).await.unwrap();
+    assert_eq!(dir.lookup(&alice).await.unwrap(), DirResponse::Unauthorized);
     let mut dir = DirConnection::connect(directory).await.unwrap();
     let DirResponse::Found {
         identity: found, ..
-    } = dir.lookup(&DeviceAddr::new("acme/alice", 1)).await.unwrap()
+    } = dir
+        .lookup_as(&alice, &alice, |c| {
+            party.sign_challenge(c, &mut rand::rngs::OsRng.unwrap_err())
+        })
+        .await
+        .unwrap()
     else {
         panic!("the handle should be bound");
     };

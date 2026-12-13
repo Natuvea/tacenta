@@ -1,8 +1,9 @@
-# 0079 — registration admission control bounds the handle count
+# 0079 — registration admission control bounds the handle count (RA-1)
 
-## The problem
+## The finding
 
-The relay bounds memory at every level — per-envelope, per-device (`MAX_QUEUE_BYTES`), per-user
+External review, 2026-08-14 (third and fourth passes). The relay now bounds
+memory at every level — per-envelope, per-device (`MAX_QUEUE_BYTES`), per-user
 (`MAX_USER_BYTES`), and the whole node (`MAX_TOTAL_BYTES`). But those caps bound
 *memory*, not *fairness*: at the node ceiling refusal is global backpressure, so
 on an **open** self-service deployment a party who can register recipient handles
@@ -26,7 +27,7 @@ this, for a bounded-tenant model — never as a substitute.)
 
 **Bound the rate of new handle registrations per source, at the directory.** The
 first, lowest-friction, privacy-compatible layer is a per-IP sliding-window
-throttle on the directory `Register` path — the same shape as the gateway's tested
+throttle on the directory `Register` path — the same shape as the gateway's proven
 signup limiter (`tacenta-gateway::ratelimit`), including its map-growth defence
 (evict callers who can no longer be blocked, then cap the map). It is chosen over
 the alternatives deliberately:
@@ -62,8 +63,9 @@ a refused attempt does not push the window forward, and a re-confirm costs nothi
   `ReservedHandle` on purpose — a client must be able to tell "retry later" from
   "you may not have this handle." The possession check runs *before* the limiter,
   so a caller who cannot prove the key learns nothing about the throttle.
-- The directory accept loops thread the peer IP into the request handler; the
-  directory sees the client's socket address.
+- The directory accept loops thread the peer IP (already available; ports
+  4720–4723 are exposed directly, so the socket address is the real client, not a
+  proxy) into the request handler.
 - Config: `TACENTA_REGISTRATION_MAX_PER_HOUR` (default a low ceiling; legitimate
   registration is rare per source), unset uses the default. The window is one hour,
   matching the gateway limiter.
@@ -73,13 +75,13 @@ a refused attempt does not push the window forward, and a re-confirm costs nothi
 **Per-IP throttling is defeated by an attacker with many IPs** (a botnet, a cloud
 range, IPv6 rotation). It raises the cost of mass registration from free to
 "one source per N handles per hour," which is a real and worthwhile bound, but it
-is **not an absolute cap on the handle count** and therefore not a complete
-defence against many-source registration. A deployment that needs a hard bound must add a stronger gate on top —
+is **not an absolute cap on the handle count** and therefore not a complete Sybil
+defence. A deployment that needs a hard bound must add a stronger gate on top —
 invite-only registration, or account-gated handles — and that choice is a
 deployment/product decision, recorded here as the next layer rather than implied to
-be done. This is the honest scope: this layer makes cheap mass registration
-costly, not impossible, and the public claim stays "memory-bounded, with
-per-source registration throttling."
+be done. This is the honest scope: RA-1 makes cheap mass registration costly, not
+impossible, and the public claim stays "memory-bounded, with per-source
+registration throttling," not "fair under a distributed Sybil attacker."
 
 ## Status
 

@@ -31,8 +31,9 @@ linking safe to offer freely.
 
 ## What would reopen this
 
-- A history-transfer feature — that arrives as its own specified
-  protocol; the cursor model stays tail-start regardless.
+- A history-transfer feature (the prototype had group-history
+  semantics) — that arrives as its own specified protocol; the cursor
+  model stays tail-start regardless.
 - Receipt semantics that want a distinction between "delivered to all
   current devices" and "delivered to all devices that existed at send
   time" — the latter is what the current model computes; if product

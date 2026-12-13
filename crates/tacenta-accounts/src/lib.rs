@@ -1,13 +1,13 @@
 //! The account and tenant model — Tacenta's control-plane identity layer.
 //!
 //! A **tenant** is a customer organisation, holding an API key that isolates
-//! its users; a **user** is an account within a tenant. A tenant signs up
-//! with a unique username, email, and password; a user with a unique username
-//! and password. Passwords are hashed with argon2id (never stored or compared
-//! in the clear); uniqueness is enforced on the username and email, never on
-//! the password. A user's `username` is their messaging handle. Uniqueness is
-//! **global** for tenants and **per-tenant** for users, so the same username
-//! can belong to a user in two different tenants — real tenant isolation.
+//! its users; a **user** is an account within a tenant. Both sign up with a
+//! unique username, email, and password. Passwords are hashed with argon2id
+//! (never stored or compared in the clear); uniqueness is enforced on the
+//! username and email, never on the password. A user's `username` is their
+//! messaging handle. Uniqueness is **global** for tenants and **per-tenant**
+//! for users, so the same email can belong to a user in two different tenants
+//! — real tenant isolation.
 //!
 //! 2FA and passkeys are deliberately out of scope for now; the credential
 //! model is a password today and grows additively later. The verified
@@ -24,22 +24,14 @@ use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use rand::{RngCore as _, TryRngCore as _};
 use sha2::{Digest, Sha256};
-use tacenta_core::crypto::groups::inventory::DeviceBinding;
 
 mod id;
-mod inventory;
-#[cfg(test)]
-mod inventory_rules_tests;
-#[cfg(any(test, feature = "postgres"))]
-mod inventory_tx;
 mod persist;
 #[cfg(feature = "postgres")]
 pub mod pg;
 mod protocol;
 mod ratelimit;
 mod store;
-pub use inventory::{DeviceInventory, InventoryError};
-pub use persist::{RestoreError, SnapshotSection};
 pub use protocol::{
     AccountRequest, AccountResponse, SignupReason, decode_account_request, decode_account_response,
     encode_account_request, encode_account_response,
@@ -84,7 +76,7 @@ impl ApiKey {
         &self.0
     }
 
-    /// The non-secret identifying prefix — the first [`KEY_PREFIX_LEN`]
+    /// The non-secret identifying prefix — the first `KEY_PREFIX_LEN`
     /// characters (`tct_` plus eight hex). Safe to display and store so a tenant
     /// can recognise a key in a list and revoke it by prefix; the rest stays
     /// secret (a 12-char prefix reveals 32 of the key's 256 bits).
@@ -165,7 +157,7 @@ pub enum SignupError {
 }
 
 /// Why an authentication attempt failed. Deliberately coarse: it does not
-/// separate "no such account" from "wrong password", so it cannot serve to
+/// separate "no such account" from "wrong password", so it cannot be used to
 /// probe which accounts exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -210,17 +202,6 @@ pub struct Accounts {
     // hold several (rotation): the map is keyed by key, not by tenant.
     api_keys: HashMap<[u8; 32], ApiKeyRecord>,
     users: HashMap<(TenantId, String), UserRecord>,
-    // Per-account group-capable device lifecycle state. A user without an
-    // entry has the empty generation-zero inventory.
-    device_inventories: HashMap<(TenantId, String), DeviceInventory>,
-    // A retry key is bound to the complete mutation request and its immutable
-    // committed result, never merely to the current inventory generation.
-    inventory_mutations: HashMap<(TenantId, String, [u8; 32]), inventory::InventoryMutation>,
-    // Replace and revoke retries use the same account-local idempotency key
-    // namespace as links, but a separately appended snapshot section keeps
-    // pre-lifecycle snapshots readable.
-    inventory_lifecycle_mutations:
-        HashMap<(TenantId, String, [u8; 32]), inventory::LifecycleMutation>,
     // sha256(session token) -> (tenant, username, expires_at unix seconds).
     sessions: HashMap<[u8; 32], (TenantId, String, u64)>,
     // Failed-sign-in throttle, keyed by (tenant, identifier).
@@ -442,8 +423,8 @@ impl Accounts {
     /// returned once; the store keeps only its hash.
     /// Rate-limited against online password guessing: too many recent failed
     /// attempts for this identifier are refused with
-    /// [`AuthError::RateLimited`](AuthError::RateLimited) before the credential
-    /// check runs (see [`ratelimit`]).
+    /// [`AuthError::RateLimited`] before the credential
+    /// check runs (see the `ratelimit` module).
     pub fn sign_in(
         &mut self,
         tenant: &TenantId,
@@ -472,8 +453,8 @@ impl Accounts {
         // **A flood is refused before argon2 runs at all**, which the
         // per-identifier ceiling above cannot do: a caller cycling identifiers
         // never reaches it on any single key, while every attempt still costs
-        // 19 MiB because unknown accounts run the dummy verify. The trade this
-        // makes -- enumeration resistance for
+        // 19 MiB because unknown accounts run the dummy verify. Internal audit,
+        // 2026-08-06. The trade this makes -- enumeration resistance for
         // availability, and only while the flood lasts -- is argued at
         // `TENANT_FLOOD_CEILING`.
         if self.limiter.tenant_is_flooded(&tenant_prefix(tenant), now) {
@@ -516,7 +497,7 @@ impl Accounts {
     /// A session is valid only until its `expires_at`; an expired token
     /// authorises nothing, exactly as an unknown one does. Expired entries are
     /// left in place (this is a read); they are overwritten on the next sign-in
-    /// and a periodic sweep is future work.
+    /// and a periodic sweep is future work — see the backlog.
     pub fn validate_session_at(&self, now: u64, token: &str) -> Option<(TenantId, String)> {
         self.sessions
             .get(&sha256(token.as_bytes()))
@@ -563,190 +544,10 @@ impl Accounts {
     /// to address the user, `"<tenant-username>/<username>"` (e.g.
     /// `acme/alice`). `None` if the tenant is unknown. This is where the
     /// account layer maps its per-tenant identity onto the tenant-agnostic
-    /// directory (decision record 0033). The username is normalized like every
-    /// other account lookup, so any spelling of it gives the one handle.
+    /// directory (decision record 0033).
     pub fn handle(&self, tenant: &TenantId, username: &str) -> Option<String> {
         let tenant_username = &self.tenants.get(tenant)?.username;
-        Some(format!("{tenant_username}/{}", normalize(username)))
-    }
-
-    /// The stored device inventory for an existing account. A newly-created
-    /// account starts at the empty generation-zero inventory; `None` means the
-    /// account itself does not exist.
-    pub fn device_inventory(&self, tenant: &TenantId, username: &str) -> Option<DeviceInventory> {
-        let username = normalize(username);
-        self.users
-            .contains_key(&(tenant.clone(), username.clone()))
-            .then(|| {
-                self.device_inventories
-                    .get(&(tenant.clone(), username))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-    }
-
-    /// Record a newly proven device binding against an exact predecessor
-    /// generation. Authorization and proof of possession are intentionally
-    /// performed by the provisioning service before this mutation; this method
-    /// records the state transition and rejects conflicting retries.
-    pub fn link_device_binding(
-        &mut self,
-        tenant: &TenantId,
-        username: &str,
-        predecessor_generation: u64,
-        idempotency_key: [u8; 32],
-        binding: DeviceBinding,
-    ) -> Result<DeviceInventory, InventoryError> {
-        let username = normalize(username);
-        let key = (tenant.clone(), username.clone());
-        if !self.users.contains_key(&key) {
-            return Err(InventoryError::UnknownUser);
-        }
-        let mutation_key = (tenant.clone(), username.clone(), idempotency_key);
-        if self
-            .inventory_lifecycle_mutations
-            .contains_key(&mutation_key)
-        {
-            return Err(InventoryError::IdempotencyConflict);
-        }
-        if let Some(prior) = self.inventory_mutations.get(&mutation_key) {
-            return (prior.predecessor_generation == predecessor_generation
-                && prior.binding == binding)
-                .then_some(prior.result.clone())
-                .ok_or(InventoryError::IdempotencyConflict);
-        }
-        let current = self
-            .device_inventories
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        // A user whose tenant is missing is refused, never a panic: a panic
-        // here runs under the store's lock and would poison it for everyone.
-        let handle = self
-            .handle(tenant, &username)
-            .ok_or(InventoryError::UnknownUser)?;
-        let next =
-            inventory::link_inventory(&handle, &current, predecessor_generation, binding.clone())?;
-        self.device_inventories.insert(key, next.clone());
-        self.inventory_mutations.insert(
-            mutation_key,
-            inventory::InventoryMutation {
-                predecessor_generation,
-                binding,
-                result: next.clone(),
-            },
-        );
-        Ok(next)
-    }
-
-    /// Terminally revoke one exact active binding at an exact predecessor
-    /// generation. The caller must first verify the lifecycle authorization
-    /// and prior-device or recovery proof required by the PG-02 profile.
-    pub fn revoke_device_binding(
-        &mut self,
-        tenant: &TenantId,
-        username: &str,
-        predecessor_generation: u64,
-        idempotency_key: [u8; 32],
-        retired: DeviceBinding,
-    ) -> Result<DeviceInventory, InventoryError> {
-        self.apply_lifecycle_mutation(
-            tenant,
-            username,
-            idempotency_key,
-            inventory::LifecycleRequest::Revoke {
-                predecessor_generation,
-                retired,
-            },
-        )
-    }
-
-    /// Atomically retire one exact active binding and add its committed
-    /// successor at an exact predecessor generation. Lifecycle authorization
-    /// and possession/continuity proofs are checked by the service layer.
-    pub fn replace_device_binding(
-        &mut self,
-        tenant: &TenantId,
-        username: &str,
-        predecessor_generation: u64,
-        idempotency_key: [u8; 32],
-        retired: DeviceBinding,
-        replacement: DeviceBinding,
-    ) -> Result<DeviceInventory, InventoryError> {
-        self.apply_lifecycle_mutation(
-            tenant,
-            username,
-            idempotency_key,
-            inventory::LifecycleRequest::Replace {
-                predecessor_generation,
-                retired,
-                replacement,
-            },
-        )
-    }
-
-    fn apply_lifecycle_mutation(
-        &mut self,
-        tenant: &TenantId,
-        username: &str,
-        idempotency_key: [u8; 32],
-        request: inventory::LifecycleRequest,
-    ) -> Result<DeviceInventory, InventoryError> {
-        let username = normalize(username);
-        let key = (tenant.clone(), username.clone());
-        if !self.users.contains_key(&key) {
-            return Err(InventoryError::UnknownUser);
-        }
-        let mutation_key = (tenant.clone(), username.clone(), idempotency_key);
-        if self.inventory_mutations.contains_key(&mutation_key) {
-            return Err(InventoryError::IdempotencyConflict);
-        }
-        if let Some(prior) = self.inventory_lifecycle_mutations.get(&mutation_key) {
-            return (prior.request == request)
-                .then_some(prior.result.clone())
-                .ok_or(InventoryError::IdempotencyConflict);
-        }
-        let current = self
-            .device_inventories
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        // A user whose tenant is missing is refused, never a panic: a panic
-        // here runs under the store's lock and would poison it for everyone.
-        let handle = self
-            .handle(tenant, &username)
-            .ok_or(InventoryError::UnknownUser)?;
-        let next = match &request {
-            inventory::LifecycleRequest::Revoke {
-                predecessor_generation,
-                retired,
-            } => inventory::revoke_inventory(
-                &handle,
-                &current,
-                *predecessor_generation,
-                retired.clone(),
-            ),
-            inventory::LifecycleRequest::Replace {
-                predecessor_generation,
-                retired,
-                replacement,
-            } => inventory::replace_inventory(
-                &handle,
-                &current,
-                *predecessor_generation,
-                retired.clone(),
-                replacement.clone(),
-            ),
-        }?;
-        self.device_inventories.insert(key, next.clone());
-        self.inventory_lifecycle_mutations.insert(
-            mutation_key,
-            inventory::LifecycleMutation {
-                request,
-                result: next.clone(),
-            },
-        );
-        Ok(next)
+        Some(format!("{tenant_username}/{username}"))
     }
 }
 
@@ -825,21 +626,23 @@ fn validate_password(password: &str) -> Result<(), SignupError> {
 
 /// The argon2id work factor, pinned here rather than inherited.
 ///
-/// **Pinned, not taken from `Argon2::default()`.** A default is a security
+/// **`Argon2::default()` was used until 2026-08-06, and the parameters were
+/// therefore whatever the crate shipped.** They were never written down: the
+/// threat model said "hashed with argon2id" and stopped. That is a security
 /// parameter living in a dependency's constant, where a routine version bump
 /// moves it with no diff in this repository and no test noticing -- in either
 /// direction, since a crate is as free to lower a default as to raise it.
 ///
-/// These are argon2 0.5.3's defaults, so pinning them costs nothing today.
-/// That is the point: the value is a decision with a name, and changing it is
-/// a visible act.
+/// These are argon2 0.5.3's defaults, so pinning them changes nothing today.
+/// That is the point: the value is now a decision with a name, and changing it
+/// is a visible act.
 ///
 /// Existing hashes are unaffected. A PHC string carries the parameters it was
 /// made with, so `verify_password` keeps verifying older hashes at their own
 /// cost, whatever this becomes later.
 ///
 /// **That backward compatibility has a cost worth knowing before it is
-/// spent.** The dummy hash that equalises the timing of a failed sign-in is
+/// spent.** The dummy hash used to equalise the timing of a failed sign-in is
 /// built with the parameters here. If these ever rise, a stored hash made under
 /// the old cost verifies faster than the dummy, and the difference is
 /// measurable -- so raising the cost reopens, for existing accounts, exactly
@@ -881,7 +684,7 @@ fn verify_password(password: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A valid argon2id hash of a fixed placeholder, computed once, giving a
+/// A valid argon2id hash of a fixed placeholder, computed once, used to give a
 /// missing account the same verification cost as a real one.
 fn dummy_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
@@ -920,28 +723,12 @@ fn generate_api_key() -> (ApiKey, [u8; 32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tacenta_core::crypto::groups::inventory::{GROUP_EPOCH_V1, binding_commitment};
 
     fn tenant(accounts: &mut Accounts) -> (TenantId, ApiKey) {
         let (t, key) = accounts
             .sign_up_tenant("acme", "admin@acme.example", "correct horse")
             .unwrap();
         (t.id, key)
-    }
-
-    #[test]
-    fn the_directory_handle_uses_the_normalized_username() {
-        // Accounts are stored under the trimmed, lower-cased username, and so
-        // is the directory entry, so every spelling must give the one handle.
-        let mut accounts = Accounts::new();
-        let (tenant, _) = tenant(&mut accounts);
-        for spelling in ["alice", "Alice", " ALICE "] {
-            assert_eq!(
-                accounts.handle(&tenant, spelling).as_deref(),
-                Some("acme/alice"),
-                "{spelling:?}"
-            );
-        }
     }
 
     #[test]
@@ -1153,180 +940,6 @@ mod tests {
         );
         assert_eq!(a.tenant_by_api_key(k1.as_str()), Some(t1.id));
     }
-
-    fn group_binding(device_id: u32, key: u8) -> DeviceBinding {
-        DeviceBinding {
-            device_id,
-            identity_public_key: crate::inventory_rules_tests::honest_key(key),
-            capabilities: GROUP_EPOCH_V1,
-            replacement_predecessor: None,
-        }
-    }
-
-    #[test]
-    fn device_inventory_uses_exact_predecessor_generations() {
-        let mut accounts = Accounts::new();
-        let (tenant, _) = tenant(&mut accounts);
-        accounts
-            .sign_up_user(&tenant, "alice", "hunter2!!")
-            .unwrap();
-
-        assert_eq!(
-            accounts.device_inventory(&tenant, "alice"),
-            Some(DeviceInventory::default())
-        );
-        let first = accounts
-            .link_device_binding(&tenant, "Alice", 0, [1; 32], group_binding(1, 1))
-            .unwrap();
-        assert_eq!(first.generation, 1);
-        assert_eq!(first.active, vec![group_binding(1, 1)]);
-
-        assert_eq!(
-            accounts.link_device_binding(&tenant, "alice", 0, [2; 32], group_binding(2, 2)),
-            Err(InventoryError::PredecessorMismatch),
-        );
-        assert_eq!(
-            accounts.link_device_binding(&tenant, "alice", 1, [3; 32], group_binding(1, 2)),
-            Err(InventoryError::DeviceIdInUse),
-        );
-        assert_eq!(
-            accounts.link_device_binding(&tenant, "alice", 1, [4; 32], group_binding(1, 1)),
-            Err(InventoryError::DuplicateBinding),
-        );
-        assert_eq!(
-            accounts.link_device_binding(
-                &tenant,
-                "alice",
-                1,
-                [5; 32],
-                DeviceBinding {
-                    capabilities: 2,
-                    ..group_binding(2, 2)
-                },
-            ),
-            Err(InventoryError::Invalid),
-        );
-        assert_eq!(
-            accounts
-                .link_device_binding(&tenant, "alice", 0, [1; 32], group_binding(1, 1))
-                .unwrap(),
-            first,
-            "a retry returns its original committed result"
-        );
-        assert_eq!(
-            accounts.link_device_binding(&tenant, "alice", 1, [1; 32], group_binding(2, 2)),
-            Err(InventoryError::IdempotencyConflict),
-        );
-    }
-
-    #[test]
-    fn replacing_and_revoking_bindings_require_exact_lifecycle_state() {
-        let mut accounts = Accounts::new();
-        let (tenant, _) = tenant(&mut accounts);
-        accounts
-            .sign_up_user(&tenant, "alice", "hunter2!!")
-            .unwrap();
-        let first = group_binding(1, 1);
-        accounts
-            .link_device_binding(&tenant, "alice", 0, [1; 32], first.clone())
-            .unwrap();
-
-        let mut successor = group_binding(2, 2);
-        assert_eq!(
-            accounts.replace_device_binding(
-                &tenant,
-                "alice",
-                1,
-                [2; 32],
-                first.clone(),
-                successor.clone(),
-            ),
-            Err(InventoryError::ReplacementPredecessorMismatch),
-        );
-        successor.replacement_predecessor = Some(binding_commitment(&first).unwrap());
-        let replaced = accounts
-            .replace_device_binding(
-                &tenant,
-                "alice",
-                1,
-                [2; 32],
-                first.clone(),
-                successor.clone(),
-            )
-            .unwrap();
-        assert_eq!(replaced.generation, 2);
-        assert_eq!(replaced.active, vec![successor.clone()]);
-        assert_eq!(replaced.revoked[0].binding, first);
-
-        assert_eq!(
-            accounts.link_device_binding(&tenant, "alice", 2, [3; 32], group_binding(1, 3)),
-            Err(InventoryError::DeviceIdRetired),
-        );
-        assert_eq!(
-            accounts.revoke_device_binding(&tenant, "alice", 1, [4; 32], successor.clone()),
-            Err(InventoryError::PredecessorMismatch),
-        );
-        let revoked = accounts
-            .revoke_device_binding(&tenant, "alice", 2, [4; 32], successor.clone())
-            .unwrap();
-        assert_eq!(revoked.generation, 3);
-        assert!(revoked.active.is_empty());
-        assert_eq!(revoked.revoked.len(), 2);
-        assert_eq!(
-            accounts
-                .revoke_device_binding(&tenant, "alice", 2, [4; 32], successor)
-                .unwrap(),
-            revoked,
-            "an exact retry returns the committed lifecycle result"
-        );
-        assert_eq!(
-            accounts.revoke_device_binding(&tenant, "alice", 3, [4; 32], group_binding(3, 3)),
-            Err(InventoryError::IdempotencyConflict),
-        );
-    }
-
-    #[test]
-    fn bounded_revocation_history_advances_its_terminal_floor() {
-        let mut accounts = Accounts::new();
-        let (tenant, _) = tenant(&mut accounts);
-        accounts
-            .sign_up_user(&tenant, "alice", "hunter2!!")
-            .unwrap();
-        let mut current = group_binding(1, 1);
-        accounts
-            .link_device_binding(&tenant, "alice", 0, [1; 32], current.clone())
-            .unwrap();
-        for next_id in 2..=10 {
-            let replacement = DeviceBinding {
-                device_id: next_id,
-                identity_public_key: crate::inventory_rules_tests::honest_key(next_id as u8),
-                capabilities: GROUP_EPOCH_V1,
-                replacement_predecessor: Some(binding_commitment(&current).unwrap()),
-            };
-            let generation = u64::from(next_id - 1);
-            accounts
-                .replace_device_binding(
-                    &tenant,
-                    "alice",
-                    generation,
-                    [next_id as u8; 32],
-                    current,
-                    replacement.clone(),
-                )
-                .unwrap();
-            current = replacement;
-        }
-        let inventory = accounts.device_inventory(&tenant, "alice").unwrap();
-        assert_eq!(inventory.generation, 10);
-        assert_eq!(inventory.revocation_floor_generation, 2);
-        assert_eq!(inventory.revoked.len(), 8);
-        assert!(
-            inventory
-                .revoked
-                .iter()
-                .all(|revocation| revocation.terminal_generation > 2)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1335,9 +948,10 @@ mod work_factor_tests {
 
     /// **The work factor is pinned, and this is what pins it.**
     ///
-    /// A cost taken from `Argon2::default()` would move with a routine
-    /// dependency bump, with no diff here. The constants say what it is; this
-    /// says a change to them is deliberate rather than inherited.
+    /// Before 2026-08-06 the cost came from `Argon2::default()`, so a routine
+    /// dependency bump could have moved a security parameter with no diff here.
+    /// The constants now say what it is; this says a change to them is
+    /// deliberate rather than inherited.
     #[test]
     fn the_argon2_cost_is_what_the_documentation_says() {
         assert_eq!(ARGON2_M_COST, 19 * 1024, "19 MiB");

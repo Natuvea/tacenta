@@ -23,7 +23,7 @@ product needs.
 One protocol core, exposed through several heads so an application uses its
 native language:
 
-- **TypeScript / JavaScript** (browsers and Node): `@tacenta/sdk`, the client
+- **TypeScript / JavaScript** (Node only): `@tacenta/sdk`, the client
   compiled to WebAssembly. See [sdk/typescript/README.md](sdk/typescript/README.md).
 - **Swift and Kotlin**: native bindings over the same Rust client via UniFFI.
   See [crates/tacenta-ffi/README.md](crates/tacenta-ffi/README.md).
@@ -47,12 +47,12 @@ the pinned Aeneas release, whose tag and archive digest tacenta-core's
 kept honest across four documents:
 
 - [docs/claims.md](docs/claims.md) — proven versus tested versus assumed,
-  claim by claim. Its opening says which parts the public CI enforces on every
-  push and which are run by hand.
+  claim by claim. Its opening says which of them CI enforces on every push.
 - [docs/threat-model.md](docs/threat-model.md) — what the system defends,
-  against whom, and its stated non-goals (metadata, signup throttling, authorization
-  logic that is proven of the specification and tested, not refined, on the Rust;
-  sign-in is rate-limited on the in-memory store path only).
+  against whom, and its stated non-goals (metadata, signup throttling,
+  authorization logic that is proven of the specification and tested, not
+  refined, on the Rust apart from the directory trust core; sign-in is
+  rate-limited on the in-memory store path only).
 - [docs/verification-tcb.md](docs/verification-tcb.md) — the trusted
   computing base of the proofs: what a green proof assumes (Lean kernel,
   Charon/Aeneas, the spec being the intended one) and what it does not cover.
@@ -89,14 +89,12 @@ crates/      Rust workspace
   tacenta-transport/ Framed TCP/TLS server + client for the four services,
                      and the WebSocket carriage of the same framing
   tacenta-core/   Protocol engine + crypto integration (client)
-  tacenta-accounts/ Control-plane identity: tenants (username / email /
-                    password, argon2id) and users (username / password), API keys
+  tacenta-accounts/ Control-plane identity: tenants + users, username /
+                    email / password (argon2id), API keys
   tacenta-discovery/ The service document a server publishes and a client
                     reads to find the four services (decision 0090)
   tacenta-client/ High-level client SDK: the tenant handle, connect / send /
                   receive
-  tacenta-group/  Bounded experimental group profile (eight members, one device
-                  each, one authority); no head exposes it, see docs/claims.md
   tacenta-ffi/    Swift + Kotlin bindings for the client, via UniFFI
   tacenta-server/ The server binary: directory + relay over one store
   tacenta-gateway/ HTTP control plane: tenant signup, API keys, the service
@@ -105,13 +103,11 @@ crates/      Rust workspace
   tacenta-echo/   Echo-bot reference agent: keeps its identity, echoes mail
   tacenta-demo/   Runnable end-to-end demonstration
   tacenta-wasm/   The client compiled to WebAssembly, for the TypeScript head
-sdk/typescript/ @tacenta/sdk: the TypeScript head on the client (browsers, Node)
+sdk/typescript/ @tacenta/sdk: the TypeScript head on the client (Node only)
 sdk/surface.json The SDK surface manifest every head is tested against; SURFACE.md
                  is its rendered parity grid
-tooling/     Repo gates
-bindings/    The Swift and Kotlin heads over the FFI crate
-verification/ The Rust-to-Lean refinement proofs
-docs/        Decision records, claims ledger, threat model, reproduction recipe
+tooling/     Repo gates, starting with the brand hygiene guard
+docs/        Decision records, claims ledger, Aeneas findings, backlog
 assets/      Brand assets
 ```
 

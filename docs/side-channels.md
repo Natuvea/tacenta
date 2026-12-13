@@ -31,10 +31,9 @@ The defence, in `Accounts::authenticate_*` and the Postgres store:
   "wrong password".
 
 Limits: the dummy verify equalises the argon2 cost, which dominates; it does not
-claim byte-for-byte identical timing, and it assumes the pinned argon2id
-parameters (m=19 MiB, t=2, p=1, `crates/tacenta-accounts/src/lib.rs`) are the
-same on both paths (they are — the same call). Argon2's own verify is
-constant-time with respect to the password by construction.
+claim byte-for-byte identical timing, and it assumes `Argon2::default()`
+parameters are the same on both paths (they are — the same call). Argon2's own
+verify is constant-time with respect to the password by construction.
 
 The **sign-in rate limiter** (`ratelimit`, decision record 0042) preserves this
 property. It is keyed by `(tenant, identifier)`, not by whether the identifier
@@ -45,7 +44,8 @@ it is *faster* than an unblocked one; that timing difference reveals only that
 the key is currently throttled (a fact already implied by the `RateLimited`
 error), never whether the account exists.
 
-Two caveats, both also stated in [threat-model.md](threat-model.md):
+Two caveats this page did not carry until 2026-09-07, both already
+stated in [threat-model.md](threat-model.md):
 
 - **The rate limiter is on the in-memory store path only.** The Postgres path
   has no throttle yet -- a cross-replica one needs a shared counter -- so
@@ -89,7 +89,7 @@ secret.
 
 ## What is out of scope here
 
-- **The cryptographic primitives** (AEAD, the ratchet, key agreement, ML-KEM):
+- **The cryptographic primitives** (AEAD, the ratchet, key agreement, Kyber):
   their constant-time and side-channel properties are tacenta-core's, assumed, not
   re-established here.
 - **Micro-architectural channels** (cache, speculative execution, power) are not

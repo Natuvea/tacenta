@@ -16,8 +16,11 @@
 #     archive runs;
 #   - an elan of the pinned version already installed: nothing is downloaded.
 #
-# It also holds the workflows to the change this script made: no workflow pipes
-# a download into a shell.
+# It also holds the workflows that use this script to the change it made: no
+# such workflow pipes a download into a shell. Those are the workflows of the
+# published tree. Where the tree carries
+# tooling/public-snapshot/overlay/.github/workflows, the workflows the published
+# tree is given, those are the ones checked; otherwise .github/workflows.
 #
 # `flock` and `sha256sum` are on the Linux runners the script is for; where a
 # machine lacks them (macOS) a stand-in is used so the cases run anywhere.
@@ -158,9 +161,16 @@ run older "$work/good.tar.gz" ELAN_VERSION=$tag ELAN_SHA256="$good"
 [ -e "$work/home-older/elan-init-ran" ] || fail "older: the pinned release was not installed over an older one"
 
 # No workflow pipes a download into a shell.
-if grep -nE 'curl[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh' "$root"/.github/workflows/*.yml; then
-  echo "WRONG  a workflow pipes curl into a shell" >&2
+workflows="$root/.github/workflows"
+if [ -d "$root/tooling/public-snapshot/overlay/.github/workflows" ]; then
+  workflows="$root/tooling/public-snapshot/overlay/.github/workflows"
+fi
+set -- "$workflows"/*.yml
+[ -e "$1" ] || { echo "WRONG  setup: no workflow files in $workflows" >&2; exit 1; }
+grep -q 'tooling/install-elan.sh' "$@" || { echo "WRONG  no workflow in $workflows runs tooling/install-elan.sh" >&2; exit 1; }
+if grep -nE 'curl[^|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba|z)?sh' "$@"; then
+  echo "WRONG  a workflow in $workflows pipes curl into a shell" >&2
   exit 1
 fi
 
-echo "install-elan-cases: the pinned archive installs, and $refusals refusals (another digest, a tampered archive, no digest, no version) ran nothing from the archive; nothing is downloaded for the pinned version already present; no workflow pipes curl into a shell"
+echo "install-elan-cases: the pinned archive installs, and $refusals refusals (another digest, a tampered archive, no digest, no version) ran nothing from the archive; nothing is downloaded for the pinned version already present; no workflow in ${workflows#"$root"/} pipes curl into a shell"

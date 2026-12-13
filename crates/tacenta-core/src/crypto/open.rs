@@ -1,19 +1,22 @@
 //! The open-tacenta-backed provider.
 //!
-//! The implementation of the seam. It holds an identity, a prekey store, and
-//! the sessions this party has open, and forwards each operation to
-//! `open-tacenta`.
+//! The second implementation of the seam, and the one the swap is for. It holds
+//! an identity, a prekey store, and the sessions this party has open, and
+//! forwards each operation to `open-tacenta`.
 //!
-//! ## Shape
+//! ## Where the two providers differ in shape
 //!
-//! open-tacenta hands back `Session` values and lets the caller decide where
-//! they live, so this adapter owns the map from peer to session.
+//! libsignal keys sessions by peer inside a store it owns, and hands back
+//! ciphertext. open-tacenta hands back `Session` values and lets the caller
+//! decide where they live. So this adapter owns the map from peer to session
+//! that the other provider keeps internally.
 //!
-//! The consequence shows up in `decrypt`. Opening a session and continuing
-//! one are different calls, and the wire format's own type byte is what
-//! chooses between them: an initial message goes to `establish_responder`,
-//! which returns the session *and* the first plaintext together, and anything
-//! else goes to the session already held.
+//! The consequence shows up in `decrypt`. libsignal's takes any ciphertext and
+//! works out whether it opens a session or continues one. Here the two are
+//! different calls, and the wire format's own type byte is what chooses between
+//! them: an initial message goes to `establish_responder`, which returns the
+//! session *and* the first plaintext together, and anything else goes to the
+//! session already held.
 //!
 //! ## The generator bridge, and why it needs a test
 //!
@@ -22,17 +25,18 @@
 //! generators through the older traits. Two versions of the same trait are two
 //! different traits, so the generator has to be bridged.
 //!
-//! The bridge sits in front of key generation, so it is tested by a test
-//! below that seeds a deterministic generator, draws bytes through the bridge
-//! and directly, and requires them to be equal. A bridge that returned a
-//! constant, or truncated, would produce predictable keys and still pass every
-//! functional test in this repository, because those only check that
-//! encryption round-trips.
+//! That bridge sits directly in front of key generation, which makes it the most
+//! dangerous ten lines in this file. A bridge that returned a constant, or
+//! silently truncated, would produce predictable keys and pass every functional
+//! test in this repository, because every one of them only checks that
+//! encryption round-trips. So there is a test below that seeds a deterministic
+//! generator, draws bytes through the bridge and directly, and requires them to
+//! be equal.
 
-use super::provider::{Address, CryptoOperation, CryptoProvider, CryptoStateEffect, Failure};
+use super::provider::{Address, CryptoProvider, Failure};
 use open_tacenta::sessions::{
-    self, Identity, PrekeyStore, PublishedBundle, Session, establish_initiator,
-    establish_initiator_for, establish_responder,
+    self, Expectation, Identity, InitiatorError, PrekeyStore, PublishedBundle, Record, Session,
+    establish_initiator, establish_responder,
 };
 use open_tacenta::{primitives::dh, serialization};
 use rand::{CryptoRng, Rng};
@@ -88,6 +92,9 @@ pub enum OpenError {
     Sessions,
     /// Bytes from `export_prekeys`/`import_prekeys` did not decode.
     Prekeys,
+    /// A bundle's identity key is not one this party accepts for that peer,
+    /// given the sessions it holds.
+    UnexpectedIdentity,
 }
 
 /// A party backed by open-tacenta.
@@ -96,7 +103,20 @@ pub struct OpenParty {
     identity: Identity,
     prekeys: Option<PrekeyStore>,
     sessions: BTreeMap<Address, Session>,
+    /// Sessions a newer one replaced, per peer, newest first: at most
+    /// `PREVIOUS_SESSIONS`, all under the peer's same identity key. When two
+    /// parties open sessions with each other at once, each one's first
+    /// message replaces the other's session, and each then sends under the
+    /// session the other replaced. Trying these when the current session
+    /// cannot decrypt, and promoting the one that can, brings both sides
+    /// back to one session (Signal keeps previous states for the same
+    /// reason). The cost is that their keys live until they age out.
+    previous: BTreeMap<Address, Vec<Session>>,
 }
+
+/// How many replaced sessions are kept per peer. One covers a single
+/// crossing; a few cover a crossing repeated before either side heard back.
+const PREVIOUS_SESSIONS: usize = 4;
 
 /// How many one-time prekeys a published bundle draws from.
 ///
@@ -143,23 +163,23 @@ impl OpenParty {
     /// feeds both from one untrusted `state.bin`, and guarding one half of a
     /// file's contents is not guarding the file.
     ///
-    /// **This is symmetry and defence in depth.** A sampled sweep over 128
-    /// positions of a real prekey blob finds no byte string that decodes and
-    /// re-encodes differently. The check is here because the entry point would
-    /// otherwise be unguarded, a future optional field could introduce a
-    /// non-canonical spelling without anyone noticing, and a reader should not
-    /// have to ask why one half of a file is checked and the other is not. The
-    /// test below keeps the property true rather than merely observed.
+    /// **This is symmetry and defence in depth, not a fix for a demonstrated
+    /// defect.** A sampled sweep over 128 positions of a real prekey blob found
+    /// no byte string that decoded and re-encoded differently -- unlike the
+    /// session format, where the same sweep found 32. The check is here because
+    /// the entry point is unguarded, a future optional field would reacquire
+    /// the defect silently, and an auditor should not have to ask why one half
+    /// of a file is checked and the other is not. The test below keeps the
+    /// property true rather than merely observed.
+    /// **An older format upgrades rather than being refused**, and getting that
+    /// wrong is how this check was first written. `PrekeyStore::from_bytes`
+    /// accepts v1 and v2; `to_bytes` only ever writes v2. So a v1 store decodes
+    /// correctly and re-encodes to *different bytes* by design, and a plain
+    /// re-encode-and-compare rejected every store written before the
+    /// last-resort fingerprints existed. Found by internal audit the same day,
+    /// before it reached anyone.
     ///
-    /// **An older format upgrades rather than being refused.**
-    /// `PrekeyStore::from_bytes` accepts v1, v2 and v3; `to_bytes` only ever
-    /// writes the current version. So a v1 store decodes correctly and
-    /// re-encodes to *different bytes* by design, and a plain
-    /// re-encode-and-compare would reject every store written before the
-    /// last-resort fingerprints existed. The test below keeps that upgrade
-    /// path open.
-    ///
-    /// The property that holds is idempotence: whatever the input version,
+    /// The property that survives is idempotence: whatever the input version,
     /// the *upgraded* encoding must be canonical in the current format. A blob
     /// that re-encodes, decodes and re-encodes to something else again is
     /// refused however it was spelled going in.
@@ -211,6 +231,7 @@ impl CryptoProvider for OpenParty {
             OpenError::Bundle => Failure::BadBundle,
             OpenError::Message => Failure::Undecryptable,
             OpenError::NoSession => Failure::NoSession,
+            OpenError::UnexpectedIdentity => Failure::UnexpectedIdentity,
             OpenError::Identity
             | OpenError::NoPrekeys
             | OpenError::Sessions
@@ -228,6 +249,7 @@ impl CryptoProvider for OpenParty {
             identity: Identity::generate(&mut RngBridge(csprng)),
             prekeys: None,
             sessions: BTreeMap::new(),
+            previous: BTreeMap::new(),
         })
     }
 
@@ -242,6 +264,7 @@ impl CryptoProvider for OpenParty {
             identity: Identity::from_secret(secret),
             prekeys: None,
             sessions: BTreeMap::new(),
+            previous: BTreeMap::new(),
         })
     }
 
@@ -350,32 +373,39 @@ impl CryptoProvider for OpenParty {
     ) -> Result<(), OpenError> {
         let wire = serialization::decode_bundle(bundle).map_err(|_| OpenError::Bundle)?;
         let published = Self::bundle_from_wire(&wire);
-        let session = establish_initiator(&self.identity, &published, &mut RngBridge(csprng))
-            .map_err(|_| OpenError::Bundle)?;
-        self.sessions.insert(peer.clone(), session);
-        Ok(())
-    }
-
-    async fn establish_session_for<R: Rng + CryptoRng>(
-        &mut self,
-        peer: &Address,
-        bundle: &[u8],
-        expected_identity: &[u8],
-        csprng: &mut R,
-    ) -> Result<(), OpenError> {
-        let wire = serialization::decode_bundle(bundle).map_err(|_| OpenError::Bundle)?;
-        let published = Self::bundle_from_wire(&wire);
-        let expected: [u8; 32] = expected_identity
-            .try_into()
-            .map_err(|_| OpenError::Bundle)?;
-        let session = establish_initiator_for(
+        // The expectation (core #267) states this party's records honestly.
+        // Its only records are the peer identity keys of the sessions it
+        // holds, one current key each; it keeps no retired keys. A peer it
+        // holds a session for is *known*; any other peer is *first contact*
+        // with every record, so a bundle whose key is already another
+        // contact's is refused rather than opened under a second address.
+        let records: Vec<Record> = self
+            .sessions
+            .iter()
+            .filter(|(address, _)| *address != peer)
+            .map(|(_, held)| Record::new(vec![held.peer_identity()], Vec::new()))
+            .collect();
+        let held = self
+            .sessions
+            .get(peer)
+            .map(|held| Record::new(vec![held.peer_identity()], Vec::new()));
+        let expectation = match &held {
+            Some(record) => Expectation::known(record),
+            None => Expectation::first_contact(&records),
+        };
+        let session = establish_initiator(
             &self.identity,
             &published,
-            &dh::PublicKeyBytes::from_bytes(expected),
+            &expectation,
             &mut RngBridge(csprng),
         )
-        .map_err(|_| OpenError::Bundle)?;
-        self.sessions.insert(peer.clone(), session);
+        .map_err(|e| match e {
+            InitiatorError::UnexpectedIdentity | InitiatorError::RetiredIdentity => {
+                OpenError::UnexpectedIdentity
+            }
+            _ => OpenError::Bundle,
+        })?;
+        self.replace_session(peer, session);
         Ok(())
     }
 
@@ -391,39 +421,10 @@ impl CryptoProvider for OpenParty {
             .map_err(|_| OpenError::Message)
     }
 
-    async fn encrypt_with_outcome<R: Rng + CryptoRng>(
-        &mut self,
-        peer: &Address,
-        plaintext: &[u8],
-        csprng: &mut R,
-    ) -> CryptoOperation<Vec<u8>, OpenError> {
-        let authenticated_peer = self
-            .sessions
-            .get(peer)
-            .map(|session| session.peer_identity().as_bytes().to_vec());
-        let result = self.encrypt(peer, plaintext, csprng).await;
-        let state_effect = match result {
-            Ok(_) => CryptoStateEffect::Advanced,
-            Err(_)
-                if self
-                    .sessions
-                    .get(peer)
-                    .is_some_and(Session::agreement_failed) =>
-            {
-                CryptoStateEffect::Terminal
-            }
-            Err(_) => CryptoStateEffect::Unchanged,
-        };
-        CryptoOperation {
-            result,
-            authenticated_peer,
-            state_effect,
-        }
-    }
-
-    // A peer with no stored session is skipped. There is no separate identity
-    // to carry alongside each session: `Session::export` already includes the
-    // peer's identity public key.
+    // A peer with no stored session is skipped, matching `Party::export_sessions`
+    // (crypto.rs). Unlike that one, there is no separate identity to carry
+    // alongside each session: `Session::export` already includes the peer's
+    // identity public key, so this format is one field simpler.
     async fn export_sessions(&self, peers: &[Address]) -> Result<Vec<u8>, OpenError> {
         fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
             out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -443,6 +444,29 @@ impl CryptoProvider for OpenParty {
         }
         out.extend_from_slice(&count.to_be_bytes());
         out.extend_from_slice(&body);
+        // Then the replaced sessions (see `previous`), per peer: so a
+        // crossing still heals after a restart.
+        let mut kept_count: u32 = 0;
+        let mut kept_body = Vec::new();
+        for peer in peers {
+            let Some(kept) = self.previous.get(peer) else {
+                continue;
+            };
+            put_bytes(&mut kept_body, peer.user.as_bytes());
+            kept_body.push(peer.device);
+            kept_body.extend_from_slice(&(kept.len() as u32).to_be_bytes());
+            for session in kept {
+                put_bytes(&mut kept_body, &session.export());
+            }
+            kept_count += 1;
+        }
+        // Written only when there is one: a blob without the section is
+        // the format released clients read, so a rollback keeps every
+        // state that holds no replaced session.
+        if kept_count > 0 {
+            out.extend_from_slice(&kept_count.to_be_bytes());
+            out.extend_from_slice(&kept_body);
+        }
         Ok(out)
     }
 
@@ -472,6 +496,40 @@ impl CryptoProvider for OpenParty {
             self.sessions.insert(peer.clone(), session);
             restored.push(peer);
         }
+        // The replaced sessions follow; a blob without that section (an
+        // empty one, say) has none.
+        let (kept_count, mut rest) = if rest.is_empty() {
+            (0, rest)
+        } else {
+            take_u32(rest).ok_or(OpenError::Sessions)?
+        };
+        for _ in 0..kept_count {
+            let (name, r) = take_bytes(rest).ok_or(OpenError::Sessions)?;
+            let (&device, r) = r.split_first().ok_or(OpenError::Sessions)?;
+            let (n, mut r) = take_u32(r).ok_or(OpenError::Sessions)?;
+            let name = std::str::from_utf8(name).map_err(|_| OpenError::Sessions)?;
+            let peer = Address::new(name.to_owned(), device);
+            // Kept only beside a current session, and never more than the
+            // limit: a rewritten blob cannot make the party hold more.
+            // And only under the current session's identity key, as
+            // `replace_session` keeps them.
+            let identity = match self.sessions.get(&peer) {
+                Some(current) if n as usize <= PREVIOUS_SESSIONS => current.peer_identity(),
+                _ => return Err(OpenError::Sessions),
+            };
+            let mut kept = Vec::new();
+            for _ in 0..n {
+                let (session_bytes, next) = take_bytes(r).ok_or(OpenError::Sessions)?;
+                r = next;
+                let session = Session::import(session_bytes).map_err(|_| OpenError::Sessions)?;
+                if session.peer_identity() != identity {
+                    return Err(OpenError::Sessions);
+                }
+                kept.push(session);
+            }
+            rest = r;
+            self.previous.insert(peer, kept);
+        }
         if !rest.is_empty() {
             return Err(OpenError::Sessions);
         }
@@ -479,8 +537,8 @@ impl CryptoProvider for OpenParty {
     }
 
     // The trait's prekey persistence forwards to the inherent methods above,
-    // which carry the canonicity guard and the v1-upgrade handling.
-    // `OpenParty::` is the inherent one; `self.` in a
+    // which carry the canonicity guard and the v1-upgrade handling an internal
+    // audit added. `OpenParty::` is the inherent one; `self.` in a
     // generic context resolves to the trait, so the qualification is what keeps
     // this a forward rather than a recursion.
     fn export_prekeys(&self) -> Option<Vec<u8>> {
@@ -493,6 +551,13 @@ impl CryptoProvider for OpenParty {
 
     fn clear_sessions(&mut self) {
         self.sessions.clear();
+        self.previous.clear();
+    }
+
+    fn discard_prekeys(&mut self) {
+        // Dropping the store wipes its secrets: the curve halves are zeroized
+        // on drop and the KEM pairs erase themselves.
+        self.prekeys = None;
     }
 
     async fn decrypt<R: Rng + CryptoRng>(
@@ -501,8 +566,9 @@ impl CryptoProvider for OpenParty {
         framed: &[u8],
         csprng: &mut R,
     ) -> Result<Vec<u8>, OpenError> {
-        // The wire format says which of the two calls this is: the type byte
-        // is what makes the choice possible without guessing.
+        // The wire format says which of the two calls this is. libsignal works
+        // that out internally; here it is the caller's job, and the type byte is
+        // what makes it possible without guessing.
         // An initial message is not on its own a request to open a session. An
         // initiator repeats it on every message until it hears back, which the
         // Double Ratchet specification recommends so that a lost or reordered
@@ -512,8 +578,7 @@ impl CryptoProvider for OpenParty {
         // refuses anything else, which makes falling through to establishment
         // both safe and necessary.
         if let Some(serialization::MessageType::Initial) = serialization::message_type(framed)
-            && let Some(session) = self.sessions.get_mut(peer)
-            && let Ok(plaintext) = session.decrypt(framed, &mut RngBridge(csprng))
+            && let Some(plaintext) = self.decrypt_held(peer, framed, csprng)
         {
             return Ok(plaintext);
         }
@@ -534,47 +599,60 @@ impl CryptoProvider for OpenParty {
                 {
                     return Err(OpenError::Message);
                 }
-                self.sessions.insert(peer.clone(), session);
+                self.replace_session(peer, session);
                 Ok(plaintext)
             }
             Some(serialization::MessageType::Ratchet) => {
-                let session = self.sessions.get_mut(peer).ok_or(OpenError::NoSession)?;
-                session
-                    .decrypt(framed, &mut RngBridge(csprng))
-                    .map_err(|_| OpenError::Message)
+                if !self.sessions.contains_key(peer) {
+                    return Err(OpenError::NoSession);
+                }
+                self.decrypt_held(peer, framed, csprng)
+                    .ok_or(OpenError::Message)
             }
             None => Err(OpenError::Message),
         }
     }
+}
 
-    async fn decrypt_with_outcome<R: Rng + CryptoRng>(
+impl OpenParty {
+    /// Hold `session` as the current one for `peer`, keeping the one it
+    /// replaces (see `previous`).
+    fn replace_session(&mut self, peer: &Address, session: Session) {
+        if let Some(old) = self.sessions.insert(peer.clone(), session) {
+            let kept = self.previous.entry(peer.clone()).or_default();
+            kept.insert(0, old);
+            kept.truncate(PREVIOUS_SESSIONS);
+        }
+    }
+
+    /// Decrypt under the current session for `peer`, or else under a
+    /// replaced one, which then becomes current. A session that cannot
+    /// decrypt is left unchanged (the core decrypts against a copy), so
+    /// trying each costs nothing but time.
+    fn decrypt_held<R: Rng + CryptoRng>(
         &mut self,
         peer: &Address,
         framed: &[u8],
         csprng: &mut R,
-    ) -> CryptoOperation<Vec<u8>, OpenError> {
-        let result = self.decrypt(peer, framed, csprng).await;
-        let authenticated_peer = self
-            .sessions
-            .get(peer)
-            .map(|session| session.peer_identity().as_bytes().to_vec());
-        let state_effect = match result {
-            Ok(_) => CryptoStateEffect::Advanced,
-            Err(_)
-                if self
-                    .sessions
-                    .get(peer)
-                    .is_some_and(Session::agreement_failed) =>
-            {
-                CryptoStateEffect::Terminal
-            }
-            Err(_) => CryptoStateEffect::Unchanged,
-        };
-        CryptoOperation {
-            result,
-            authenticated_peer,
-            state_effect,
+    ) -> Option<Vec<u8>> {
+        if let Some(session) = self.sessions.get_mut(peer)
+            && let Ok(plaintext) = session.decrypt(framed, &mut RngBridge(csprng))
+        {
+            return Some(plaintext);
         }
+        let kept = self.previous.get_mut(peer)?;
+        let (index, plaintext) = kept.iter_mut().enumerate().find_map(|(i, session)| {
+            session
+                .decrypt(framed, &mut RngBridge(csprng))
+                .ok()
+                .map(|p| (i, p))
+        })?;
+        let promoted = kept.remove(index);
+        if kept.is_empty() {
+            self.previous.remove(peer);
+        }
+        self.replace_session(peer, promoted);
+        Some(plaintext)
     }
 }
 
@@ -634,7 +712,7 @@ mod tests {
         assert_ne!(a.identity_key(), vec![0u8; 32]);
     }
 
-    /// The whole seam, against the conformance suite.
+    /// The whole seam, against the same suite libsignal passes.
     #[test]
     fn open_tacenta_meets_the_provider_conformance_suite() {
         let mut csprng = rand::rngs::OsRng.unwrap_err();
@@ -643,14 +721,15 @@ mod tests {
 
     /// Replenishment refills the pool a dispensing directory draws from.
     ///
-    /// **What this deliberately does not assert (decision 0074):** that
-    /// repeated `publish_bundle` calls hand out distinct one-time KEM prekeys.
+    /// **What this asserts changed with decision 0074, and the change is the
+    /// point.** It used to check that repeated `publish_bundle` calls handed
+    /// out distinct one-time KEM prekeys. They no longer do, deliberately:
     /// `publish_bundle` returns the *multi-use* bundle, which is served to
-    /// everybody and therefore must not carry a one-time key at all. That is
+    /// everybody and therefore must not carry a one-time key at all. That was
     /// decision 0050's position and it is right for a bundle fetched more than
     /// once.
     ///
-    /// One-time prekeys come from `publish_one_time_batch`, which the
+    /// One-time prekeys now come from `publish_one_time_batch`, which the
     /// directory dispenses one at a time. So what replenishment has to restore
     /// is the *batch*, and that is what this checks.
     #[test]
@@ -742,6 +821,8 @@ mod tests {
     /// A party's sessions survive an export/import round trip through a
     /// fresh store built from the same identity: the resumed party decrypts
     /// a message sent to the *pre-export* session and keeps ratcheting.
+    /// Mirrors `Party::sessions_survive_export_import` (crypto.rs) so the two
+    /// providers' persistence behavior can be compared by eye.
     #[test]
     fn sessions_survive_export_import() {
         let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -790,6 +871,184 @@ mod tests {
         assert!(now(fresh.import_sessions(&sessions[..sessions.len() - 1])).is_err());
     }
 
+    /// Both parties open a session with each other at once. Each one's
+    /// first message replaces the other's session, so each then sends under
+    /// a session the other has replaced. The replaced session is kept and
+    /// tried, so nothing is lost, both converge on one session, and that
+    /// survives an export and import.
+    #[test]
+    fn a_crossed_first_contact_converges() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let (a, b) = (alice.address(), bob.address());
+        let alice_bundle = now(alice.publish_bundle(&mut rng)).unwrap();
+        let bob_bundle = now(bob.publish_bundle(&mut rng)).unwrap();
+        now(alice.establish_session(&b, &bob_bundle, &mut rng)).unwrap();
+        now(bob.establish_session(&a, &alice_bundle, &mut rng)).unwrap();
+        let to_bob = now(alice.encrypt(&b, b"from alice", &mut rng)).unwrap();
+        let to_alice = now(bob.encrypt(&a, b"from bob", &mut rng)).unwrap();
+        // Each first message replaces the receiver's own session.
+        assert_eq!(
+            now(bob.decrypt(&a, &to_bob, &mut rng)).unwrap(),
+            b"from alice"
+        );
+        assert_eq!(
+            now(alice.decrypt(&b, &to_alice, &mut rng)).unwrap(),
+            b"from bob"
+        );
+        // Alice's next goes under the session Bob opened, which Bob's own
+        // replaced; Bob's under the one Alice opened, likewise.
+        let to_bob = now(alice.encrypt(&b, b"second", &mut rng)).unwrap();
+        let to_alice = now(bob.encrypt(&a, b"second back", &mut rng)).unwrap();
+        assert_eq!(now(bob.decrypt(&a, &to_bob, &mut rng)).unwrap(), b"second");
+        assert_eq!(
+            now(alice.decrypt(&b, &to_alice, &mut rng)).unwrap(),
+            b"second back"
+        );
+        // Through a restart, a few more rounds each way.
+        let identity = bob.export_identity();
+        let blob = now(bob.export_sessions(std::slice::from_ref(&a))).unwrap();
+        let mut bob = OpenParty::from_identity("bob", 1, &identity).unwrap();
+        now(bob.import_sessions(&blob)).unwrap();
+        for i in 0..3u8 {
+            let m = now(alice.encrypt(&b, &[i], &mut rng)).unwrap();
+            assert_eq!(now(bob.decrypt(&a, &m, &mut rng)).unwrap(), [i]);
+            let m = now(bob.encrypt(&a, &[i, i], &mut rng)).unwrap();
+            assert_eq!(now(alice.decrypt(&b, &m, &mut rng)).unwrap(), [i, i]);
+        }
+        // Control: without the kept sessions it does not converge.
+        let mut forgetful = OpenParty::from_identity("bob", 1, &identity).unwrap();
+        now(forgetful.import_sessions(&blob)).unwrap();
+        forgetful.previous.clear();
+        let mut carol = OpenParty::generate("carol", 1, &mut rng).unwrap();
+        let mut dave = OpenParty::generate("dave", 1, &mut rng).unwrap();
+        let (c, d) = (carol.address(), dave.address());
+        let cb = now(carol.publish_bundle(&mut rng)).unwrap();
+        let db = now(dave.publish_bundle(&mut rng)).unwrap();
+        now(carol.establish_session(&d, &db, &mut rng)).unwrap();
+        now(dave.establish_session(&c, &cb, &mut rng)).unwrap();
+        let to_dave = now(carol.encrypt(&d, b"x", &mut rng)).unwrap();
+        let to_carol = now(dave.encrypt(&c, b"y", &mut rng)).unwrap();
+        now(dave.decrypt(&c, &to_dave, &mut rng)).unwrap();
+        now(carol.decrypt(&d, &to_carol, &mut rng)).unwrap();
+        dave.previous.clear();
+        let m = now(carol.encrypt(&d, b"z", &mut rng)).unwrap();
+        assert!(now(dave.decrypt(&c, &m, &mut rng)).is_err());
+        drop(forgetful);
+    }
+
+    /// With replaced sessions kept for a peer, an initial message under a
+    /// different identity, labelled as that peer's, is still refused, and
+    /// changes nothing: the current session, the kept ones, and the export
+    /// are as they were, and the peer's next message still reads.
+    #[test]
+    fn kept_sessions_do_not_let_another_identity_in() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).unwrap();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).unwrap();
+        let (a, b) = (alice.address(), bob.address());
+        let alice_bundle = now(alice.publish_bundle(&mut rng)).unwrap();
+        let bob_bundle = now(bob.publish_bundle(&mut rng)).unwrap();
+        // A crossing, so bob keeps a replaced session for alice.
+        now(alice.establish_session(&b, &bob_bundle, &mut rng)).unwrap();
+        now(bob.establish_session(&a, &alice_bundle, &mut rng)).unwrap();
+        let to_bob = now(alice.encrypt(&b, b"from alice", &mut rng)).unwrap();
+        let to_alice = now(bob.encrypt(&a, b"from bob", &mut rng)).unwrap();
+        now(bob.decrypt(&a, &to_bob, &mut rng)).unwrap();
+        now(alice.decrypt(&b, &to_alice, &mut rng)).unwrap();
+        assert!(
+            bob.previous.get(&a).is_some_and(|kept| !kept.is_empty()),
+            "the crossing left no kept session; the test proves nothing"
+        );
+        let before = now(bob.export_sessions(std::slice::from_ref(&a))).unwrap();
+
+        // Mallory's own first message to bob, presented as alice's.
+        let mut mallory = OpenParty::generate("mallory", 1, &mut rng).unwrap();
+        let fresh = now(bob.publish_bundle(&mut rng)).unwrap();
+        now(mallory.establish_session(&b, &fresh, &mut rng)).unwrap();
+        let forged = now(mallory.encrypt(&b, b"it's alice, new phone", &mut rng)).unwrap();
+        assert!(now(bob.decrypt(&a, &forged, &mut rng)).is_err());
+        assert_eq!(
+            now(bob.export_sessions(std::slice::from_ref(&a))).unwrap(),
+            before,
+            "a refused message changed bob's sessions for alice"
+        );
+        // Alice still reaches bob, and bob alice.
+        let m = now(alice.encrypt(&b, b"still me", &mut rng)).unwrap();
+        assert_eq!(now(bob.decrypt(&a, &m, &mut rng)).unwrap(), b"still me");
+        let m = now(bob.encrypt(&a, b"hello", &mut rng)).unwrap();
+        assert_eq!(now(alice.decrypt(&b, &m, &mut rng)).unwrap(), b"hello");
+    }
+
+    /// Kept sessions in an imported blob must sit beside a current session
+    /// under the same identity, and within the limit.
+    #[test]
+    fn kept_sessions_are_checked_on_import() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).unwrap();
+        let identity = bob.export_identity();
+        let mut session_for = |name: &str| {
+            let mut peer = OpenParty::generate(name, 1, &mut rng).unwrap();
+            let bundle = now(bob.publish_bundle(&mut rng)).unwrap();
+            now(peer.establish_session(&bob.address(), &bundle, &mut rng)).unwrap();
+            let m = now(peer.encrypt(&bob.address(), b"hi", &mut rng)).unwrap();
+            now(bob.decrypt(&peer.address(), &m, &mut rng)).unwrap();
+            peer.address()
+        };
+        let alice = session_for("alice");
+        let mallory = session_for("mallory");
+        let current = |party: &OpenParty, who: &Address| party.sessions.get(who).unwrap().export();
+        let blob = |current_bytes: &[u8], kept: &[Vec<u8>]| {
+            let mut out = 1u32.to_be_bytes().to_vec();
+            let put = |out: &mut Vec<u8>, b: &[u8]| {
+                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                out.extend_from_slice(b);
+            };
+            put(&mut out, b"alice");
+            out.push(1);
+            put(&mut out, current_bytes);
+            out.extend_from_slice(&1u32.to_be_bytes());
+            put(&mut out, b"alice");
+            out.push(1);
+            out.extend_from_slice(&(kept.len() as u32).to_be_bytes());
+            for k in kept {
+                put(&mut out, k);
+            }
+            out
+        };
+        let alice_now = current(&bob, &alice);
+        let mallory_now = current(&bob, &mallory);
+        let fresh = || OpenParty::from_identity("bob", 1, &identity).unwrap();
+        assert!(now(fresh().import_sessions(&blob(&alice_now, &[alice_now.to_vec()]))).is_ok());
+        assert!(
+            now(fresh().import_sessions(&blob(&alice_now, &[mallory_now.to_vec()]))).is_err(),
+            "a kept session under another identity must be refused"
+        );
+        let too_many = vec![alice_now.to_vec(); PREVIOUS_SESSIONS + 1];
+        assert!(now(fresh().import_sessions(&blob(&alice_now, &too_many))).is_err());
+    }
+
+    /// With no replaced session held, the export is the earlier format
+    /// exactly (one that released clients read), so a rollback keeps it.
+    #[test]
+    fn an_export_without_kept_sessions_is_the_earlier_format() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).unwrap();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).unwrap();
+        let bundle = now(bob.publish_bundle(&mut rng)).unwrap();
+        now(alice.establish_session(&bob.address(), &bundle, &mut rng)).unwrap();
+        let blob = now(alice.export_sessions(&[bob.address()])).unwrap();
+        let session = alice.sessions.get(&bob.address()).unwrap().export();
+        let mut earlier = 1u32.to_be_bytes().to_vec();
+        earlier.extend_from_slice(&3u32.to_be_bytes());
+        earlier.extend_from_slice(b"bob");
+        earlier.push(1);
+        earlier.extend_from_slice(&(session.len() as u32).to_be_bytes());
+        earlier.extend_from_slice(&session);
+        assert_eq!(blob, earlier);
+    }
+
     /// A peer named in `export_sessions` with no open session is skipped
     /// rather than erroring -- the caller may ask for more peers than it has
     /// live sessions with.
@@ -817,42 +1076,6 @@ mod tests {
         now(alice.establish_session(&bob.address(), &bundle, &mut rng)).unwrap();
 
         assert_eq!(alice.known_peers(), vec![bob.address()]);
-    }
-
-    #[test]
-    fn an_expected_identity_refuses_a_substituted_bundle_without_a_session() {
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
-        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
-        let bundle = now(bob.publish_bundle(&mut rng)).expect("publish");
-
-        assert!(
-            now(alice.establish_session_for(
-                &bob.address(),
-                &bundle,
-                &alice.identity_key(),
-                &mut rng,
-            ))
-            .is_err(),
-            "a bundle authenticated by Bob cannot stand in for Alice"
-        );
-        assert!(alice.known_peers().is_empty());
-    }
-
-    #[test]
-    fn an_encrypt_outcome_carries_peer_identity_and_state_effect() {
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
-        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
-        let bob_identity = bob.identity_key();
-        let bundle = now(bob.publish_bundle(&mut rng)).expect("publish");
-        now(alice.establish_session_for(&bob.address(), &bundle, &bob_identity, &mut rng))
-            .expect("establish");
-
-        let outcome = now(alice.encrypt_with_outcome(&bob.address(), b"hello", &mut rng));
-        assert_eq!(outcome.state_effect, CryptoStateEffect::Advanced);
-        assert_eq!(outcome.authenticated_peer, Some(bob_identity));
-        assert!(outcome.result.is_ok());
     }
 
     /// A prekey store survives an export/import round trip and keeps
@@ -887,20 +1110,20 @@ mod tests {
         );
     }
 
-    /// **The prekey half of the file is guarded like the session half.**
+    /// **The same class as the import-boundary finding, on the other half of the same file.**
     ///
     /// `Session::import` refuses a byte string that is not the encoding of what
-    /// it decodes to. `import_prekeys` does the same, because
-    /// `DurableOpenParty::open` feeds both from the same untrusted `state.bin`:
-    /// sessions through one path, prekeys through this one. Guarding one half
-    /// of a file's contents is not guarding the file.
+    /// it decodes to. `import_prekeys` did not, and `DurableOpenParty::open`
+    /// feeds both from the same untrusted `state.bin`: sessions through the
+    /// guarded path, prekeys through this one. Guarding one half of a file's
+    /// contents is not guarding the file.
     ///
     /// **Sampled rather than exhaustive, on purpose.** A prekey blob carries 32
-    /// one-time keys, and a fresh party per byte would mean an ML-KEM keygen
-    /// per byte, minutes of wall time. One party is reused (import replaces
-    /// the store wholesale) and the positions are spread across the blob. A
-    /// sample that would find a defect is worth more than an exhaustive sweep
-    /// nobody will run.
+    /// one-time keys, and a fresh party per byte meant an ML-KEM keygen per
+    /// byte -- the first version of this test ran for ten minutes and was
+    /// killed. One party is reused (import replaces the store wholesale) and
+    /// the positions are spread across the blob. A sample that finds the defect
+    /// is worth more than an exhaustive sweep nobody will run.
     #[test]
     fn import_prekeys_refuses_a_non_canonical_spelling() {
         let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -935,34 +1158,39 @@ mod tests {
         );
     }
 
-    /// A v1 prekey store fails closed. It predates the replay evidence needed
-    /// to bind a last-resort handshake to its current secret key, so importing
-    /// it would make a persisted store claim protections it cannot provide.
+    /// **A v1 prekey store must still upgrade.** `from_bytes` accepts v1, v2
+    /// and v3; `to_bytes` only ever writes the current version. So a v1 blob
+    /// decodes fine and re-encodes as the current version, which the
+    /// canonicity check added on 2026-08-06 then refuses -- breaking upgrade
+    /// for every store written before the last-resort fingerprints existed.
     #[test]
-    fn a_v1_prekey_store_is_refused_without_mutation() {
+    fn a_v1_prekey_store_still_imports() {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
         now(alice.publish_bundle(&mut rng)).unwrap();
-        let v3 = alice.export_prekeys().unwrap().to_vec();
+        let current = alice.export_prekeys().unwrap().to_vec();
 
-        // A fresh store has no fingerprints and nothing retired, so the v3
-        // export ends in the four-byte fingerprint count (zero) followed by
-        // the two retired-prekey presence bytes (both absent). v1 predates
-        // both: it is the same bytes with the version lowered and that
-        // six-byte tail removed.
-        assert_eq!(&v3[v3.len() - 6..], &[0, 0, 0, 0, 0x00, 0x00]);
-        let mut v1 = v3.clone();
+        // A fresh current-format store has no replay entries and nothing
+        // retired. Strip the v5-only legacy-blocked count when the provider
+        // exposes v5; v4 already has the shape v1 needs. v1 predates the
+        // replay record and retired-prekey fields, so remove that six-byte
+        // tail before lowering the version byte. Keeping the v4/v5 branch
+        // makes this migration test valid while the private release moves
+        // between the two reviewed public core formats.
+        let mut v1 = current.clone();
+        if v1[0] == 0x05 {
+            let blocked_at = v1.len() - 2 - 4;
+            v1.drain(blocked_at..blocked_at + 4);
+        }
+        assert_eq!(&v1[v1.len() - 6..], &[0, 0, 0, 0, 0x00, 0x00]);
         v1[0] = 0x01;
         v1.truncate(v1.len() - 6);
 
         let mut fresh = OpenParty::generate("alice2", 1, &mut rng).expect("generate");
-        now(fresh.publish_bundle(&mut rng)).expect("fresh bundle");
-        let before = fresh.export_prekeys().expect("fresh export");
         assert!(
-            fresh.import_prekeys(&v1).is_err(),
-            "a v1 store lacks the replay evidence required for safe import"
+            fresh.import_prekeys(&v1).is_ok(),
+            "a v1 store must upgrade, not be refused as non-canonical"
         );
-        assert_eq!(fresh.export_prekeys().expect("unchanged export"), before);
     }
 
     /// Alice and bob with an established conversation in both directions:
@@ -1039,7 +1267,7 @@ mod tests {
             "the refused message changed bob's session"
         );
 
-        // A repeat of the same message is refused too, here by the core's
+        // A repeat of the same message is also refused, here by the core's
         // last-resort replay record rather than by the identity check.
         assert!(now(alice.decrypt(&bob_addr, &framed, &mut rng)).is_err());
 
@@ -1083,33 +1311,6 @@ mod tests {
         assert_eq!(
             now(bob.decrypt(&alice.address(), &m, &mut rng)).unwrap(),
             b"hello"
-        );
-    }
-
-    /// The outcome form, which the group receive path uses, refuses the same
-    /// message and says so truthfully: no plaintext, the peer identity of the
-    /// session still held (bob's), and no session effect for a durable
-    /// receiver to commit.
-    #[test]
-    fn a_decrypt_outcome_for_an_initial_message_under_another_key_keeps_the_held_peer() {
-        let mut rng = rand::rngs::OsRng.unwrap_err();
-        let (mut alice, bob) = established(&mut rng);
-        let bob_addr = bob.address();
-        let bob_key = bob.identity_key();
-        let (_other, framed) = initial_under_another_key(&mut alice, &mut rng);
-
-        let before = alice.sessions[&bob_addr].export();
-        let outcome = now(alice.decrypt_with_outcome(&bob_addr, &framed, &mut rng));
-        assert!(
-            outcome.result.is_err(),
-            "an initial message under another key was accepted under bob's address"
-        );
-        assert_eq!(outcome.authenticated_peer, Some(bob_key));
-        assert_eq!(outcome.state_effect, CryptoStateEffect::Unchanged);
-        assert_eq!(
-            alice.sessions[&bob_addr].export().as_slice(),
-            before.as_slice(),
-            "the refused message changed bob's session"
         );
     }
 
@@ -1170,5 +1371,68 @@ mod tests {
 
         let mut fresh = OpenParty::generate("alice2", 1, &mut rng).expect("generate");
         assert!(fresh.import_prekeys(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// `discard_prekeys` drops every key the store held: one-time, current
+    /// and previous signed and last-resort keys (decision 0078, 3b). A party
+    /// restored from the same exported store, without the discard, still
+    /// opens a session from each of the same bundles, so the test can tell
+    /// the two apart.
+    #[test]
+    fn discarded_prekeys_open_no_session_and_a_new_store_does() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let older = now(bob.publish_bundle(&mut rng)).expect("publish");
+        // Retire the current signed and last-resort keys once, so the store
+        // holds a previous of each, then publish the bundle naming the new
+        // current ones.
+        {
+            let store = bob.prekeys.as_mut().expect("store");
+            store.rotate_signed_prekey(&bob.identity, &mut RngBridge(&mut rng));
+            store.rotate_kem(&bob.identity, &mut RngBridge(&mut rng));
+        }
+        let current = now(bob.publish_bundle(&mut rng)).expect("publish");
+        assert_ne!(older, current, "the rotation changed the bundle");
+        let batch = now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
+        let exported = CryptoProvider::export_prekeys(&bob).expect("exported");
+        let mut bundles = vec![older, current];
+        bundles.extend(batch.into_iter().take(3));
+
+        let identity = bob.export_identity();
+        let restored = || {
+            let mut p = OpenParty::from_identity("bob", 1, &identity).expect("identity");
+            p.import_prekeys(&exported).expect("import");
+            p
+        };
+        let bob_addr = Address::new("bob", 1);
+        let alice_addr = Address::new("alice", 1);
+        let opens = |party: &mut OpenParty, bundle: &[u8]| -> bool {
+            let mut rng = rand::rngs::OsRng.unwrap_err();
+            let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+            now(alice.establish_session(&bob_addr, bundle, &mut rng)).expect("establish");
+            let framed = now(alice.encrypt(&bob_addr, b"hi", &mut rng)).expect("encrypt");
+            now(party.decrypt(&alice_addr, &framed, &mut rng)).is_ok()
+        };
+
+        for bundle in &bundles {
+            // Control: the restored store, kept, opens a session from it.
+            assert!(
+                opens(&mut restored(), bundle),
+                "control: the kept store accepts"
+            );
+            // Discarded, then a new store published: refused.
+            let mut dropped = restored();
+            dropped.discard_prekeys();
+            let fresh = now(dropped.publish_bundle(&mut rng)).expect("publish");
+            assert!(
+                !opens(&mut dropped, bundle),
+                "a discarded key still opened a session"
+            );
+            // And the new store itself works.
+            assert!(
+                opens(&mut dropped, &fresh),
+                "the new store accepts its own bundle"
+            );
+        }
     }
 }

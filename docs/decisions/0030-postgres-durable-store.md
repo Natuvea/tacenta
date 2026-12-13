@@ -2,8 +2,8 @@
 
 ## Decision
 
-The durable persistence work (which supersedes the whole-state snapshot
-of decision record 0022) lands on **one PostgreSQL**,
+The durable persistence work (the backlog item that supersedes the
+whole-state snapshot of decision record 0022) lands on **one PostgreSQL**,
 serving both the directory and the relay, from the first cut. Not a
 distributed key-value store, not a split of relational store plus a
 dedicated message queue — a single, ordinary Postgres.
@@ -27,18 +27,18 @@ what the incremental store is when that work begins.
   pedigree (deterministic simulation testing). But it serves a throughput
   and horizontal-scale regime we are an order of magnitude below, at a
   heavier operational cost and with less mature Rust bindings. Solving a
-  bottleneck this design does not have.
+  bottleneck the measurements say we do not have.
 - **Aerospike.** A flash-optimized distributed KV for millions of ops/sec
   over very large key spaces. Every axis it wins (raw KV throughput, flash
   economics, horizontal KV scale) is one we do not compete on; its strong
-  consistency is a paid feature; its heritage single-record eventual
+  consistency is Enterprise-licensed; its heritage single-record eventual
   consistency is weakest exactly where the directory is strictest (atomic
   prekey consumption, first-claim-wins). The clearest case of the right tool
   for a question we are not asking.
 - **Split: Postgres for the directory, a durable queue (NATS JetStream)
-  for the relay.** Purpose-fits each shape, but a store-and-forward relay
-  queue sits far below a single primary's write ceiling, so the second
-  system is cost without a matching benefit — and it forfeits the transactional-notify
+  for the relay.** Purpose-fits each shape, but the relay never approached
+  the write ceiling in the prior system's testing, so the second system is
+  cost without a matching benefit — and it forfeits the transactional-notify
   guarantee below. Revisit only if the relay write path is ever measured to
   bind.
 - **Keep the whole-state snapshot (0022).** Correct but O(state) per save
@@ -47,34 +47,39 @@ what the incremental store is when that work begins.
 
 ## Why
 
-The decision rests on the shape of the workload:
+The decision is driven by measurement from a prior production build of this
+same design, load-tested on a dedicated 8-vCPU NVMe box, not by argument:
 
-- **The database is not the expected bottleneck.** A single primary
-  sustains commit rates well above what a store-and-forward relay of this
-  shape writes. The wall in such systems is fan-out delivery (socket-write
-  syscalls and a per-recipient lock), which scales horizontally on the
-  delivery tier, not the store. So a store with more raw throughput buys
-  headroom over a wall that already sits far away.
+- **The database was never the bottleneck.** A single primary cleared
+  roughly 16k commits/s — about 5x the group-chat delivery ceiling and about
+  10x the figure the older documents cited. The wall was fan-out delivery
+  (socket-write syscalls and a per-recipient lock), which scales
+  horizontally on the delivery tier, not the store. The obvious database
+  levers were measured inert: not fsync-bound (a relaxed synchronous-commit
+  setting was flat) and not connection-pool-bound. So a store with more raw
+  throughput buys headroom over a wall that already sits far away.
 - **The directory's hard invariants are one SQL transaction.** Atomic
   one-time-prekey consumption (each handed out exactly once) and
   first-claim-wins trust-on-first-use are multi-step serializable
   constraints. A unique constraint plus a transaction makes them correct by
   construction; a hand-rolled equivalent over an eventually-consistent KV is
   a landmine.
-- **Transactional notify is a lever only Postgres gives for free.** Emitting
-  a `LISTEN/NOTIFY` inside the same transaction as the row write gives
-  torn-read-free cross-pod fan-out with no outbox. Every alternative store
-  needs an outbox or two-phase coordination to match it. Choosing Postgres
-  now keeps that lever available for the day a multi-pod relay is wanted,
-  at no present cost.
+- **Transactional notify is a lever only Postgres gives for free.** The best
+  scaling decision in the prior system was emitting a `LISTEN/NOTIFY` inside
+  the same transaction as the row write, giving torn-read-free cross-pod
+  fan-out with no outbox. Every alternative store needs an outbox or
+  two-phase coordination to match it. Choosing Postgres now keeps that lever
+  available for the day a multi-pod relay is wanted, at no present cost.
 - **Fewer moving parts is the ethos.** One well-understood store, versus a
   cluster to size and operate, matches the single-core discipline. Adding a
-  component for a problem this design does not have is negative work.
+  component for a problem the measurements say we do not have is negative
+  work.
 
 The relay queue maps cleanly onto this: store-and-forward, FIFO, redeliver
-where the delivered marker is null — a shape that sits well under a single
-primary's write ceiling. Tacenta's relay is lighter still (raw TCP, no
-fan-out tier yet), so the store is even less likely to bind first.
+where the delivered marker is null — the same shape the prior system ran,
+and one that sat well under the write ceiling. Tacenta's relay is lighter
+still (raw TCP, no fan-out tier yet), so the store is even less likely to
+bind first.
 
 ## What would reopen this
 

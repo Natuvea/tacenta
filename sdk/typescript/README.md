@@ -1,56 +1,133 @@
 # @tacenta/sdk
 
-End-to-end encrypted messaging for your app, in browsers and Node. The
+End-to-end encrypted messaging for your app, on Node (22 or later). The
 protocol, the sessions and the persisted state are the same Rust the native
 clients run, compiled to WebAssembly; this package is the TypeScript head
 on it (decision 0090).
 
 ```ts
-import { Tacenta } from "@tacenta/sdk";
+import { Tenant, fileStateSink, osKeychainStore } from "@tacenta/sdk";
 
-const tenant = await Tacenta.connect("tct_your_api_key");
-await tenant.signUp("alice", "correct horse");
-const alice = await tenant.signIn("alice", "correct horse");
+const tenant = await Tenant.connect("tct_your_api_key");
+await tenant.signUp("alice", "correct-horse-battery-staple");
+const alice = await tenant.signIn("alice", "correct-horse-battery-staple", {
+  sink: fileStateSink("alice.state"),
+  store: osKeychainStore("com.example.alice"),
+});
 
 const bob = await alice.find("bob");
 if (bob) await alice.send(bob, "hello");
-for await (const m of alice.inbound()) console.log(m.from, m.text());
 
-// Keep the identity and sessions across runs.
-const state = await alice.exportState();
-const again = await tenant.signInWithState("alice", "correct horse", state);
+for await (const item of alice.messages()) {
+  if (item.kind === "message") show(item.message.from, item.message.content);
+  else if (item.kind === "unreadable") console.log(`a message from ${item.from} could not be read`);
+  else console.log("this device's conversations were reset");
+}
 ```
 
-`inbound()` is the client's messages one at a time as they arrive, for
-`for await`; `receive()` is the same as batches, awaiting the next
-non-empty one. Run one loop per client: a message goes to whichever is
-waiting. A pending `receive` or `inbound` does not hold the client, so a
-`send` from elsewhere goes through meanwhile.
+That is the whole surface an app uses (decision 0157): `Tenant.connect`,
+`signUp`, `signIn`, and on the client `address`, `find`, `send`,
+`messages()` and `shutdown()`. Delivery, resends, reconnecting, saving the
+state and recovering from an older copy of it happen inside.
 
-`Tacenta.connect` fetches the server's service document
+`Tenant.connect` fetches the server's service document
 (`/.well-known/tacenta`) and reaches the four services over the WebSocket
 carriage it names: one `wss://` socket per service, terminated at the
-server's edge, so a page needs nothing but HTTPS. For a local development
-gateway pass `{ documentUrl: "http://127.0.0.1:4780/.well-known/tacenta" }`.
+server's edge. The server is hosted Tacenta unless you name one; a local
+development gateway is `Tenant.connect(key, "127.0.0.1:4780")`.
 
-## What the page can see
+## Keeping state
 
-This head runs inside the page, and the page is the trust boundary: every
-script that runs on it is, to this SDK, the app. A script on the page can
-read the module's memory (the API key, a password during sign-in, the
-identity and session keys, plaintexts), replace the global `WebSocket` or
-`fetch` the SDK uses, and read whatever the app stores. Content-security
-policy, a strict set of third-party scripts, and a Worker for the SDK are
-the page's defences; the SDK has none of its own against the page. On Node,
-`NODE_TLS_REJECT_UNAUTHORIZED=0` disables the certificate check the whole
-design rests on.
+Give `signIn` a sink and a secure store and the device is kept: its
+identity, its sessions, and what it has received but not yet confirmed. The
+state is saved at sign-in, before every send goes out, and before what you
+were handed is released on the server; a later `signIn` with the same pair
+resumes it. A save that fails refuses that call. Without the pair, the
+device lasts as long as the client.
 
-`exportState` returns the device's identity and session secrets as bytes.
-Keep them app-private and encrypted at rest. In a browser the only store is
-IndexedDB, which is neither encrypted nor private from same-origin scripts:
-an app that needs protection at rest wraps the bytes under a key the user
-unlocks (`crypto.subtle`) and treats the state as compromised if the origin
-is. There is no sealed (rollback-resistant) state on this head yet.
+The saved state is sealed: authenticated under the store's key and bound to
+its counter, so an older copy put back is caught. It is not encrypted as a
+whole (the messages it carries are), so keep the file app-private.
+
+The store holds a 32-byte key and a counter that only goes up, both in the
+operating system's keychain, never beside the state. `osKeychainStore`
+is a ready-made one: the login Keychain on macOS (through `security`) and
+the Secret Service on Linux (through `secret-tool`, as GNOME Keyring and
+KWallet provide it), with secrets passed on standard input, never on a
+command line. A headless server usually runs no Secret Service; there it
+reports `storeUnavailable`, and the app must decide where the key and
+counter live. `TACENTA_KEYCHAIN_TEST=1 npm test` runs its tests against the
+real keychain. A sink of your own can write the state in the same
+transaction as your messages.
+
+## What a message carries
+
+A message carries one kind of content (decision 0159), and the server cannot
+see which: it travels inside the encryption.
+
+| Kind | Fields | Rules |
+|---|---|---|
+| text | the text | the size limit |
+| location | latitude, longitude (degrees), accuracy in metres, a label | latitude -90 to 90, longitude -180 to 180; carried to 1e-7 degree (about 1 cm); label at most 256 bytes |
+| payment request | amount in minor units (cents), currency, memo, reference | amount 1 to 2^53 - 1; currency three letters A to Z, such as EUR; memo at most 1024 bytes, reference 256 |
+| custom | a name and bytes | the name is 1 to 64 bytes of a to z, 0 to 9, `.`, `-` and `_`, such as `com.example.poll` |
+| unsupported | none | arrives for content this version cannot read; show it as a message this version cannot display |
+
+Content that breaks a rule is refused at `send` with `invalidArgument`, and
+nothing is sent. The SDK draws no map and moves no money: a location is for
+the app to show, and a payment request is data the app acts on itself. The
+accuracy, label, memo and reference may be left out.
+
+```ts
+await alice.send(bob, { kind: "location", latitude: 51.5007, longitude: -0.1246, label: "Westminster" });
+await alice.send(bob, { kind: "paymentRequest", amount: 1250, currency: "EUR", memo: "dinner" });
+
+function show(from: string, content: Content) {
+  switch (content.kind) {
+    case "text": return showText(from, content.text);
+    case "location": return showMap(from, content.latitude, content.longitude, content.label);
+    case "paymentRequest": return showRequest(from, content.amount, content.currency, content.memo);
+    case "custom": return showCustom(from, content.name, content.data);
+    case "unsupported": return showText(from, "a message this version cannot display");
+  }
+}
+```
+
+A string passed to `send` is text.
+
+## What arrives
+
+`messages()` yields, in order, each message (`{ kind: "message", message }`)
+and a notice (`{ kind: "unreadable", from }`) when a message from someone
+reached this device but cannot be read here, for example after an older copy
+of the state was put back. The notice comes once per sender until one of
+their messages reads again; tell the user, and the conversation goes on with
+the next message either way.
+
+`{ kind: "sessionsReset" }` comes first, before anything else, when signing
+in discarded this device's conversations: its saved state was found older
+than one already seen, by the secure store's counter or by the server.
+Messages contacts sent before it are lost, and their next ones start new
+conversations. Tell the user plainly; the server alone can cause it.
+
+A message counts as handled when you ask for the next one. Store it before
+you do: the last message handed over before the app stopped comes again
+after the next `signIn`, with the same `id`, so store messages by `id`.
+
+Run one loop per client. A waiting loop does not hold the client: a `send`
+goes through meanwhile. `shutdown()` ends the loop and refuses later calls.
+
+## Where it runs: Node only
+
+This head runs on Node and refuses in a browser, a Chrome extension
+included (`Tenant.connect` throws `unsupportedPlatform`). A browser gives every
+script on the page, and some extensions, the module's memory and whatever the
+app stores, and has no storage that resists a rewrite of the site's data. The
+other heads keep keys out of such reach and can detect a restore of an older
+state; a browser head could do neither, so there is none.
+
+On Node the process's TLS settings are the design's foundation:
+`NODE_TLS_REJECT_UNAUTHORIZED=0` disables the certificate check it rests on.
 
 ## Errors
 
@@ -60,7 +137,7 @@ described in `sdk/SURFACE.md`; a kind may be added, so handle the ones you
 branch on and let the rest fall through.
 
 ```ts
-import { Tacenta, TacentaError } from "@tacenta/sdk";
+import { Tenant, TacentaError } from "@tacenta/sdk";
 
 try {
   await tenant.signIn("alice", password);
@@ -87,15 +164,16 @@ npm run build:wasm:harness && npm run build && npm test
 ```
 
 It builds and starts a local `tacenta-server` and `tacenta-gateway` from
-the workspace, then signs two users up and in, messages both ways and
-resumes from persisted state, entirely through the carriage. The same run
+the workspace, then signs two users up and in, messages both ways, resumes
+from kept state and recovers from an older copy of it, entirely through the
+carriage. The same run
 also checks the package against the SDK surface manifest,
 `sdk/surface.json`, in both directions: every call the manifest says this
 head has must exist, and every public method must be in the manifest.
 
 `conformance/run.mjs` is the same conversation against a real server, for
 the conformance run every release tag makes against hosted Tacenta
-(the release pipeline); it prints a transcript and needs a
+(a private conformance workflow); it prints a transcript and needs a
 tenant's API key:
 
 ```bash
@@ -115,19 +193,20 @@ downloads each when it does not find a suitable one already installed:
   (`[package.metadata.wasm-pack.profile.release]`) configures to optimise the
   module with `-Os` and two feature flags.
 
-This repository does not pin a checksum for any of the three, and pins no
-version of wasm-pack or of `wasm-opt`. Nothing here checks what those downloads
-served at build time, so the bytes of `wasm/tacenta_bg.wasm` and
-`wasm/tacenta.js` depend on them as well as on the source. A build that must be
-checkable installs all three beforehand, at versions and from sources you have
-chosen and verified (for example `cargo install --locked wasm-bindgen-cli
---version =0.2.126`), so that wasm-pack finds them and fetches nothing.
-`npm pack --ignore-scripts` skips the rebuild and packs whatever `wasm/` holds.
+This repository pins no checksum for any of the three, and no version of
+`wasm-opt`. Nothing here checks what those downloads served at build time, so
+the bytes of `wasm/tacenta_bg.wasm` and `wasm/tacenta.js` depend on them as
+well as on the source. A build that must be checkable installs all three
+beforehand, at versions and from sources you have chosen and verified (for
+example `cargo install --locked wasm-bindgen-cli --version =0.2.126`), so that
+wasm-pack finds them and fetches nothing. `npm pack --ignore-scripts` skips the
+rebuild and packs whatever `wasm/` holds.
 
 ## Not yet
 
-The package is not yet published to a registry (decision 0090). Sealed state (the rollback-resistant path, decision 0078) and the
-secure-store hook are not on this head yet.
+The package is `private` pending the licensing gate every crate is behind
+(decision 0090); nothing publishes to a registry before that is
+settled.
 
 The protocol has not yet had an independent audit. What is proven and what
 is assumed is on the assurance page, and a package's claims may not outrun

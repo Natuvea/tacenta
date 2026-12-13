@@ -1,6 +1,7 @@
 //! On-disk credential store for the CLI: named contexts, each holding a tenant
 //! API key, in `~/.config/tacenta/config.toml`. The file is written owner-only
-//! (0600) where the platform supports it, since it holds keys.
+//! (0600) where the platform supports it, since it holds keys. Mirrors the
+//! shape of hcloud's `cli.toml`.
 
 use std::path::{Path, PathBuf};
 
@@ -69,8 +70,10 @@ fn save_to(p: &Path, cfg: &Config) -> Result<(), String> {
 /// Write `body` to `p`, which holds API keys, so that only its owner can open
 /// it: [`open_private`] makes the file owner-only before anything is written.
 fn write_private(p: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    open_private(p)?.write_all(body)
+    use std::io::Write as _;
+    let mut f = open_private(p)?;
+    f.write_all(body)?;
+    f.sync_all()
 }
 
 /// Open `p` for writing, creating it if needed and emptying it if not, as a
@@ -88,13 +91,13 @@ fn open_private(p: &Path) -> std::io::Result<std::fs::File> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
     let file = options.open(p)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)

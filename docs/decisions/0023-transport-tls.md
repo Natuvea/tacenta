@@ -29,8 +29,8 @@ would otherwise see (who connects, the challenge/response handshake, the
 sizes and timing of the opaque ciphertext) and authenticates the server to
 the client, so a man in the middle cannot impersonate the server or tamper
 with the framing. It is **defence in depth**, not the basis of the system's
-security: message *content* is already end-to-end encrypted by
-`tacenta-core` underneath, so the server — TLS or not — never sees
+security: message *content* is already end-to-end encrypted by libsignal
+underneath, so the server — TLS or not — never sees
 plaintext. The claim is exactly "the transport is encrypted and the server
 authenticated," never "TLS secures the messages."
 
@@ -38,7 +38,8 @@ authenticated," never "TLS secures the messages."
 
 - **A protocol-level encryption instead of TLS.** Rolling our own would be
   the exact anti-pattern the project avoids: don't invent crypto. TLS is the
-  standard transport security; rustls is a widely used implementation.
+  standard, reviewed transport
+  security; rustls is a reviewed implementation.
 - **`aws-lc-rs` (rustls default) vs `ring`.** aws-lc-rs is FIPS-capable but
   pulls a C build (cmake). `ring` is lighter and sufficient here; the choice
   is isolated to a Cargo feature and one provider install, so it can change

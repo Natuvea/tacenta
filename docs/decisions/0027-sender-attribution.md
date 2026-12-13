@@ -13,12 +13,13 @@ envelopes.
   authenticated sender (the connection's device); it records that as `from`.
   The sender is routing metadata the relay is entitled to see — it does not
   read the envelope payload, which stays opaque.
-- **The recipient needs this to decrypt.** Decryption is keyed by the
-  sender's address: processing a message — including a first-contact
+- **The recipient needs this to decrypt.** libsignal decryption is keyed by
+  the sender's address: processing a message — including a first-contact
   PreKey message from a device the recipient has no session with yet —
   requires knowing who sent it. Without attribution, a recipient could only
-  decrypt messages from peers it already knew out of band — fixed
-  two-party conversations.
+  decrypt messages from peers it already knew out of band, which is why
+  every prior test and the demo worked only as fixed two-party
+  conversations.
 
 ## Considered
 
@@ -55,10 +56,10 @@ it already wraps logs with device/cursor headers.
 
 - **Sealed sender.** Attribution exposes the sender to the *relay* (which
   already authenticated it) and to the recipient. Hiding the sender from the
-  server — a sealed-sender design — is a distinct, later design; it would
+  server — Signal's sealed sender — is a distinct, later design; it would
   move attribution into the sealed envelope rather than relay metadata.
 - **Spoofing across the crypto boundary.** The relay attributes by
   authenticated connection, but it does not (and cannot) check that the
   ciphertext was actually encrypted by that identity — the recipient's
-  session does, on decrypt. The two must agree; a mismatch surfaces
+  libsignal session does, on decrypt. The two must agree; a mismatch surfaces
   as a decryption failure, not a relay error.
