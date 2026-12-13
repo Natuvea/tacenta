@@ -76,9 +76,12 @@ pub enum Incoming {
     Unreadable { from: Address },
     /// This device's sessions were discarded at sign-in: its saved state
     /// was found older than one already seen, by the secure store's counter
-    /// or by the server. Contacts' next messages start new sessions, and
-    /// messages sent under the old ones are lost. Tell the user: the server
-    /// alone can cause this. Given before anything that arrives after it.
+    /// or by a record this device signed that the server showed (decision
+    /// 0163); the server cannot cause it by itself. Contacts' next messages
+    /// start new sessions, and messages sent under the old ones are lost.
+    /// Show one quiet line, such as "Some earlier messages can't be shown on
+    /// this phone.", in the chats it affects. Given before anything that
+    /// arrives after it.
     SessionsReset,
 }
 
@@ -222,8 +225,9 @@ pub enum ClientError {
     IdentityMismatch { reason: String },
     /// The address is not registered.
     NotFound { reason: String },
-    /// The server asked for a slower pace: too many failed sign-ins, or the
-    /// recipient's queue is full. Back off and retry.
+    /// The server asked for a slower pace: too many failed sign-ins, too many
+    /// directory lookups, or the recipient's queue is full. Back off and
+    /// retry.
     RateLimited { reason: String },
     /// The server could not process the request; nothing was applied.
     ServerFailure { reason: String },

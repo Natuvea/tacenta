@@ -36,7 +36,9 @@ pub use protocol::{
     DirRequest, DirResponse, decode_dir_request, decode_dir_response, encode_dir_request,
     encode_dir_response,
 };
-pub use registration_limit::{DEFAULT_MAX_PER_WINDOW, RegistrationLimiter};
+pub use registration_limit::{
+    DEFAULT_LOOKUPS_PER_WINDOW, DEFAULT_MAX_PER_WINDOW, RegistrationLimiter,
+};
 
 // The trust-on-first-use registration decision and the rotation decision live
 // in the leaf `tacenta-directory-core` crate as pure functions of one device's
@@ -113,6 +115,13 @@ pub struct Directory {
     /// apart too, untouched by `register`, and only [`Directory::witness`]
     /// reads or advances it. Monotone: it never decreases.
     generations: HashMap<DeviceAddr, u64>,
+    /// The highest generation each device has *signed* for, with its record
+    /// (decision 0163): the anchor of [`Directory::witness_record`]. Apart from
+    /// `generations`, which answers clients that predate records, so that an
+    /// unsigned anchor never stands behind a signed verdict. Like
+    /// `generations`, untouched by `register`, cleared by `rotate`, and it
+    /// never decreases otherwise.
+    records: HashMap<DeviceAddr, (u64, Vec<u8>)>,
     /// Told of every change as it is made, under the same `&mut self`, so the
     /// server can write it to its journal before it replies (crash
     /// durability). None in tests and when nothing is persisted.
@@ -133,6 +142,20 @@ pub enum Witness {
     /// No binding exists to witness against. A client witnesses only after
     /// registering, so this is a misuse or an unknown device rather than a
     /// normal outcome.
+    Unregistered,
+}
+
+/// The verdict of witnessing a device's generation with its signed record
+/// (decision 0163).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// At or ahead of the highest record held; the presented record is now
+    /// the one held.
+    Fresh,
+    /// Below the highest record held, which is returned as the proof: the
+    /// device signed `record` for `generation`, so a copy of it was there.
+    Older { generation: u64, record: Vec<u8> },
+    /// No binding exists to witness against.
     Unregistered,
 }
 
@@ -295,6 +318,7 @@ impl Directory {
                 // rotation is the recovery path from that poisoning, and it must
                 // actually recover.
                 self.generations.remove(device);
+                self.records.remove(device);
                 Rotation::Rotated
             }
             // Unregistered: no binding to replace, nothing stored.
@@ -335,7 +359,9 @@ impl Directory {
     }
 
     /// Witness a device's presented persisted-state `generation`, the
-    /// anti-rollback anchor of decision 0078.
+    /// anti-rollback anchor of decision 0078. Unsigned: kept for clients
+    /// released before decision 0163, which use
+    /// [`witness_record`](Directory::witness_record) instead.
     ///
     /// Records the highest generation seen for the device and reports whether
     /// this one goes backwards. The stored value only ever increases, so a
@@ -370,6 +396,47 @@ impl Directory {
         }
         self.generations.insert(device.clone(), highest);
         (verdict, highest)
+    }
+
+    /// Witness a device's presented `generation` together with `record`, the
+    /// device's signature over its generation record (decision 0163).
+    ///
+    /// The caller has verified possession of the bound identity over the
+    /// connection's challenge and that `record` verifies under it; this crate
+    /// holds no cryptography. Keeps the record of the highest generation
+    /// presented and returns it with every [`Recorded::Older`], so a client
+    /// can check the verdict instead of trusting it. A record for an equal
+    /// generation replaces the one held.
+    pub fn witness_record(
+        &mut self,
+        device: &DeviceAddr,
+        generation: u64,
+        record: Vec<u8>,
+    ) -> Recorded {
+        if !self.entries.contains_key(device) {
+            return Recorded::Unregistered;
+        }
+        if let Some((highest, held)) = self.records.get(device)
+            && generation < *highest
+        {
+            return Recorded::Older {
+                generation: *highest,
+                record: held.clone(),
+            };
+        }
+        self.sink.record(self.sink.wants().then(|| Change::Record {
+            device: device.clone(),
+            generation,
+            record: record.clone(),
+        }));
+        self.records.insert(device.clone(), (generation, record));
+        Recorded::Fresh
+    }
+
+    /// Restore a held record on load (decision 0163), like
+    /// [`restore_generation`](Directory::restore_generation).
+    pub(crate) fn restore_record(&mut self, device: &DeviceAddr, generation: u64, record: Vec<u8>) {
+        self.records.insert(device.clone(), (generation, record));
     }
 
     /// The highest generation witnessed for a device. Test-only: snapshotting
@@ -490,6 +557,13 @@ impl Directory {
             Change::Witness { device, generation } => {
                 self.witness_with_highest(&device, generation);
             }
+            Change::Record {
+                device,
+                generation,
+                record,
+            } => {
+                self.witness_record(&device, generation, record);
+            }
             Change::Deposit {
                 device,
                 identity,
@@ -559,6 +633,37 @@ mod tests {
             dir.witness_with_highest(&DeviceAddr::new("+nobody", 1), 4),
             (Witness::Unregistered, 0)
         );
+    }
+
+    /// Decision 0163: the record of the highest generation is kept and comes
+    /// back with every older verdict; a refresh keeps it, a rotation clears
+    /// it, and the unsigned anchor plays no part.
+    #[test]
+    fn the_highest_record_is_kept_and_shown_with_an_older_verdict() {
+        let bob = DeviceAddr::new("+bob", 1);
+        let mut dir = Directory::new();
+        assert_eq!(
+            dir.witness_record(&bob, 1, b"r1".to_vec()),
+            Recorded::Unregistered
+        );
+        dir.register(&bob, b"bob-id".to_vec(), b"bundle".to_vec());
+        assert_eq!(dir.witness(&bob, 50), Witness::Fresh); // unsigned anchor
+        assert_eq!(dir.witness_record(&bob, 5, b"r5".to_vec()), Recorded::Fresh);
+        assert_eq!(
+            dir.witness_record(&bob, 5, b"r5b".to_vec()),
+            Recorded::Fresh
+        );
+        assert_eq!(dir.witness_record(&bob, 9, b"r9".to_vec()), Recorded::Fresh);
+        let older = Recorded::Older {
+            generation: 9,
+            record: b"r9".to_vec(),
+        };
+        assert_eq!(dir.witness_record(&bob, 8, b"r8".to_vec()), older);
+        assert_eq!(dir.witness_record(&bob, 0, Vec::new()), older);
+        dir.register(&bob, b"bob-id".to_vec(), b"newer".to_vec());
+        assert_eq!(dir.witness_record(&bob, 8, b"r8".to_vec()), older);
+        dir.rotate(&bob, b"new-id".to_vec(), b"bundle".to_vec());
+        assert_eq!(dir.witness_record(&bob, 1, b"r1".to_vec()), Recorded::Fresh);
     }
 
     #[test]

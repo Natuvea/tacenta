@@ -37,6 +37,22 @@ impl Possession for PossessionCheck {
     fn verify(&self, identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool {
         tacenta_core::crypto::verify_challenge(identity, challenge, signature)
     }
+
+    fn verify_record(
+        &self,
+        identity: &[u8],
+        device: &DeviceAddr,
+        generation: u64,
+        record: &[u8],
+    ) -> bool {
+        tacenta_core::crypto::verify_generation_record(
+            identity,
+            &device.user,
+            device.device,
+            generation,
+            record,
+        )
+    }
 }
 
 /// A party's registration material: its identity key bytes and a freshly

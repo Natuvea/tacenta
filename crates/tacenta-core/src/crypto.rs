@@ -36,6 +36,23 @@ pub fn verify_challenge(identity: &[u8], challenge: &[u8], signature: &[u8]) -> 
     <DefaultProvider as CryptoProvider>::verify_challenge(identity, challenge, signature)
 }
 
+/// Verify a device's generation record (decision 0163): `record` is
+/// `identity`'s signature over [`generation_record`] for `user`/`device` at
+/// `generation`. The directory checks this before keeping a record.
+pub fn verify_generation_record(
+    identity: &[u8],
+    user: &str,
+    device: u32,
+    generation: u64,
+    record: &[u8],
+) -> bool {
+    verify_challenge(
+        identity,
+        &generation_record(user, device, generation),
+        record,
+    )
+}
+
 /// A durable, crash-atomic wrapper around `OpenParty`. See its own module
 /// docs for why this is a concrete type rather than another
 /// `CryptoProvider` implementation.
@@ -43,7 +60,9 @@ pub mod durable_open;
 /// The open-tacenta provider: the one the product ships, and the only one.
 pub mod open;
 pub mod provider;
-pub use provider::{Address, CryptoProvider, Failure};
+pub use provider::{
+    Address, CryptoProvider, Failure, GENERATION_RECORD_LABEL, RESERVED_PREFIX, generation_record,
+};
 
 /// The behavioural bar a provider must clear, generic over the provider.
 ///

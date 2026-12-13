@@ -39,6 +39,15 @@ pub enum Change {
     Take {
         device: DeviceAddr,
     },
+    /// The device's held generation record is now `record`, for
+    /// `generation` (decision 0163). A server older than this decision does
+    /// not know the tag and stops on it, so a journal holding one is not
+    /// replayed by an older server.
+    Record {
+        device: DeviceAddr,
+        generation: u64,
+        record: Vec<u8>,
+    },
 }
 
 /// Where the directory reports its changes. Called with the directory
@@ -161,6 +170,16 @@ impl Change {
                 out.push(6);
                 put_addr(&mut out, device);
             }
+            Change::Record {
+                device,
+                generation,
+                record,
+            } => {
+                out.push(7);
+                put_addr(&mut out, device);
+                out.extend_from_slice(&generation.to_be_bytes());
+                put_bytes(&mut out, record);
+            }
         }
         out
     }
@@ -203,6 +222,11 @@ impl Change {
                 }
             }
             6 => Change::Take { device: r.addr()? },
+            7 => Change::Record {
+                device: r.addr()?,
+                generation: r.u64()?,
+                record: r.bytes()?,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(change)
@@ -246,11 +270,13 @@ mod tests {
         live.set_recovery(&addr("b"), b"rec".to_vec());
         live.witness(&addr("a"), 7);
         live.witness(&addr("a"), 3); // rolled back: no change
+        live.witness_record(&addr("a"), 9, b"sig-9".to_vec());
+        live.witness_record(&addr("a"), 4, b"sig-4".to_vec()); // older: no change
         live.rotate(&addr("b"), b"idb2".to_vec(), b"bb2".to_vec());
         live.take_bundle(&addr("b")); // empty pool: no change
 
         let changes = sink.0.lock().unwrap().clone();
-        assert_eq!(changes.len(), 7, "{changes:?}");
+        assert_eq!(changes.len(), 8, "{changes:?}");
         let mut replayed = Directory::new();
         for c in changes {
             let c = Change::decode(&c.encode()).expect("round trip");

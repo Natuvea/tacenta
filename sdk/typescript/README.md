@@ -108,7 +108,10 @@ the next message either way.
 in discarded this device's conversations: its saved state was found older
 than one already seen, by the secure store's counter or by the server.
 Messages contacts sent before it are lost, and their next ones start new
-conversations. Tell the user plainly; the server alone can cause it.
+conversations. The server cannot cause it by itself: it must show a record
+this device signed. Show one quiet line, such as "Some earlier messages
+can't be shown on this phone.", in the chats it affects; there is nothing
+for the user to do.
 
 A message counts as handled when you ask for the next one. Store it before
 you do: the last message handed over before the app stopped comes again

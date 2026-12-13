@@ -19,14 +19,13 @@ store-and-forward), an **account** service (tenant/user signup and sign-in),
 **provisioning** (binds a signed-in user's device identity into the directory
 under its handle), and a **gateway** (the public control plane the website
 talks to: tenant signup and API-key management, `tacenta-gateway`). Message *content* is protected by the E2EE regardless of the
-server. The server's honesty matters for *metadata*, *availability*,
-*first-contact key authenticity*, and the *continuity of existing
-conversations*: a server that reports a device's saved state as older than it
-is makes the client discard that device's conversations when it signs in with
-kept state. The client tells the app (`sessionsReset`) but cannot tell an
-honest report from a false one, so a dishonest server can force contacts into
-new conversations at each sign-in, and the SDK gives users no way to compare
-keys, so a different key it serves for those conversations goes unnoticed.
+server. The server's honesty matters for *metadata*, *availability* and
+*first-contact key authenticity*: the SDK gives users no way to compare keys,
+so a different key the server serves at a first contact goes unnoticed. It
+cannot make a device drop its existing conversations: a device starts new
+ones on restore only on a record it signed itself (decision 0163, §2). A
+dishonest server can withhold that record, and a restored older copy of a
+device then goes undetected.
 
 ## Adversaries and what each gets
 
@@ -101,21 +100,51 @@ keys, so a different key it serves for those conversations goes unnoticed.
   the key are refused (`LastResortRecordFull`) and nothing is evicted. No
   content leaks, and a replay of an accepted handshake is refused rather than
   opening a second session.
-  **The cost of failing closed is availability.** Anyone who holds the published
-  bundle can complete last-resort handshakes under fresh identities cheaply, so
-  anyone can spend a key's budget. After that, a legitimate first contact that
-  arrives by the last-resort path is refused until the key is rotated. Rotation
-  gives a fresh budget, and an attacker who keeps fetching the bundle can spend
-  that as well. tacenta-core names keeping one-time prekeys stocked and limiting
-  how fast bundles can be fetched as the defences that hold (LIM-19 in its
-  `tacenta-spec/security-properties/limitations.md`). In this repository the
-  directory dispenses one-time prekeys (decision 0074), and the client tops its
-  store back up when it publishes its bundle, which makes the last-resort path
-  rarer. The directory's throttle covers new handle registrations and not bundle
-  lookups. Nothing in the SDK calls tacenta-core's last-resort key rotation
-  (`rotate_kem`), so the SDK does not reset a spent budget. The refusal also
-  depends on the persisted record being written in order and not rolled back
-  (decision 0078).
+  The refusal depends on the persisted record being written in order and not
+  rolled back (decision 0078).
+
+- **That bound is not a lever for refusing new contacts** (decision 0160).
+  Anyone who can send to a device can make last-resort handshakes from one
+  fetched bundle, so the bound alone would let them use up a key's budget and
+  have every later first contact refused. The client replaces the key once at
+  most 256 handshakes remain and publishes a bundle naming the new one; the
+  retired key keeps what remained of its budget for contacts already in
+  flight. The directory limits bundle lookups (§3), which bounds how fast one
+  caller can empty a device's one-time prekeys and how often it can fetch the
+  new bundle. **What is left**: a sustained flood forces repeated rotations,
+  and a contact whose bundle names a key two rotations old is refused. The
+  bound costs availability only, never confidentiality.
+
+- **A one-time prekey is offered to the directory once** (decision 0161).
+  The device keeps a one-time key until a first message naming it arrives, and
+  registering a bundle empties the directory's pool, so a device that deposited
+  its whole store on every connect put back keys the directory had already
+  handed out. A second peer could then be given the same key, and whichever
+  first message arrived second was refused (`UnknownPrekeyId`) and lost: the
+  receiver reports it as undecryptable, and the sender gets no per-message
+  error. No key was used twice and nothing was decrypted. Each deposit now
+  names only keys no earlier deposit named, and the device keeps the newest
+  pool's worth of earlier keys for first messages still queued. **What is
+  left**: a directory that does not follow the protocol can still hand one
+  bundle to two peers, with the same result for the second, since the device
+  cannot see which bundle went to whom. A first message made from a key more
+  than one pool old when it arrives is refused the same way, and a device that
+  deposits and then fails before saving deposits under the same identifiers
+  again from its saved store.
+
+- **Cannot make a device drop its conversations** (decision 0163). A device
+  discards its sessions when its saved state is older than one already seen.
+  The directory used to say so with an unsigned answer, so a dishonest server
+  could force that reset at every sign-in. Each device now signs a record of
+  its own state generation with its identity key; the directory keeps the
+  highest record and must show it to say "older", and the device acts only on
+  its own record for a higher generation. An "older" without one changes
+  nothing and is not shown to the user. A challenge that could be read as a
+  record is not signed. **What is left**: the server can still hide a real
+  copy of a device (a full-device backup restored, or a disk snapshot) by
+  withholding the record, and the copy then resumes an old ratchet; contacts
+  see its repeated messages as unreadable. Clients released before this
+  decision still trust the unsigned answer.
 
 ### 3. Malicious tenant, or cross-tenant access
 
@@ -135,6 +164,14 @@ keys, so a different key it serves for those conversations goes unnoticed.
   Tested in `tacenta-server/tests/tenant_isolation.rs`, in
   `tacenta-client/tests/tenant_isolation.rs`, and in the harness's tenants
   stage on all four heads.
+- **A member of the tenant is not trusted with other members' prekeys**
+  (decision 0160). Each lookup hands out one of the target's one-time prekeys,
+  so lookups are limited: `LookupAs` to 600 an hour per proven caller handle,
+  checked before the tenant check and the lookup, so the refusal
+  (`RateLimited`) is the same whether the target exists or not; the anonymous
+  `Lookup` to 600 an hour per source address. Many accounts or addresses
+  multiply the limit. `find` makes a dispensing lookup too, so it is limited
+  in the same way. Tested in `tacenta-client/tests/last_resort_rotation.rs`.
 - **Nothing here protects a user from their own tenant.** The tenant builds
   and ships the app its users run, with its API key in it, and every check
   this document describes on the client runs inside that app. A tenant can
@@ -172,7 +209,12 @@ keys, so a different key it serves for those conversations goes unnoticed.
   account handle as `"<tenant>/<user>"`, which makes the two namespaces disjoint
   by construction rather than by convention. The check sits on the transport
   path, not in `Directory::register`, because `AccountProvisioner` must keep
-  binding `tenant/user` from a validated session.
+  binding `tenant/user` from a validated session. One registration of an
+  account handle is accepted (decision 0160): a refresh by the device already
+  bound there, which names the bound identity and proves possession of it. It
+  binds nothing new, since the bound key can replace the binding through
+  `Rotate` anyway, and every other case gets the same `ReservedHandle`, whether
+  the handle is bound or not.
 
   **What it was before**: an unauthenticated caller could bind any unclaimed
   handle, including an account-shaped one. `lookup` then returned their key to

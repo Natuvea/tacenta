@@ -52,3 +52,5 @@ tacenta-accounts = { workspace = true }
 axum = "0.8"
 hex = "0.4"
 tacenta-core = { workspace = true }
+# Decodes a dispensed bundle's one-time identifiers (tests/one_time_redeposit.rs).
+open-tacenta = { workspace = true }

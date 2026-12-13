@@ -43,7 +43,7 @@ use journal::FileJournal;
 
 use rand::{RngCore as _, TryRngCore as _};
 use tacenta_accounts::{AccountStore, Accounts};
-use tacenta_core::crypto::verify_challenge;
+use tacenta_core::crypto::{verify_challenge, verify_generation_record};
 use tacenta_core::persist::{create_dir_all_private, write_atomically};
 use tacenta_directory::{DEFAULT_MAX_PER_WINDOW, Directory, Registration};
 use tacenta_relay::{DeviceAddr, Relay};
@@ -174,6 +174,16 @@ impl Possession for PossessionCheck {
 
     fn verify(&self, identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool {
         verify_challenge(identity, challenge, signature)
+    }
+
+    fn verify_record(
+        &self,
+        identity: &[u8],
+        device: &DeviceAddr,
+        generation: u64,
+        record: &[u8],
+    ) -> bool {
+        verify_generation_record(identity, &device.user, device.device, generation, record)
     }
 }
 

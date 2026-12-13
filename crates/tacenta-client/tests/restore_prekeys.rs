@@ -322,6 +322,9 @@ async fn fixture() -> Fixture {
 /// frame a client sends. It can close a connection, without forwarding or
 /// answering, when it sees a given tag; or answer a given tag itself with
 /// `Unregistered`, as a directory that holds no record for the device would.
+/// It can also lie (decision 0163): answer a request with whatever a closure
+/// makes of it, and hand a connection a challenge of its choosing in place
+/// of the server's.
 #[derive(Clone)]
 struct Proxy {
     addr: SocketAddr,
@@ -330,7 +333,14 @@ struct Proxy {
     kill: Arc<Mutex<Vec<(u8, u32)>>>,
     /// (tag, how many more times to answer it with `Unregistered`).
     unregistered: Arc<Mutex<Vec<(u8, u32)>>>,
+    /// Answers the proxy gives itself: the request's bytes in, a response's
+    /// bytes out, or `None` to forward the request.
+    answer: Arc<Mutex<Option<Lie>>>,
+    /// Challenges to hand the next connections in place of the server's.
+    challenges: Arc<Mutex<Vec<Vec<u8>>>>,
 }
+
+type Lie = Box<dyn FnMut(&[u8]) -> Option<Vec<u8>> + Send>;
 
 fn take_one(rules: &Mutex<Vec<(u8, u32)>>, tag: u8) -> bool {
     let mut rules = rules.lock().unwrap();
@@ -355,6 +365,8 @@ impl Proxy {
             log,
             kill: Arc::new(Mutex::new(Vec::new())),
             unregistered: Arc::new(Mutex::new(Vec::new())),
+            answer: Arc::new(Mutex::new(None)),
+            challenges: Arc::new(Mutex::new(Vec::new())),
         };
         let p = proxy.clone();
         tokio::spawn(async move {
@@ -368,6 +380,7 @@ impl Proxy {
                     let (mut sr, mut sw) = server.into_split();
                     let cw = Arc::new(tokio::sync::Mutex::new(cw));
                     let down_writer = cw.clone();
+                    let mut swap = p.challenges.lock().unwrap().pop();
                     let down = tokio::spawn(async move {
                         loop {
                             let mut len = [0u8; 4];
@@ -377,6 +390,11 @@ impl Proxy {
                             let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
                             if sr.read_exact(&mut body).await.is_err() {
                                 break;
+                            }
+                            // The first frame down is the challenge.
+                            if let Some(challenge) = swap.take() {
+                                len = (challenge.len() as u32).to_be_bytes();
+                                body = challenge;
                             }
                             let mut w = down_writer.lock().await;
                             if w.write_all(&len).await.is_err() || w.write_all(&body).await.is_err()
@@ -398,6 +416,18 @@ impl Proxy {
                         p.log.lock().unwrap().push((name, tag));
                         if take_one(&p.kill, tag) {
                             break;
+                        }
+                        let lie = p.answer.lock().unwrap().as_mut().and_then(|f| f(&body));
+                        if let Some(lie) = lie {
+                            let mut w = cw.lock().await;
+                            if w.write_all(&(lie.len() as u32).to_be_bytes())
+                                .await
+                                .is_err()
+                                || w.write_all(&lie).await.is_err()
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         if take_one(&p.unregistered, tag) {
                             // Tag 9 is `Unregistered` (tacenta_directory::protocol).
@@ -427,6 +457,21 @@ impl Proxy {
     fn answer_unregistered_on(&self, tag: u8, times: u32) {
         self.unregistered.lock().unwrap().push((tag, times));
     }
+
+    /// Answer requests with `lie` from now on (it returns `None` to let one
+    /// through).
+    fn lie(&self, lie: impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static) {
+        *self.answer.lock().unwrap() = Some(Box::new(lie));
+    }
+
+    fn stop_lying(&self) {
+        *self.answer.lock().unwrap() = None;
+    }
+
+    /// Hand the next connection `challenge` in place of the server's.
+    fn swap_next_challenge(&self, challenge: Vec<u8>) {
+        self.challenges.lock().unwrap().push(challenge);
+    }
 }
 
 /// Directory request tags (`tacenta_directory::protocol`).
@@ -434,6 +479,7 @@ const REGISTER: u8 = 1;
 const DEPOSIT: u8 = 6;
 const WITNESS: u8 = 7;
 const WITNESS_ANCHOR: u8 = 8;
+const WITNESS_RECORD: u8 = 10;
 /// `Request::Send` on the relay (tacenta_relay::protocol).
 const RELAY_SEND: u8 = 1;
 
@@ -530,7 +576,7 @@ async fn a_sealed_restore_witnesses_before_it_registers() {
     let tags: Vec<u8> = log.lock().unwrap().iter().map(|(_, t)| *t).collect();
     let first_witness = tags
         .iter()
-        .position(|t| *t == WITNESS || *t == WITNESS_ANCHOR)
+        .position(|t| *t == WITNESS_RECORD)
         .expect("a witness was sent");
     let first_publish = tags
         .iter()
@@ -578,7 +624,7 @@ async fn an_older_sealed_sign_in_witnesses_first_and_provisions_a_new_store() {
     let entries = log.lock().unwrap().clone();
     let first_witness = entries
         .iter()
-        .position(|(s, t)| *s == "dir" && (*t == WITNESS || *t == WITNESS_ANCHOR))
+        .position(|(s, t)| *s == "dir" && *t == WITNESS_RECORD)
         .expect("a witness was sent");
     let first_provision = entries
         .iter()
@@ -915,12 +961,13 @@ async fn an_unsealed_checkpoint_with_an_older_verdict_replaces_the_prekeys() {
     run.shutdown().await;
 }
 
-/// Against a directory that closes the connection on the request it does not
-/// know, the restore falls back to `Witness`, still detects the older state,
-/// and adopts a generation the directory accepts. When `Witness` fails too,
-/// the restore fails.
+/// Decision 0163, rule 5: a directory that closes the connection on the
+/// request it does not know gives no verdict, never an unsigned "older".
+/// Another copy of the state has moved the directory on; the restore against
+/// the old directory resumes (the residual: an old directory catches no copy),
+/// sends neither of the older witness requests, and works as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_directory_without_the_newer_witness_request_is_handled() {
+async fn a_directory_without_the_record_request_gives_no_verdict() {
     let mut f = fixture().await;
     let blob_old = f.bob.export_state_sealed().await.unwrap();
     let counter = f.store.value();
@@ -930,7 +977,7 @@ async fn a_directory_without_the_newer_witness_request_is_handled() {
 
     let log = Arc::new(Mutex::new(Vec::new()));
     let proxy = Proxy::start("dir", f.run.directory, log.clone()).await;
-    proxy.kill_on(WITNESS_ANCHOR, u32::MAX);
+    proxy.kill_on(WITNESS_RECORD, u32::MAX);
     let cfg = ClientConfig {
         directory: proxy.addr,
         ..f.run.cfg("+bob")
@@ -939,25 +986,19 @@ async fn a_directory_without_the_newer_witness_request_is_handled() {
     let mut bob = DefaultClient::connect_with_state_sealed(&cfg, &blob_old, store.clone())
         .await
         .unwrap();
-    assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
-    assert_eq!(
-        opened_by(&f.run, &mut bob, "+bob", &f.r, "+tester").await,
-        0
-    );
-    let saved = bob.export_state_sealed().await.unwrap();
-    drop(bob);
-    let bob = DefaultClient::connect_with_state_sealed(&cfg, &saved, store.clone())
-        .await
-        .unwrap();
     assert_eq!(bob.restore_outcome(), RestoreOutcome::Resumed);
-    drop(bob);
-
-    proxy.kill_on(WITNESS, u32::MAX);
+    let tags: Vec<u8> = log.lock().unwrap().iter().map(|(_, t)| *t).collect();
+    assert!(tags.contains(&WITNESS_RECORD), "{tags:?}");
     assert!(
-        DefaultClient::connect_with_state_sealed(&cfg, &saved, store)
-            .await
-            .is_err(),
-        "with no witness answered, the restore fails"
+        !tags.contains(&WITNESS) && !tags.contains(&WITNESS_ANCHOR),
+        "an unsigned witness was sent: {tags:?}"
+    );
+    assert!(matches!(bob.checkpoint().await, Err(Error::Protocol(_))));
+    assert_eq!(bob.restore_outcome(), RestoreOutcome::Resumed);
+    // It still works: a peer's first contact opens.
+    assert_eq!(
+        opened_by(&f.run, &mut bob, "+bob", &f.r[..1], "+tester").await,
+        1
     );
     let _ = f.alice;
     f.run.shutdown().await;
@@ -1054,7 +1095,7 @@ async fn an_account_restore_found_older_after_provisioning_provisions_again() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let dir = Proxy::start("dir", run.directory, log.clone()).await;
     let prov = Proxy::start("prov", run.provisioning, log.clone()).await;
-    dir.answer_unregistered_on(WITNESS_ANCHOR, 1);
+    dir.answer_unregistered_on(WITNESS_RECORD, 1);
     let cfg = AccountConfig {
         directory: dir.addr,
         provisioning: prov.addr,
@@ -1617,4 +1658,364 @@ async fn exactly_once_ledger_under_random_restarts() {
         assert_eq!(alice.undecryptable(), vec![], "seed {seed}: {log}");
         run.shutdown().await;
     }
+}
+
+// ------------------------------------------- decision 0163: a reset is proved
+
+/// Bob and Alice on the account path, each holding a session with the other;
+/// Bob's sealed state and store; and a proxy in front of the directory for
+/// Bob's sealed sign-in.
+struct Talking {
+    run: Running,
+    api_key: String,
+    alice: DefaultClient,
+    store: Arc<TestStore>,
+    blob: Vec<u8>,
+    /// Bob's identity, to sign records as only a copy of Bob could.
+    identity: Vec<u8>,
+    proxy: Proxy,
+    cfg: AccountConfig,
+}
+
+async fn talking() -> Talking {
+    let run = Running::start().await;
+    let api_key = run.tenant(&["alice", "bob", "carol"]).await;
+    let store = TestStore::at(0);
+    let mut bob = DefaultClient::sign_in(&run.acfg(&api_key, "bob"))
+        .await
+        .unwrap();
+    bob.attach_secure_store(store.clone()).unwrap();
+    let mut alice = DefaultClient::sign_in(&run.acfg(&api_key, "alice"))
+        .await
+        .unwrap();
+    alice.send(&addr("acme/bob"), b"a-1").await.unwrap();
+    assert_eq!(texts(&mut bob).await, ["a-1"]);
+    bob.send(&addr("acme/alice"), b"b-1").await.unwrap();
+    assert_eq!(texts(&mut alice).await, ["b-1"]);
+    let identity = bob.export_identity();
+    let blob = bob.export_state_sealed().await.unwrap();
+    drop(bob);
+    let proxy = Proxy::start("dir", run.directory, Arc::new(Mutex::new(Vec::new()))).await;
+    let cfg = AccountConfig {
+        directory: proxy.addr,
+        ..run.acfg(&api_key, "bob")
+    };
+    Talking {
+        run,
+        api_key,
+        alice,
+        store,
+        blob,
+        identity,
+        proxy,
+        cfg,
+    }
+}
+
+impl Talking {
+    /// Bob signs in from his saved state, through the proxy.
+    async fn bob(&self) -> DefaultClient {
+        DefaultClient::sign_in_with_state_sealed(&self.cfg, &self.blob, self.store.clone())
+            .await
+            .unwrap()
+    }
+
+    /// Bob's key, as a copy of Bob would hold it.
+    fn bob_key(&self) -> DefaultProvider {
+        DefaultProvider::from_identity("acme/bob", 1, &self.identity).unwrap()
+    }
+
+    /// Alice writes under the session she already has, and Bob reads it.
+    async fn chats_continue(&mut self, bob: &mut DefaultClient, text: &str) {
+        assert_eq!(bob.restore_outcome(), RestoreOutcome::Resumed);
+        self.alice
+            .send(&addr("acme/bob"), text.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(texts(bob).await, [text], "Bob reads Alice's message");
+        assert!(bob.undecryptable().is_empty(), "nothing was unreadable");
+    }
+}
+
+/// What `client` reads now, as text.
+async fn texts(client: &mut DefaultClient) -> Vec<String> {
+    client
+        .drain()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| String::from_utf8(m.plaintext).unwrap())
+        .collect()
+}
+
+/// A lie for the proxy: every `WitnessRecord` is answered with what `answer`
+/// makes of the generation presented.
+fn on_witness(
+    mut answer: impl FnMut(u64) -> DirResponse + Send + 'static,
+) -> impl FnMut(&[u8]) -> Option<Vec<u8>> + Send + 'static {
+    move |body| match tacenta_directory::decode_dir_request(body)? {
+        tacenta_directory::DirRequest::WitnessRecord { generation, .. } => {
+            Some(tacenta_directory::encode_dir_response(&answer(generation)))
+        }
+        _ => None,
+    }
+}
+
+/// Decision 0163, test 1: a directory that says "older" without a record is
+/// ignored, at sign-in and at a later witness, whether it answers in the new
+/// form or the two older ones. Bob keeps his sessions and reads Alice's next
+/// message under the old one; nothing is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_verdict_without_a_record_changes_nothing() {
+    let mut t = talking().await;
+    t.proxy.lie(on_witness(|_| DirResponse::Older {
+        generation: u64::MAX,
+        record: Vec::new(),
+    }));
+    let mut bob = t.bob().await;
+    assert_eq!(bob.unproven_older_verdicts(), 1, "the lie was told");
+    t.chats_continue(&mut bob, "a-2").await;
+
+    for lie in [
+        DirResponse::Older {
+            generation: u64::MAX,
+            record: Vec::new(),
+        },
+        DirResponse::RolledBack,
+        DirResponse::Witnessed {
+            rolled_back: true,
+            highest: u64::MAX,
+        },
+    ] {
+        t.proxy.lie(on_witness(move |_| lie.clone()));
+        assert!(matches!(bob.checkpoint().await, Err(Error::Protocol(_))));
+    }
+    assert_eq!(bob.unproven_older_verdicts(), 4);
+    t.chats_continue(&mut bob, "a-3").await;
+    bob.send(&addr("acme/alice"), b"b-2").await.unwrap();
+    assert_eq!(texts(&mut t.alice).await, ["b-2"]);
+    t.run.shutdown().await;
+}
+
+/// Decision 0163, test 2: each way a record can fail its check, and none of
+/// them resets Bob. Then, as the control that the lie is well-formed, Bob's
+/// own record for a higher generation does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_verdict_with_a_forged_record_changes_nothing() {
+    let mut t = talking().await;
+    let mut bob = t.bob().await;
+    assert_eq!(bob.unproven_older_verdicts(), 0);
+    let mut rng = rand::rngs::OsRng.unwrap_err();
+    let mallory = DefaultProvider::generate("acme/bob", 1, &mut rng).unwrap();
+    let key = Arc::new(t.bob_key());
+    let sign = |key: &Arc<DefaultProvider>, user: &'static str, device: u32, at: u64| {
+        key.sign_generation_record(user, device, at, &mut rand::rngs::OsRng.unwrap_err())
+    };
+    type Forge = Box<dyn Fn(u64) -> (u64, Vec<u8>) + Send + Sync>;
+    let mallory = Arc::new(mallory);
+    let forged: Vec<(&str, Forge)> = vec![
+        ("another identity", {
+            let m = mallory.clone();
+            Box::new(move |g| (g + 5, sign(&m, "acme/bob", 1, g + 5)))
+        }),
+        ("another device", {
+            let k = key.clone();
+            Box::new(move |g| (g + 5, sign(&k, "acme/bob", 2, g + 5)))
+        }),
+        ("another user", {
+            let k = key.clone();
+            Box::new(move |g| (g + 5, sign(&k, "acme/alice", 1, g + 5)))
+        }),
+        ("the same generation", {
+            let k = key.clone();
+            Box::new(move |g| (g, sign(&k, "acme/bob", 1, g)))
+        }),
+        ("a lower generation", {
+            let k = key.clone();
+            Box::new(move |g| (g - 1, sign(&k, "acme/bob", 1, g - 1)))
+        }),
+        ("another generation than shown", {
+            let k = key.clone();
+            Box::new(move |g| (g + 5, sign(&k, "acme/bob", 1, g + 6)))
+        }),
+        ("another label", {
+            let k = key.clone();
+            Box::new(move |g| {
+                let mut m = tacenta_core::crypto::generation_record("acme/bob", 1, g + 5);
+                m[0] = b't';
+                (
+                    g + 5,
+                    k.sign_challenge(&m, &mut rand::rngs::OsRng.unwrap_err()),
+                )
+            })
+        }),
+        ("truncated", {
+            let k = key.clone();
+            Box::new(move |g| {
+                let mut r = sign(&k, "acme/bob", 1, g + 5);
+                r.pop();
+                (g + 5, r)
+            })
+        }),
+    ];
+    let mut told = 0;
+    for (what, forge) in forged {
+        let forge = Arc::new(forge);
+        t.proxy.lie(on_witness(move |g| {
+            assert!(g > 0, "Bob has a session, so his generation moved");
+            let (generation, record) = forge(g);
+            DirResponse::Older { generation, record }
+        }));
+        let answer = bob.checkpoint().await;
+        told += 1;
+        assert!(
+            matches!(answer, Err(Error::Protocol(_))),
+            "{what}: {answer:?}"
+        );
+        assert_eq!(bob.unproven_older_verdicts(), told, "{what}");
+        t.chats_continue(&mut bob, what).await;
+    }
+
+    // Control: Bob's own record, above the generation presented, proves it.
+    let k = key.clone();
+    t.proxy.lie(on_witness(move |g| DirResponse::Older {
+        generation: g + 5,
+        record: sign(&k, "acme/bob", 1, g + 5),
+    }));
+    assert_eq!(bob.checkpoint().await.unwrap(), DirResponse::RolledBack);
+    assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
+    assert_eq!(bob.unproven_older_verdicts(), told);
+    t.run.shutdown().await;
+}
+
+/// Decision 0163, test 3: a genuine copy. A copy of Bob's state and store
+/// moves ahead and witnesses; the original signs in and is shown the copy's
+/// record. A directory that withholds the record leaves it unseen (the
+/// residual the decision states: not a reset, and counted); the honest
+/// directory's record resets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_genuine_copy_is_proved_older_unless_the_record_is_withheld() {
+    let t = talking().await;
+    let counter = t.store.value();
+    let mut copy = DefaultClient::sign_in_with_state_sealed(
+        &t.run.acfg(&t.api_key, "bob"),
+        &t.blob,
+        TestStore::at(counter),
+    )
+    .await
+    .unwrap();
+    // A new session moves the copy's generation: Carol is new to it.
+    let mut carol = DefaultClient::sign_in(&t.run.acfg(&t.api_key, "carol"))
+        .await
+        .unwrap();
+    copy.send(&addr("acme/carol"), b"from the copy")
+        .await
+        .unwrap();
+    assert_eq!(texts(&mut carol).await, ["from the copy"]);
+    assert_eq!(copy.checkpoint().await.unwrap(), DirResponse::Fresh);
+    drop(copy);
+
+    // Withheld: the honest answer, with its record stripped.
+    let stripped = Arc::new(AtomicU64::new(0));
+    let seen = stripped.clone();
+    t.proxy.lie(move |body| {
+        let tacenta_directory::DirRequest::WitnessRecord { .. } =
+            tacenta_directory::decode_dir_request(body)?
+        else {
+            return None;
+        };
+        seen.fetch_add(1, Ordering::SeqCst);
+        Some(tacenta_directory::encode_dir_response(
+            &DirResponse::Older {
+                generation: u64::MAX,
+                record: Vec::new(),
+            },
+        ))
+    });
+    let bob = t.bob().await;
+    assert!(stripped.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        bob.restore_outcome(),
+        RestoreOutcome::Resumed,
+        "the residual"
+    );
+    assert_eq!(bob.unproven_older_verdicts(), 1);
+    drop(bob);
+
+    // Honest: the copy's record comes back, and the original is reset.
+    t.proxy.stop_lying();
+    let bob = t.bob().await;
+    assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
+    assert_eq!(bob.unproven_older_verdicts(), 0);
+    t.run.shutdown().await;
+}
+
+/// Decision 0163, test 4: a directory that hands Bob a record as its
+/// challenge gets no signature it can use. What Bob signs is not a record,
+/// and answering a later witness with it changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_challenge_shaped_like_a_record_is_not_signed() {
+    let mut t = talking().await;
+    let mut bob = t.bob().await;
+    let high = 1u64 << 40;
+    let harvested = Arc::new(Mutex::new(None));
+    let keep = harvested.clone();
+    t.proxy
+        .swap_next_challenge(tacenta_core::crypto::generation_record("acme/bob", 1, high));
+    t.proxy.lie(move |body| {
+        if let Some(tacenta_directory::DirRequest::WitnessRecord { signature, .. }) =
+            tacenta_directory::decode_dir_request(body)
+        {
+            *keep.lock().unwrap() = Some(signature);
+        }
+        None
+    });
+    // The directory refuses the proof: it was made over the wrong challenge.
+    assert_eq!(
+        bob.checkpoint().await.unwrap(),
+        DirResponse::PossessionFailed
+    );
+    let harvested = harvested
+        .lock()
+        .unwrap()
+        .take()
+        .expect("a witness was sent");
+    assert!(!tacenta_core::crypto::verify_generation_record(
+        &t.bob_key().identity_key(),
+        "acme/bob",
+        1,
+        high,
+        &harvested,
+    ));
+
+    t.proxy.lie(on_witness(move |_| DirResponse::Older {
+        generation: high,
+        record: harvested.clone(),
+    }));
+    assert!(matches!(bob.checkpoint().await, Err(Error::Protocol(_))));
+    assert_eq!(bob.unproven_older_verdicts(), 1);
+    t.chats_continue(&mut bob, "after the challenge").await;
+    t.run.shutdown().await;
+}
+
+/// Decision 0163, test 6: the local half needs no server. A state older than
+/// the store's counter is caught even when the directory says it is fresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_counter_older_state_is_caught_whatever_the_directory_says() {
+    let mut f = fixture().await;
+    let blob_old = f.bob.export_state_sealed().await.unwrap();
+    f.bob.send(&addr("+alice"), b"b-1").await.unwrap();
+    drop(f.bob);
+    let proxy = Proxy::start("dir", f.run.directory, Arc::new(Mutex::new(Vec::new()))).await;
+    proxy.lie(on_witness(|_| DirResponse::Fresh));
+    let cfg = ClientConfig {
+        directory: proxy.addr,
+        ..f.run.cfg("+bob")
+    };
+    let bob = DefaultClient::connect_with_state_sealed(&cfg, &blob_old, f.store.clone())
+        .await
+        .unwrap();
+    assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
+    let _ = f.alice;
+    f.run.shutdown().await;
 }

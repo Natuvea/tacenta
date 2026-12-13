@@ -1,5 +1,6 @@
 //! A per-source sliding-window throttle on new handle registrations (RA-1,
-//! decision 0079).
+//! decision 0079), also used as the per-caller throttle on bundle lookups
+//! (decision 0160).
 //!
 //! On an open self-service deployment, registering a recipient handle is what
 //! lets a party occupy relay memory (sends to unregistered addresses are already
@@ -30,6 +31,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Low, because a source registers rarely; raised per deployment via
 /// `TACENTA_REGISTRATION_MAX_PER_HOUR` for NAT headroom.
 pub const DEFAULT_MAX_PER_WINDOW: usize = 20;
+
+/// Default ceiling on directory bundle lookups per caller per window (decision
+/// 0160): the same limiter, keyed by the authenticated caller's handle for
+/// `LookupAs` and by source address for the anonymous `Lookup`.
+///
+/// An honest client looks a device up on first contact and when `find` resolves
+/// a username, so six hundred an hour is far above its use. A lookup dispenses
+/// one of the target's one-time prekeys, so this is also what bounds how fast one
+/// caller can empty a user's pool and push that user's first contacts onto the
+/// last-resort key.
+pub const DEFAULT_LOOKUPS_PER_WINDOW: usize = 600;
 
 /// The most distinct sources the limiter will hold, bounding its own memory
 /// against a key-varying attacker (same defence as the gateway limiter).
@@ -67,6 +79,9 @@ impl RegistrationLimiter {
     /// recorded, so being blocked does not push the window forward. Call this
     /// *only* when a registration would create a new binding — never for a
     /// re-confirm of an existing handle (0079). Uses the system clock.
+    ///
+    /// The bundle-lookup throttle (decision 0160) calls it for every lookup
+    /// it answers, keyed by caller rather than source.
     pub fn over_limit(&mut self, source: &str) -> bool {
         self.over_limit_at(source, now())
     }

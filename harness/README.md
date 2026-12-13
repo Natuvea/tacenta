@@ -7,7 +7,9 @@ ordered pair of heads is checked for exactly-once, in-order delivery through:
 2. resume from an exported state;
 3. offline delivery: the receiver signs out, mail queues, it comes back;
 4. a crash: the receiver's process is killed and restored from its export;
-5. sealed restore: an older sealed export is caught, the latest resumes;
+5. sealed restore: an older sealed export is caught, the latest resumes,
+   and a directory that says the state is older without the device's own
+   signed record changes nothing (decision 0163);
 6. with `--restart`: the server is stopped (SIGTERM, as a deploy does) and
    started again while mail is queued, with its state in a fresh
    `TACENTA_DATA_DIR`; the queued mail arrives once and in order, and a peer

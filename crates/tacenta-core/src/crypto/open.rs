@@ -112,6 +112,17 @@ pub struct OpenParty {
     /// back to one session (Signal keeps previous states for the same
     /// reason). The cost is that their keys live until they age out.
     previous: BTreeMap<Address, Vec<Session>>,
+    /// One-time prekey identifiers below this may already have been handed
+    /// to the directory (decision 0161). `publish_one_time_batch` offers only
+    /// bundles whose curve and KEM one-time identifiers are both at or above
+    /// it, and then raises it to the store's `next_id`.
+    ///
+    /// Not a field of the saved state: it is the store's own `next_id` at
+    /// the moment the store is restored, which is persisted already. Treating
+    /// every key a restored store holds as possibly handed out is exact for a
+    /// store saved after its last deposit, and only conservative for one
+    /// saved between generating keys and depositing them.
+    deposited_below: u32,
 }
 
 /// How many replaced sessions are kept per peer. One covers a single
@@ -140,6 +151,151 @@ const ONE_TIME_PREKEYS: usize = 32;
 /// stocked is what keeps that bound generous.
 const REPLENISH_BELOW: usize = 8;
 
+/// How many one-time prekeys of each kind from earlier deposits a store keeps
+/// (decision 0161): the newest, by identifier.
+///
+/// Registering a bundle empties the directory's pool, so every deposit
+/// retires the pool before it, and the directory may have handed out any of
+/// it. A retired key is kept only so that a first message made from one of
+/// those bundles, still queued at the relay, opens. One full pool covers
+/// every bundle the replaced pool held, even if the directory handed out all
+/// of them, and the client reads the relay right after each deposit (connect
+/// is followed by the first poll; a republish runs at the start of `drain`,
+/// before its poll), so a queued first message is normally read after one
+/// deposit. Past the cap the oldest are deleted, and a first message naming
+/// one is refused and reported as undecryptable. Without a cap the store
+/// would grow by a pool on every connect; with it the saved store is at most
+/// two pools, about 315 KB against 160 KB for one.
+const RETIRED_KEPT: usize = ONE_TIME_PREKEYS;
+
+/// Rotate the last-resort KEM key once this few handshakes remain in its
+/// budget (decision 0160).
+///
+/// open-tacenta accepts at most 1024 last-resort handshakes per key and then
+/// refuses new ones under it, without evicting (fail-closed). Rotating at a
+/// quarter left, rather than at zero, gives the bundle naming the new key time
+/// to reach the directory while the old key still accepts first contacts made
+/// from bundles fetched before it, and the retired key keeps that remainder as
+/// its own budget for one more rotation.
+const ROTATE_LAST_RESORT_AT: usize = 256;
+
+/// The prekey store encoding `keep_newest_retired` reads: open-tacenta's
+/// current `PrekeyStore::to_bytes` version (session-persistence.md).
+const PREKEY_STORE_V5: u8 = 0x05;
+
+/// Delete all but the newest `keep` one-time prekeys of each kind whose
+/// identifier is below `below` (decision 0161), returning the store.
+///
+/// **Works on the store's encoding**, because the pinned open-tacenta deletes
+/// a one-time key only when a handshake consumes it and offers no call to
+/// delete one otherwise. The encoding is specified (session-persistence.md):
+/// a fixed head, the curve one-time entries (`id`, 32-byte secret), the
+/// last-resort KEM key, the KEM one-time entries (`id`, length-prefixed key
+/// pair, 64-byte signature), then the rest, which is copied unchanged. The
+/// survivors keep their order, so the result is canonical, and
+/// `PrekeyStore::from_bytes` checks it in full (identifiers, canonical form,
+/// every signature) before it replaces the store.
+///
+/// Returns the store unchanged when there is nothing to delete, and also when
+/// the encoding is not the version this reads, so a core that changes it
+/// stops the deletion rather than corrupting the store;
+/// `retired_keys_are_capped` fails if that happens.
+fn keep_newest_retired(store: PrekeyStore, below: u32, keep: usize) -> PrekeyStore {
+    let bytes = store.to_bytes();
+    match without_oldest_retired(&bytes, below, keep) {
+        Some(pruned) => match PrekeyStore::from_bytes(&pruned) {
+            Ok(smaller) => smaller,
+            Err(_) => store,
+        },
+        None => store,
+    }
+}
+
+/// The byte half of `keep_newest_retired`: `None` when nothing is deleted or
+/// the encoding is not one this reads. Bounds-checked throughout.
+fn without_oldest_retired(bytes: &[u8], below: u32, keep: usize) -> Option<Zeroizing<Vec<u8>>> {
+    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
+    // Which of `ids` to delete: the oldest retired ones past `keep`.
+    fn doomed(ids: &[u32], below: u32, keep: usize) -> Vec<u32> {
+        let mut retired: Vec<u32> = ids.iter().copied().filter(|id| *id < below).collect();
+        retired.sort_unstable();
+        let excess = retired.len().saturating_sub(keep);
+        retired.truncate(excess);
+        retired
+    }
+
+    if *bytes.first()? != PREKEY_STORE_V5 {
+        return None;
+    }
+    // version, identity key, signed prekey secret, its id, its signature.
+    let curve_count_at = 1 + 32 + 32 + 4 + 64;
+    let curve_count = u32_at(bytes, curve_count_at)? as usize;
+    let curve_at = curve_count_at + 4;
+    let curve_end = curve_at.checked_add(curve_count.checked_mul(36)?)?;
+    let curve: Vec<(u32, &[u8])> = (0..curve_count)
+        .map(|i| {
+            let at = curve_at + i * 36;
+            Some((u32_at(bytes, at)?, bytes.get(at..at + 36)?))
+        })
+        .collect::<Option<_>>()?;
+    // The last-resort KEM key: length-prefixed pair, id, signature.
+    let kem_len = u32_at(bytes, curve_end)? as usize;
+    let kem_count_at = curve_end
+        .checked_add(4)?
+        .checked_add(kem_len)?
+        .checked_add(4 + 64)?;
+    let kem_count = u32_at(bytes, kem_count_at)? as usize;
+    let mut kem = Vec::with_capacity(kem_count.min(1 << 16));
+    let mut at = kem_count_at + 4;
+    for _ in 0..kem_count {
+        let id = u32_at(bytes, at)?;
+        let pair_len = u32_at(bytes, at + 4)? as usize;
+        let end = at
+            .checked_add(4 + 4)?
+            .checked_add(pair_len)?
+            .checked_add(64)?;
+        kem.push((id, bytes.get(at..end)?));
+        at = end;
+    }
+    let rest = bytes.get(at..)?;
+
+    let curve_ids: Vec<u32> = curve.iter().map(|(id, _)| *id).collect();
+    let kem_ids: Vec<u32> = kem.iter().map(|(id, _)| *id).collect();
+    let drop_curve = doomed(&curve_ids, below, keep);
+    let drop_kem = doomed(&kem_ids, below, keep);
+    if drop_curve.is_empty() && drop_kem.is_empty() {
+        return None;
+    }
+
+    // Sized before the first write, so the buffer holding secrets never
+    // reallocates and leaves an unwiped copy behind.
+    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    out.extend_from_slice(&bytes[..curve_count_at]);
+    let kept_curve: Vec<&[u8]> = curve
+        .iter()
+        .filter(|(id, _)| !drop_curve.contains(id))
+        .map(|(_, entry)| *entry)
+        .collect();
+    out.extend_from_slice(&(kept_curve.len() as u32).to_be_bytes());
+    for entry in kept_curve {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&bytes[curve_end..kem_count_at]);
+    let kept_kem: Vec<&[u8]> = kem
+        .iter()
+        .filter(|(id, _)| !drop_kem.contains(id))
+        .map(|(_, entry)| *entry)
+        .collect();
+    out.extend_from_slice(&(kept_kem.len() as u32).to_be_bytes());
+    for entry in kept_kem {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
 impl OpenParty {
     /// Every peer this party currently holds a session with. For a caller
     /// that wants to export all of them through `export_sessions` rather
@@ -149,9 +305,9 @@ impl OpenParty {
         self.sessions.keys().cloned().collect()
     }
 
-    /// This party's prekey store, encoded for persistence. `None` if
-    /// `publish_bundle` has never been called, since there is nothing to
-    /// export yet.
+    /// This party's prekey store, encoded for persistence. `None` if neither
+    /// `publish_bundle` nor `publish_one_time_batch` has been called, since
+    /// either creates the store and there is nothing to export before that.
     pub fn export_prekeys(&self) -> Option<Zeroizing<Vec<u8>>> {
         self.prekeys.as_ref().map(PrekeyStore::to_bytes)
     }
@@ -200,6 +356,9 @@ impl OpenParty {
             }
         }
 
+        // Every one-time key in a restored store may have been deposited
+        // before it was saved (decision 0161).
+        self.deposited_below = store.next_id();
         self.prekeys = Some(store);
         Ok(())
     }
@@ -250,6 +409,7 @@ impl CryptoProvider for OpenParty {
             prekeys: None,
             sessions: BTreeMap::new(),
             previous: BTreeMap::new(),
+            deposited_below: 0,
         })
     }
 
@@ -265,6 +425,7 @@ impl CryptoProvider for OpenParty {
             prekeys: None,
             sessions: BTreeMap::new(),
             previous: BTreeMap::new(),
+            deposited_below: 0,
         })
     }
 
@@ -277,8 +438,26 @@ impl CryptoProvider for OpenParty {
     }
 
     fn sign_challenge<R: Rng + CryptoRng>(&self, challenge: &[u8], csprng: &mut R) -> Vec<u8> {
+        // A challenge that could be one of this key's own statements is not
+        // signed (decision 0163).
+        if challenge.starts_with(super::provider::RESERVED_PREFIX) {
+            return Vec::new();
+        }
         self.identity
             .sign_message(challenge, &mut RngBridge(csprng))
+            .to_vec()
+    }
+
+    fn sign_generation_record<R: Rng + CryptoRng>(
+        &self,
+        user: &str,
+        device: u32,
+        generation: u64,
+        csprng: &mut R,
+    ) -> Vec<u8> {
+        let record = super::provider::generation_record(user, device, generation);
+        self.identity
+            .sign_message(&record, &mut RngBridge(csprng))
             .to_vec()
     }
 
@@ -345,10 +524,36 @@ impl CryptoProvider for OpenParty {
                     .create_prekeys(ONE_TIME_PREKEYS, &mut RngBridge(csprng)),
             );
         }
-        let store = self.prekeys.as_ref().expect("just created");
-        store
+        // Decision 0161: offer only keys never offered before. The store keeps
+        // a one-time key until a handshake naming it arrives, so a key the
+        // directory handed out and whose first message is still queued is
+        // still here; offering it again would hand it to a second peer, whose
+        // first message would then be refused. Older keys stay, up to
+        // `RETIRED_KEPT`, for the messages still queued; new ones are made so
+        // that the batch is a full pool.
+        let below = self.deposited_below;
+        let fresh = |id: u32| id >= below;
+        let mut store = self.prekeys.take().expect("just created");
+        store = keep_newest_retired(store, below, RETIRED_KEPT);
+        let batch = store.publish_one_time_batch();
+        let offered = batch
+            .iter()
+            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
+            .count();
+        if offered < ONE_TIME_PREKEYS {
+            store.replenish(
+                &self.identity,
+                ONE_TIME_PREKEYS - offered,
+                &mut RngBridge(csprng),
+            );
+        }
+        // Raised before the batch leaves: a deposit the directory applied but
+        // reported as failed must not be offered again on the retry.
+        self.deposited_below = store.next_id();
+        let out = store
             .publish_one_time_batch()
             .into_iter()
+            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
             .map(|published| {
                 Ok(serialization::encode_bundle(&serialization::WireBundle {
                     identity_key: *published.bundle.identity_key.as_bytes(),
@@ -362,7 +567,9 @@ impl CryptoProvider for OpenParty {
                     kem_prekey_id: published.kem_prekey_id,
                 }))
             })
-            .collect()
+            .collect();
+        self.prekeys = Some(store);
+        out
     }
 
     async fn establish_session<R: Rng + CryptoRng>(
@@ -558,6 +765,24 @@ impl CryptoProvider for OpenParty {
         // Dropping the store wipes its secrets: the curve halves are zeroized
         // on drop and the KEM pairs erase themselves.
         self.prekeys = None;
+        // A new store numbers from the start again, and none of it has been
+        // deposited.
+        self.deposited_below = 0;
+    }
+
+    fn rotate_spent_last_resort<R: Rng + CryptoRng>(&mut self, csprng: &mut R) -> bool {
+        let Some(store) = self.prekeys.as_mut() else {
+            return false;
+        };
+        if store.last_resort_record_remaining() > ROTATE_LAST_RESORT_AT {
+            return false;
+        }
+        // Only the KEM key carries a budget; the signed prekey is left alone.
+        let before = store.last_resort_record_remaining();
+        store.rotate_kem(&self.identity, &mut RngBridge(csprng));
+        // `rotate_kem` refuses quietly (a foreign identity, or the identifier
+        // space at its end); report a rotation only when the budget moved.
+        store.last_resort_record_remaining() != before
     }
 
     async fn decrypt<R: Rng + CryptoRng>(
@@ -662,6 +887,36 @@ mod tests {
     use rand::SeedableRng;
     use rand::TryRngCore;
     use rand_core_06::RngCore as _;
+
+    /// Decision 0163: a challenge that begins with the reserved prefix is not
+    /// signed, so a server cannot obtain a generation record by sending one as
+    /// its challenge; the record itself is signed through its own call and
+    /// verifies under the identity key, for its own address and generation
+    /// only.
+    #[test]
+    fn a_challenge_shaped_like_a_record_is_not_signed() {
+        use super::super::provider::generation_record;
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let bob = OpenParty::generate("acme/bob", 1, &mut rng).unwrap();
+        let key = bob.identity_key();
+        let record = generation_record("acme/bob", 1, 1 << 40);
+
+        assert!(bob.sign_challenge(&record, &mut rng).is_empty());
+        assert!(bob.sign_challenge(b"Tacenta:anything", &mut rng).is_empty());
+        let challenge = [0x42u8; 32];
+        let sig = bob.sign_challenge(&challenge, &mut rng);
+        assert!(OpenParty::verify_challenge(&key, &challenge, &sig));
+
+        let sig = bob.sign_generation_record("acme/bob", 1, 1 << 40, &mut rng);
+        assert!(OpenParty::verify_challenge(&key, &record, &sig));
+        for other in [
+            generation_record("acme/bob", 2, 1 << 40),
+            generation_record("acme/bo", 1, 1 << 40),
+            generation_record("acme/bob", 1, (1 << 40) + 1),
+        ] {
+            assert!(!OpenParty::verify_challenge(&key, &other, &sig));
+        }
+    }
 
     /// The bridge passes bytes through unchanged.
     ///
@@ -1433,6 +1688,130 @@ mod tests {
                 opens(&mut dropped, &fresh),
                 "the new store accepts its own bundle"
             );
+        }
+    }
+
+    /// The one-time identifiers (curve, KEM) a dispensed bundle names.
+    fn one_time_ids(bundle: &[u8]) -> (u32, u32) {
+        let w = serialization::decode_bundle(bundle).expect("our own bundle decodes");
+        (w.one_time_prekey_id, w.kem_prekey_id)
+    }
+
+    /// Whether `party` opens a first contact a new peer makes from `bundle`.
+    /// Each call is a different peer, under its own address.
+    fn first_contact_opens(party: &mut OpenParty, bundle: &[u8]) -> bool {
+        static PEERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = format!(
+            "peer-{}",
+            PEERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let me = party.address.clone();
+        let mut peer = OpenParty::generate(&name, 1, &mut rng).expect("generate");
+        now(peer.establish_session(&me, bundle, &mut rng)).expect("establish");
+        let framed = now(peer.encrypt(&me, b"hi", &mut rng)).expect("encrypt");
+        now(party.decrypt(&Address::new(name, 1), &framed, &mut rng)).is_ok()
+    }
+
+    /// Decision 0161: a batch never names a one-time key an earlier batch
+    /// named, whether the party lived on in memory (a republish retried after
+    /// a deposit the directory applied) or was restored from its saved store
+    /// (a reconnect), and each batch is a full pool.
+    #[test]
+    fn a_deposited_one_time_key_is_not_offered_again() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        now(bob.publish_bundle(&mut rng)).expect("publish");
+        let first = now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
+        let second =
+            now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
+
+        let exported = CryptoProvider::export_prekeys(&bob).expect("exported");
+        let mut restored =
+            OpenParty::from_identity("bob", 1, &bob.export_identity()).expect("identity");
+        restored.import_prekeys(&exported).expect("import");
+        now(restored.publish_bundle(&mut rng)).expect("publish");
+        let third = now(CryptoProvider::publish_one_time_batch(
+            &mut restored,
+            &mut rng,
+        ))
+        .expect("batch");
+
+        let mut seen = std::collections::BTreeSet::new();
+        for batch in [&first, &second, &third] {
+            assert_eq!(batch.len(), ONE_TIME_PREKEYS, "each batch is a full pool");
+            for bundle in batch {
+                let (curve, kem) = one_time_ids(bundle);
+                assert!(
+                    seen.insert(curve),
+                    "one-time curve key {curve} offered twice"
+                );
+                assert!(seen.insert(kem), "one-time KEM key {kem} offered twice");
+            }
+        }
+
+        // The keys the previous batch named are still held for the first
+        // messages made from them; the batch before that is past the cap.
+        assert!(!first_contact_opens(&mut restored, &first[0]));
+        assert!(first_contact_opens(&mut restored, &second[0]));
+        assert!(first_contact_opens(&mut restored, &third[0]));
+    }
+
+    /// Decision 0161: keys from earlier deposits are kept up to
+    /// `RETIRED_KEPT` of each kind, newest first, so the store does not grow
+    /// with every deposit, and what is left still restores.
+    #[test]
+    fn retired_keys_are_capped() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let mut batches = Vec::new();
+        for _ in 0..5 {
+            batches.push(
+                now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch"),
+            );
+        }
+        // Before the last batch was made, the store held four earlier
+        // batches: 128 retired pairs, cut to the newest `RETIRED_KEPT`.
+        let (curve, kem) = bob.prekeys.as_ref().expect("store").one_time_remaining();
+        assert_eq!(curve, ONE_TIME_PREKEYS + RETIRED_KEPT);
+        assert_eq!(kem, ONE_TIME_PREKEYS + RETIRED_KEPT);
+
+        let exported = CryptoProvider::export_prekeys(&bob).expect("exported");
+        let restored = || {
+            let mut p = OpenParty::from_identity("bob", 1, &bob.export_identity()).expect("id");
+            p.import_prekeys(&exported).expect("the cut store restores");
+            p
+        };
+        // The batch before the last is kept; the three before it were
+        // deleted, and a first contact from them is refused.
+        for (i, batch) in batches.iter().enumerate() {
+            let kept = i >= 3;
+            for bundle in [&batch[0], &batch[ONE_TIME_PREKEYS - 1]] {
+                assert_eq!(
+                    first_contact_opens(&mut restored(), bundle),
+                    kept,
+                    "batch {i}: kept {kept}"
+                );
+            }
+        }
+    }
+
+    /// The deletion leaves nothing to do, and touches nothing, while the
+    /// retired keys are within the cap.
+    #[test]
+    fn within_the_cap_nothing_is_deleted() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
+        let store = bob.prekeys.as_ref().expect("store");
+        let bytes = store.to_bytes();
+        assert!(without_oldest_retired(&bytes, store.next_id(), RETIRED_KEPT).is_none());
+        let cut = without_oldest_retired(&bytes, store.next_id(), 3).expect("cut");
+        let cut = PrekeyStore::from_bytes(&cut).expect("the cut encoding is a valid store");
+        assert_eq!(cut.one_time_remaining(), (3, 3));
+        // Truncations are refused rather than read past.
+        for len in [0, 1, 100, 140, bytes.len() / 2, bytes.len() - 1] {
+            let _ = without_oldest_retired(&bytes[..len], u32::MAX, 0);
         }
     }
 }

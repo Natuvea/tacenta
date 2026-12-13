@@ -172,12 +172,14 @@ pub enum Incoming {
         from: Address,
     },
     /// This device's sessions were discarded: its saved state was found
-    /// older than one already seen, by the secure store's counter or by the
-    /// server's directory, so the client kept its identity and dropped
-    /// every session (decision 0078). Contacts' next messages start new
-    /// sessions, and messages sent under the old ones are lost. Tell the
-    /// user: the server alone can cause this, and a new session is only as
-    /// trustworthy as the key it is made with.
+    /// older than one already seen, by the secure store's counter or by a
+    /// record this device signed that the server showed, so the client kept
+    /// its identity and dropped every session (decisions 0078 and 0163). The
+    /// server cannot cause this by itself. Contacts' next messages start new
+    /// sessions, and messages sent under the old ones are lost. Show one
+    /// quiet line, such as "Some earlier messages can't be shown on this
+    /// phone.", in the chats it affects (the `Unreadable` notices that
+    /// follow name them); there is nothing for the user to do.
     SessionsReset,
 }
 

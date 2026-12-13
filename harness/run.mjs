@@ -3,6 +3,7 @@
 // head (harness/PROTOCOL.md), and runs every scenario for every ordered pair
 // of heads: whatever one head sends, the other must receive exactly once and
 // in order, through resume from kept state, an older copy of it put back,
+// a server that claims the state is older without proof (decision 0163),
 // offline delivery and a crashed receiver. Prints one line per step and a matrix; exit status is the verdict.
 //
 //   node harness/run.mjs [--heads rust,typescript,swift,kotlin] [--restart]
@@ -483,6 +484,28 @@ async function pair(x, y) {
     await expectTexts(y, by, aAddr, ["starting again"], `${y.head} after the older copy`);
     await y.call("send", { id: by, to: aAddr, text: "healed" });
     await expectTexts(x, ax, bAddr, ["healed"], `${x.head} after starting again`);
+  });
+
+  await step("the server says the state is older and cannot prove it: nothing changes", async () => {
+    // Decision 0163: an older verdict without this device's own signed
+    // record is ignored. The receiver signs in again from its kept state
+    // while the directory lies; it keeps its sessions and shows nothing.
+    const directory = sides.a.proxies.directory;
+    await x.call("shutdown", { id: ax });
+    const before = directory.lies;
+    directory.lieOlder();
+    try {
+      expect((await signInX()) === aAddr, "a new address after the server's claim");
+    } finally {
+      directory.stopLying();
+    }
+    expect(directory.lies > before, `${x.head} did not ask the directory to witness`);
+    const text = `after the claim ${tag()}`;
+    await y.call("send", { id: by, to: aAddr, text });
+    await expectTexts(x, ax, bAddr, [text], `${x.head} after the server's claim`);
+    const back = `still here ${tag()}`;
+    await x.call("send", { id: ax, to: bAddr, text: back });
+    await expectTexts(y, by, aAddr, [back], `${y.head} from the device the server lied to`);
   });
 
   if (!quick) {
