@@ -46,17 +46,17 @@ the pinned Aeneas release, whose tag and archive digest tacenta-core's
 `CLAIMS.md` states, and which ships for linux-x86_64 only), and the story is
 kept honest across four documents:
 
-- [docs/claims.md](docs/claims.md) — proven versus tested versus assumed,
+- [docs/claims.md](docs/claims.md): proven versus tested versus assumed,
   claim by claim. Its opening says which of them CI enforces on every push.
-- [docs/threat-model.md](docs/threat-model.md) — what the system defends,
+- [docs/threat-model.md](docs/threat-model.md): what the system defends,
   against whom, and its stated non-goals (metadata, signup throttling,
   authorization logic that is proven of the specification and tested, not
   refined, on the Rust apart from the directory trust core; sign-in is
   rate-limited on the in-memory store path only).
-- [docs/verification-tcb.md](docs/verification-tcb.md) — the trusted
+- [docs/verification-tcb.md](docs/verification-tcb.md): the trusted
   computing base of the proofs: what a green proof assumes (Lean kernel,
   Charon/Aeneas, the spec being the intended one) and what it does not cover.
-- [docs/side-channels.md](docs/side-channels.md) — where Tacenta's own code
+- [docs/side-channels.md](docs/side-channels.md): where Tacenta's own code
   makes a timing choice (auth dummy-verify, high-entropy token lookup), the
   reasoning written out rather than left implicit.
 
@@ -64,7 +64,7 @@ kept honest across four documents:
 translated to Lean (Charon/Aeneas) and machine-checked against the
 specification: the v1 envelope codec (panic-freedom on arbitrary input plus a
 full round trip), both delivery state machines (session and multi-device user),
-and the **directory trust core** — trust on first use holds on the shipped
+and the **directory trust core**: trust on first use holds on the shipped
 `register_core`/`rotate_core`, so a bound device cannot be silently reassigned
 to a different identity. The security-critical logic not yet refined (authorized
 rotation/recovery, the relay's per-device isolation, account/provisioning
@@ -117,8 +117,8 @@ assets/      Brand assets
 cargo run -p tacenta-demo
 ```
 
-Starts a real server in the same process over a shared directory — the
-directory service and the relay server — then has two clients register
+Starts a real server in the same process over a shared directory (the
+directory service and the relay server), then has two clients register
 their keys over the directory socket, authenticate to the relay, look each
 other up, and drive an end-to-end encrypted conversation over real TCP,
 printing each step and the ciphertext the server sees.
@@ -135,19 +135,19 @@ printing each address: the **directory** (public keys), the **relay**
 and **provisioning** (a signed-in user binds its device into the directory
 under its handle). Configuration comes from the environment, all optional:
 
-- `TACENTA_BIND` — bind address (default `127.0.0.1`)
-- `TACENTA_DIRECTORY_PORT` — directory service port (default `4720`)
-- `TACENTA_RELAY_PORT` — relay server port (default `4721`)
-- `TACENTA_ACCOUNTS_PORT` — account service port (default `4722`)
-- `TACENTA_PROVISIONING_PORT` — provisioning service port (default `4723`)
-- `TACENTA_DATA_DIR` — persist state here across restarts; loaded on start,
+- `TACENTA_BIND`: bind address (default `127.0.0.1`)
+- `TACENTA_DIRECTORY_PORT`: directory service port (default `4720`)
+- `TACENTA_RELAY_PORT`: relay server port (default `4721`)
+- `TACENTA_ACCOUNTS_PORT`: account service port (default `4722`)
+- `TACENTA_PROVISIONING_PORT`: provisioning service port (default `4723`)
+- `TACENTA_DATA_DIR`: persist state here across restarts; loaded on start,
   saved on Ctrl-C (default: none, state is in memory only). The server
   creates a missing directory `0700` and writes its files `0600`; keep an
   existing directory owner-only too (`chmod 700`), because the server does
   not change one.
-- `TACENTA_SNAPSHOT_SECS` — also snapshot on this interval, not only on
+- `TACENTA_SNAPSHOT_SECS`: also snapshot on this interval, not only on
   shutdown, bounding crash loss to one interval (needs `TACENTA_DATA_DIR`)
-- `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY` — PEM certificate and PKCS#8 key;
+- `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY`: PEM certificate and PKCS#8 key;
   set both to serve TLS on every port (default: none, plaintext TCP)
 
 The account and provisioning services carry plaintext passwords and tokens,
@@ -168,18 +168,18 @@ TACENTA_ECHO_IDENTITY=echo.key cargo run -p tacenta-echo
 ```
 
 Connects to a running server as an ordinary client and echoes every message
-back to its sender — a live end-to-end check anyone with a client can run,
+back to its sender: a live end-to-end check anyone with a client can run,
 and the reference agent identity. With `TACENTA_ECHO_IDENTITY` set it saves
 its identity to that file (created owner-only) on first run and reuses it
 after, so it keeps the same address and bound key across restarts (a peer who
 verified it stays verified). Configuration comes from the environment, all
 optional:
 
-- `TACENTA_DIRECTORY` / `TACENTA_RELAY` — server addresses (defaults
+- `TACENTA_DIRECTORY` / `TACENTA_RELAY`: server addresses (defaults
   `127.0.0.1:4720` / `127.0.0.1:4721`)
-- `TACENTA_ECHO_USER` / `TACENTA_ECHO_DEVICE` — the bot's identity (defaults
+- `TACENTA_ECHO_USER` / `TACENTA_ECHO_DEVICE`: the bot's identity (defaults
   `+echo` / `1`)
-- `TACENTA_ECHO_IDENTITY` — file to persist the identity secret in (default:
+- `TACENTA_ECHO_IDENTITY`: file to persist the identity secret in (default:
   none, a fresh identity each run)
 
 ## Building
