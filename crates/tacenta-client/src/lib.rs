@@ -2913,15 +2913,18 @@ impl<P: CryptoProvider> Engine<P> {
     /// [`unconfirmed_sends`](Client::unconfirmed_sends) counts what waits.
     pub async fn send(&mut self, to: &DeviceAddr, message: &[u8]) -> Result<()> {
         let sink = self.state_sink.clone();
-        self.send_inner(
-            to,
-            message,
-            true,
-            sink.map(|sink| {
-                move |state: Vec<u8>| async move { sink.save(&state).map_err(Error::StateSink) }
-            }),
-        )
-        .await
+        let sent = self
+            .send_inner(
+                to,
+                message,
+                true,
+                sink.map(|sink| {
+                    move |state: Vec<u8>| async move { sink.save(&state).map_err(Error::StateSink) }
+                }),
+            )
+            .await;
+        self.wake_receive();
+        sent
     }
 
     /// [`send`](Client::send), saving through `save` where a sink is called
@@ -2938,7 +2941,19 @@ impl<P: CryptoProvider> Engine<P> {
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.send_inner(to, message, true, Some(save)).await
+        let sent = self.send_inner(to, message, true, Some(save)).await;
+        self.wake_receive();
+        sent
+    }
+
+    /// Ping [`mail`](Client::mail) after an app's send. A receive already
+    /// waiting decided before the send whether a message awaits its receipt,
+    /// and so whether to wake on the resend timer; without this ping it
+    /// would wait for other traffic before resending a message whose receipt
+    /// was lost (decision 0156). Not after a receipt, which `drain` sends
+    /// and which leaves nothing to resend.
+    fn wake_receive(&self) {
+        self.mail.notify_one();
     }
 
     /// `frame`: whether `message` is the app's, framed for a peer that
@@ -3164,7 +3179,8 @@ impl<P: CryptoProvider> Engine<P> {
     }
 
     /// The signal that says mail may be waiting: pinged on every push from
-    /// the relay, across reconnects, and when a connection ends. A caller
+    /// the relay, across reconnects, when a connection ends, and after a
+    /// send (so a waiting receive decides again whether to resend). A caller
     /// that shares this client behind a lock waits on this outside the lock
     /// and then calls [`drain`](Client::drain), so another task can `send`
     /// meanwhile; [`receive`](Client::receive) is that loop for a caller

@@ -6,6 +6,18 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
+## v1.13.2 (2026-12-13)
+
+- `tacenta-client`: a send wakes a receive that is already waiting, so it
+  decides again whether a message awaits its receipt. Before, a message sent
+  while the app's receive loop was idle could wait for other traffic before
+  it was resent.
+- `tacenta-server`: a new journal segment's directory entry is flushed through
+  the shared helper, so the server starts with a data directory on Windows.
+- Documentation built with rustdoc warnings as errors in CI; the CI step that
+  checks the specification for `sorry` now fails when it finds one; the threat
+  model states that a tenant's users are not protected from the tenant.
+
 ## v1.13.1 (2026-12-13)
 
 - `tacenta-transport`: a `Connection` queues at most two response frames that

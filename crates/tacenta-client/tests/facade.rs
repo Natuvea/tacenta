@@ -386,6 +386,20 @@ impl StateSink for Limited {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sender_left_waiting_resends_when_the_receipt_is_lost() {
+    sender_left_waiting_resends(false).await;
+}
+
+/// The order that hid behind the race above: Alice's receive polls, finds
+/// nothing awaiting a receipt and parks before she sends. Her send must wake
+/// it, or the lost receipt waits for unrelated traffic. The pause only
+/// orders the two; on a machine too slow for it to, this passes without
+/// testing that order (checked: without the wake it fails here).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_wakes_a_receive_that_was_already_waiting() {
+    sender_left_waiting_resends(true).await;
+}
+
+async fn sender_left_waiting_resends(park_first: bool) {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
@@ -411,6 +425,9 @@ async fn a_sender_left_waiting_resends_when_the_receipt_is_lost() {
         let alice = alice.clone();
         tokio::spawn(async move { alice.messages().next().await })
     };
+    if park_first {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     alice.send(bob.address(), "needs a receipt").await.unwrap();
     assert_eq!(text_from(&bob, alice.address()).await, "needs a receipt");
 
