@@ -166,6 +166,39 @@ impl RateLimiter {
     pub(crate) fn record_success(&mut self, key: &str) {
         self.failures.remove(key);
     }
+    /// The checks before a sign-in's credential check, shared by every
+    /// account store so none can skip them: refused if the identifier is
+    /// blocked, or if its tenant is flooded (which also counts against the
+    /// identifier). Otherwise the key to [`settle`](RateLimiter::settle) with.
+    pub(crate) fn admit(
+        &mut self,
+        tenant: &crate::TenantId,
+        identifier: &str,
+        now: u64,
+    ) -> Result<String, crate::AuthError> {
+        let key = crate::ratelimit_key(tenant, identifier);
+        if self.is_blocked(&key, now) {
+            return Err(crate::AuthError::RateLimited);
+        }
+        // A flood is refused before argon2 runs at all; see
+        // `TENANT_FLOOD_CEILING`.
+        if self.tenant_is_flooded(&crate::tenant_prefix(tenant), now) {
+            self.record_failure(&key, now);
+            return Err(crate::AuthError::RateLimited);
+        }
+        Ok(key)
+    }
+
+    /// Record a sign-in's outcome for `key`. Any authentication failure
+    /// (wrong password, unknown account, unknown tenant) counts, so guessing
+    /// gains no signal from which it was.
+    pub(crate) fn settle(&mut self, key: &str, authenticated: bool, now: u64) {
+        if authenticated {
+            self.record_success(key);
+        } else {
+            self.record_failure(key, now);
+        }
+    }
 }
 
 #[cfg(test)]

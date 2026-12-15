@@ -164,16 +164,70 @@ async function next(client, ms = 15_000) {
   return got.value;
 }
 
+test("a send resolves to its id, and its receipt comes back as a delivered item naming it", async () => {
+  const { tenant, pw, alice, bob } = await pair("delivered");
+  const a = await tenant.signIn(alice, pw);
+  const b = await tenant.signIn(bob, pw);
+  const id = await a.send(b.address, "one");
+  assert.match(id, /^[0-9a-f]{32}$/);
+  assert.notEqual(await a.send(b.address, "two"), id);
+  assert.equal((await next(b)).message.content.text, "one");
+  assert.equal((await next(b)).message.content.text, "two");
+  // Bob asks again, as an app's loop does: his receipts go out.
+  const waiting = b.messages().next();
+  assert.deepEqual(await next(a), { kind: "delivered", to: b.address, id });
+  assert.equal((await next(a)).kind, "delivered");
+  await b.shutdown();
+  assert.ok((await waiting).done);
+  await a.shutdown();
+}, { timeout: 120_000 });
+
+test("the example that keeps state: the same device across runs, each message once, a send marked delivered", async () => {
+  const { chat } = await import("../examples/chat.mjs");
+  const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { tenant, pw, alice, bob } = await pair("example");
+  const dir = await mkdtemp(path.join(tmpdir(), "tacenta-chat-"));
+  try {
+    const stores = { [alice]: memoryStore(), [bob]: memoryStore() };
+    const run = (me, them, options) =>
+      chat({ tenant, me, password: pw, them, folder: path.join(dir, me), store: stores[me], show: () => {}, ...options });
+
+    // Bob signs in once, so Alice can find him.
+    await run(bob, alice, { listenMs: 200 });
+    const first = await run(alice, bob, { say: "hello", listenMs: 200 });
+    assert.match(first.sent, /^[0-9a-f]{32}$/);
+    // Bob stops as soon as he has it, before asking again: the client has
+    // not let go of it, so his next run is handed it again.
+    const got = await run(bob, alice, { listenMs: 30_000, until: (s) => s.received.length === 1 });
+    assert.deepEqual(got.received.map((m) => m.text), ["hello"]);
+    // The same device: it is handed again, and the book already has it.
+    const again = await run(bob, alice, { listenMs: 2_000 });
+    assert.deepEqual(again.received, [], "a message kept by id was shown twice");
+    // Alice's next run is the device that sent it, so the notice names it.
+    const later = await run(alice, bob, { listenMs: 30_000, until: (s) => s.delivered.length === 1 });
+    assert.deepEqual(later.delivered, [first.sent]);
+    const book = JSON.parse(await readFile(path.join(dir, alice, "messages.json"), "utf8"));
+    const kept = book[first.sent];
+    assert.equal(kept.text, "hello");
+    assert.equal(kept.delivered, true);
+    assert.ok(kept.to.includes(bob), `kept for ${kept.to}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeout: 180_000 });
+
 test("kept state: saved at once, each send's counter stored before it goes out", async () => {
   const { tenant, pw, alice, bob } = await pair("kept");
   const sink = memorySink();
   const store = memoryStore();
   const a = await tenant.signIn(alice, pw, { sink, store });
-  assert.equal(sink.saves, 1, "saved at sign-in");
+  // The new identity before it is bound, then the full state.
+  assert.equal(sink.saves, 2, "saved at sign-in");
   const b = await tenant.signIn(bob, pw);
   await a.send(await a.find(bob), "one");
   assert.equal(store.counter, 1n);
-  assert.ok(sink.saves >= 2, "saved before the send");
+  assert.ok(sink.saves >= 3, "saved before the send");
   assert.equal((await next(b)).message.content.text, "one");
 }, { timeout: 120_000 });
 
@@ -382,3 +436,57 @@ for (const [name, global] of [["window", {}], ["document", {}], ["chrome", { run
     }
   });
 }
+
+test("kept state: a send that failed to save is never delivered", async () => {
+  const { tenant, pw, alice, bob } = await pair("unsaved");
+  const sink = memorySink();
+  const a = await tenant.signIn(alice, pw, { sink, store: memoryStore() });
+  const b = await tenant.signIn(bob, pw);
+  const saved = sink.saves;
+  sink.failSaves = true;
+  await assert.rejects(a.send(b.address, "unsaved"), (e) => e.kind === "state");
+  const pending = a.messages().next().catch((e) => e.kind);
+  try {
+    const result = await next(b, 12_000).catch((e) => {
+      if (e.message !== "nothing arrived") throw e;
+      return null;
+    });
+    assert.equal(sink.saves, saved);
+    assert.equal(result, null, "a rejected send reached the receiver");
+  } finally {
+    await a.shutdown();
+    await b.shutdown();
+    await pending;
+  }
+});
+
+test("kept state: a sign-in whose first save failed can be retried", async () => {
+  const { tenant, pw, alice } = await pair("retryinit");
+  const sink = memorySink();
+  const store = memoryStore();
+  sink.failSaves = true;
+  await assert.rejects(tenant.signIn(alice, pw, { sink, store }), (e) => e.kind === "state");
+  sink.failSaves = false;
+  const a = await tenant.signIn(alice, pw, { sink, store });
+  await a.shutdown();
+});
+
+test("kept state: a sign-in that failed after binding is retried under the same key", async () => {
+  const { tenant, pw, alice, bob } = await pair("bindfail");
+  const sink = memorySink();
+  const store = memoryStore();
+  // The pending identity saves; the full state after binding does not.
+  sink.allow = 1;
+  await assert.rejects(tenant.signIn(alice, pw, { sink, store }), (e) => e.kind === "state");
+  sink.allow = Infinity;
+  const a = await tenant.signIn(alice, pw, { sink, store });
+  const b = await tenant.signIn(bob, pw);
+  try {
+    await a.send(b.address, "after the retry");
+    const got = await next(b, 10_000);
+    assert.equal(got.message.content.text, "after the retry");
+  } finally {
+    await a.shutdown();
+    await b.shutdown();
+  }
+});

@@ -5,8 +5,8 @@
  * that a rewrite of the site's data cannot roll back, so it refuses there.
  *
  * The protocol, the sessions and the kept state are the same Rust the
- * native clients run, compiled to WebAssembly; the calls are the same five
- * as on every head (decision 0157).
+ * native clients run, compiled to WebAssembly; the calls are the same as on
+ * every head (`sdk/SURFACE.md`, decision 0157).
  *
  *     const tenant = await Tenant.connect("tct_your_api_key");
  *     await tenant.signUp("alice", "correct horse");
@@ -18,7 +18,9 @@
  *     if (bob) await alice.send(bob, "hello");
  *     for await (const item of alice.messages()) {
  *       if (item.kind === "message") console.log(item.message.from, item.message.content);
- *       else console.log(`a message from ${item.from} could not be read`);
+ *       else if (item.kind === "unreadable") console.log(`a message from ${item.from} could not be read`);
+ *       else if (item.kind === "delivered") console.log(`message ${item.id} arrived on ${item.to}`);
+ *       else console.log("some earlier messages can't be shown on this device");
  *     }
  */
 
@@ -185,12 +187,18 @@ function contentOf(json: string): Content {
  * this device signed that the server showed, which the server cannot cause
  * by itself; contacts' next messages start new sessions and what they sent
  * under the old ones is lost; show one quiet line, such as "Some earlier
- * messages can't be shown on this phone.", in the chats it affects). Within
- * one delivery, notices come before the messages that arrived with them.
+ * messages can't be shown on this phone.", in the chats it affects), or
+ * notice that a message this device sent arrived on `to`'s device
+ * (`delivered`: `id` is what `send` returned; given again if the app
+ * restarts before it asks for the next item, so mark it by id; until then a
+ * sent message is on its way, and the server keeps it until the recipient's
+ * device takes it). Within one delivery, `unreadable` items come first,
+ * then the messages, then the `delivered` items.
  */
 export type Incoming =
   | { kind: "message"; message: Message }
   | { kind: "unreadable"; from: string }
+  | { kind: "delivered"; to: string; id: string }
   | { kind: "sessionsReset" };
 
 /**
@@ -220,9 +228,9 @@ export interface SecureStore {
  * sign-in. Resolve `save` once the bytes are durable; reject to refuse the
  * operation the save was for. `load` resolves to what was saved last, or
  * null if nothing was; reject if it cannot tell, which stops the sign-in
- * rather than start a new identity over the saved one. The seal
- * authenticates the device's keys but does not encrypt them, so keep the
- * bytes private. `fileStateSink` is ready made.
+ * rather than start a new identity over the saved one. The bytes are
+ * encrypted and authenticated under the secure store's key (decision 0167);
+ * keep them private all the same. `fileStateSink` is ready made.
  */
 export interface StateSink {
   save(state: Uint8Array): Promise<void>;
@@ -341,16 +349,33 @@ export class Client {
    * Send content to an address (`user/device`): a string is text. Content
    * that breaks a rule is refused with `invalidArgument` and nothing is
    * sent. Kept and resent until the recipient's device confirms it: once this
-   * resolves, do not send it again, even after a network failure.
+   * resolves, do not send it again, even after a network failure. Resolves
+   * to the message's id, which a `delivered` item names when it arrives.
+   * Refused with `rateLimited` while too many sent messages still await
+   * their receipts; nothing is sent, so retry later.
    */
-  async send(to: string, content: Content | string): Promise<void> {
+  async send(to: string, content: Content | string): Promise<string> {
     if (typeof to !== "string") {
       throw new TacentaError("invalidArgument", "to must be an address, user/device");
     }
     const json = contentJson(content);
-    await wrap(() => this.inner.send(to, json));
+    return await wrap(() => this.inner.send(to, json));
   }
 
+
+  /**
+   * Change this user's password. Ask the person for their current password
+   * as well as the new one, so someone holding an unlocked device cannot
+   * change it. Every other session ends. A wrong current password is
+   * `signInRefused` (`rateLimited` after too many), a weak new one is
+   * `weakPassword`. This client carries on as it was. If it fails with a
+   * network error the server may have made the change: the client then
+   * tries the new password if the old one is refused when it signs itself in
+   * again, and trying the change again is `signInRefused` if it went through.
+   */
+  async changePassword(current: string, newPassword: string): Promise<void> {
+    await wrap(() => this.inner.changePassword(current, newPassword));
+  }
 
   /**
    * What arrives, one at a time, in order, for
@@ -366,8 +391,12 @@ export class Client {
         yield { kind: "message", message: new Message(item.from, contentOf(item.content!), item.id!) };
       } else if (item.kind === "sessionsReset") {
         yield { kind: "sessionsReset" };
-      } else {
+      } else if (item.kind === "delivered") {
+        yield { kind: "delivered", to: item.to!, id: item.id! };
+      } else if (item.kind === "unreadable") {
         yield { kind: "unreadable", from: item.from };
+      } else {
+        throw new TacentaError("internal", `an item of unknown kind ${item.kind}`);
       }
     }
   }

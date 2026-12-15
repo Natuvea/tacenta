@@ -38,7 +38,7 @@ do {
     guard let toBob = try await clientA.find(username: bob) else {
         print("could not find \(bob)"); exit(1)
     }
-    try await clientA.send(to: toBob, content: .text(text: "hello from swift"))
+    _ = try await clientA.send(to: toBob, content: .text(text: "hello from swift"))
     print("→ \(alice) sent an encrypted message to \(bob)")
 
     for try await item in clientB.messages() {

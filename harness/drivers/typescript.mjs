@@ -89,8 +89,7 @@ const ops = {
   },
   async find({ id, user }) { return { address: (await client(id).find(user)) ?? null }; },
   async send({ id, to, text, content }) {
-    await client(id).send(to, text !== undefined ? text : contentIn(content));
-    return {};
+    return { sent: await client(id).send(to, text !== undefined ? text : contentIn(content)) };
   },
   async next({ id, timeoutMs }) {
     client(id);
@@ -101,19 +100,26 @@ const ops = {
     inflight.delete(id);
     if (got.done) return { item: null };
     const item = got.value;
-    return {
-      item: item.kind === "message"
-        ? {
+    switch (item.kind) {
+      case "message":
+        return {
+          item: {
             kind: "message",
             from: item.message.from,
             id: item.message.id,
             content: contentOut(item.message.content),
             text: item.message.content.kind === "text" ? item.message.content.text : null,
-          }
-        : item.kind === "sessionsReset"
-          ? { kind: "sessionsReset" }
-          : { kind: "unreadable", from: item.from },
-    };
+          },
+        };
+      case "unreadable":
+        return { item: { kind: "unreadable", from: item.from } };
+      case "delivered":
+        return { item: { kind: "delivered", to: item.to, id: item.id } };
+      case "sessionsReset":
+        return { item: { kind: "sessionsReset" } };
+      default:
+        throw Object.assign(new Error(`an item of unknown kind ${item.kind}`), { kind: "internal" });
+    }
   },
   async awaitingReceipt({ id }) { return { count: await awaitingReceipt(client(id)) }; },
   async shutdown({ id }) { await forget(id); return {}; },

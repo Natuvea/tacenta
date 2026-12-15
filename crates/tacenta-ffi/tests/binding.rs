@@ -37,6 +37,7 @@ async fn stack() -> (String, String) {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();
@@ -369,4 +370,72 @@ async fn a_waiting_receive_wakes_when_a_message_arrives() {
         "{:?}",
         sent.elapsed()
     );
+}
+
+async fn stream_after_a_cancelled_wait(replace: bool) {
+    let t = tenant().await;
+    let a = sign_in(&t, "alice", None).await;
+    let b = sign_in(&t, "bob", None).await;
+    let mut stream = b.clone().messages();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), stream.next())
+            .await
+            .is_err()
+    );
+    if replace {
+        stream = b.clone().messages();
+    }
+    a.send(b.address(), text("first")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.send(b.address(), text("second")).await.unwrap();
+    for expected in ["first", "second"] {
+        let got = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("item missing")
+            .unwrap()
+            .unwrap();
+        let Incoming::Message { content, .. } = got else {
+            panic!("expected message")
+        };
+        assert_eq!(content, text(expected));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_reused_after_a_cancelled_wait_loses_nothing() {
+    stream_after_a_cancelled_wait(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_replaced_after_a_cancelled_wait_loses_nothing() {
+    stream_after_a_cancelled_wait(true).await;
+}
+
+/// Two streams of one client waiting at once: each message goes to one of
+/// them, once, and none is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_streams_waiting_at_once_share_the_messages_without_copies() {
+    let t = tenant().await;
+    let a = sign_in(&t, "alice", None).await;
+    let b = sign_in(&t, "bob", None).await;
+    let one = b.clone().messages();
+    let two = b.clone().messages();
+    let take = |s: Arc<tacenta_ffi::Messages>| async move {
+        match tokio::time::timeout(Duration::from_secs(5), s.next()).await {
+            Ok(Ok(Some(Incoming::Message { content, .. }))) => Some(content),
+            _ => None,
+        }
+    };
+    let first = tokio::spawn(take(one.clone()));
+    let second = tokio::spawn(take(two.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.send(b.address(), text("first")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.send(b.address(), text("second")).await.unwrap();
+    let mut got: Vec<_> = [first.await.unwrap(), second.await.unwrap()]
+        .into_iter()
+        .map(|c| c.expect("each stream gets one message"))
+        .collect();
+    got.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(got, vec![text("first"), text("second")]);
 }

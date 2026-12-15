@@ -50,8 +50,8 @@ pub use tacenta_directory_core::{Registration, Rotation, register_core, rotate_c
 /// The outcome of setting a device's recovery key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deposit {
-    /// The bundles were added to the device's pool; the count is the pool's
-    /// new depth.
+    /// The bundles became the device's pool, replacing what was left; the
+    /// count is the pool's new depth.
     Deposited(usize),
     /// The presented identity is not the one bound to this address, so the
     /// deposit was refused. Anyone may *fetch* a bundle; only the device may
@@ -228,16 +228,21 @@ impl Directory {
             // Refresh: same key, new bundle — replace the entry, leave the
             // device index alone (the device is already indexed).
             Registration::Refreshed => {
+                // A new bundle carries a new signed prekey, so every pooled
+                // bundle built against the old one is stale: replacing it
+                // is decision 0074's rotation rule. The same bundle again
+                // (a device signing in from its saved state) changes no key,
+                // so the pool it stocked stays (decision 0165).
+                let pool = match self.entries.remove(device) {
+                    Some(old) if old.bundle == bundle => old.pool,
+                    _ => VecDeque::new(),
+                };
                 self.entries.insert(
                     device.clone(),
                     Entry {
                         identity: binding,
                         bundle,
-                        // A new bundle carries a new signed prekey, so every
-                        // pooled bundle built against the old one is stale.
-                        // Replacing rather than keeping is decision 0074's
-                        // rotation rule.
-                        pool: VecDeque::new(),
+                        pool,
                     },
                 );
                 Registration::Refreshed
@@ -462,8 +467,12 @@ impl Directory {
     /// but only the device may stock the pool it is served from, or a third
     /// party could feed prekeys it holds the private halves of.
     ///
-    /// Appends rather than replaces, so a device can top up without knowing
-    /// how much of its last batch has been dispensed.
+    /// Replaces the pool rather than adding to it (decision 0165). A device
+    /// keeps each key it offered only until a later deposit retires it, and
+    /// keeps a bounded number of retired keys (decision 0161), so a pool that
+    /// outlived its deposit could hand out keys the device no longer holds.
+    /// Every deposit therefore retires the pool before it, whether or not a
+    /// registration emptied it first.
     pub fn deposit_prekeys(
         &mut self,
         device: &DeviceAddr,
@@ -484,7 +493,7 @@ impl Directory {
             }));
         }
         let entry = self.entries.get_mut(device).expect("checked above");
-        entry.pool.extend(bundles);
+        entry.pool = bundles.into();
         Deposit::Deposited(entry.pool.len())
     }
 
@@ -873,6 +882,37 @@ mod dispensing_tests {
         dir.deposit_prekeys(&bob, b"bob-id", vec![b"otp".to_vec()]);
         dir.rotate(&bob, b"bob-id-2".to_vec(), b"rotated".to_vec());
         assert_eq!(dir.pool_depth(&bob), 0, "a rotation kept a stale pool");
+    }
+
+    /// Decision 0165: the same bundle registered again (a device signing in
+    /// from its saved state) changes no key, so the pool it stocked stays,
+    /// minus what was handed out. A deposit replaces the pool, so a device
+    /// that registers the same bundle and deposits (a connect, a republish
+    /// retried) is never served a key from before its deposit.
+    #[test]
+    fn registering_the_same_bundle_again_keeps_the_pool() {
+        let mut dir = Directory::new();
+        let bob = addr("+bob", 1);
+        dir.register(&bob, b"bob-id".to_vec(), b"fallback".to_vec());
+        dir.deposit_prekeys(&bob, b"bob-id", vec![b"otp1".to_vec(), b"otp2".to_vec()]);
+        assert_eq!(dir.take_bundle(&bob).as_deref(), Some(&b"otp1"[..]));
+
+        assert_eq!(
+            dir.register(&bob, b"bob-id".to_vec(), b"fallback".to_vec()),
+            Registration::Refreshed
+        );
+        assert_eq!(dir.pool_depth(&bob), 1);
+        assert_eq!(dir.take_bundle(&bob).as_deref(), Some(&b"otp2"[..]));
+        assert_eq!(dir.take_bundle(&bob).as_deref(), Some(&b"fallback"[..]));
+
+        dir.deposit_prekeys(&bob, b"bob-id", vec![b"old1".to_vec(), b"old2".to_vec()]);
+        dir.register(&bob, b"bob-id".to_vec(), b"fallback".to_vec());
+        assert_eq!(
+            dir.deposit_prekeys(&bob, b"bob-id", vec![b"new".to_vec()]),
+            Deposit::Deposited(1)
+        );
+        assert_eq!(dir.take_bundle(&bob).as_deref(), Some(&b"new"[..]));
+        assert_eq!(dir.take_bundle(&bob).as_deref(), Some(&b"fallback"[..]));
     }
 
     /// Concurrent lookups through the mutex the server actually uses. A

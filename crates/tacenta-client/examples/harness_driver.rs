@@ -275,8 +275,8 @@ impl Driver {
             "send" => {
                 let to = parse_addr(field(cmd, "to")?)?;
                 let content = content_from(cmd)?;
-                self.client(field(cmd, "id")?)?.send(&to, content).await?;
-                Ok(json!({}))
+                let sent = self.client(field(cmd, "id")?)?.send(&to, content).await?;
+                Ok(json!({ "sent": sent }))
             }
             "next" => {
                 let id = field(cmd, "id")?.to_owned();
@@ -316,6 +316,11 @@ impl Driver {
                     Some(Ok(Incoming::Unreadable { from })) => json!({ "item": {
                         "kind": "unreadable",
                         "from": from.to_string(),
+                    }}),
+                    Some(Ok(Incoming::Delivered { to, id })) => json!({ "item": {
+                        "kind": "delivered",
+                        "to": to.to_string(),
+                        "id": id,
                     }}),
                     Some(Ok(Incoming::SessionsReset)) => json!({ "item": {
                         "kind": "sessionsReset",

@@ -82,7 +82,9 @@ before.
   directory that does not follow the protocol could serve one bundle twice
   anyway.
 - **Keep the pool across a registration.** The client cannot tell what is
-  left in the pool, and every directory in service empties it.
+  left in the pool, and every directory in service empties it. (Decision 0165
+  later keeps it for a byte-identical bundle, and makes each deposit replace
+  the pool, so the client never needs to know.)
 - **Deposit nothing on a reconnect.** Every peer would get the multi-use
   bundle until the next rotation, which loses one-time forward secrecy and
   spends the last-resort budget (decision 0160).
@@ -105,9 +107,17 @@ before.
   message made from the lost keys fails, as it did before this decision.
 - The deletion depends on the store's encoding. A core with a call to delete a
   one-time key would replace it.
-- An account device deposits a pool only when a republish runs (decision
-  0160); sign-in provisions the multi-use bundle and no pool. This decision
-  does not change that.
+- An account device's pool. Amended 13 Dec 2026: a first sign-in (enrollment)
+  now deposits a pool, as `connect` does
+  (`an_account_sign_in_stocks_the_one_time_pool`). A sign-in from saved state
+  does not deposit; since decision 0165 its registration keeps the pool, so
+  first contacts after a relaunch still get one-time keys. Depositing at every sign-in was tried
+  and refused: each deposit keeps only the newest `RETIRED_KEPT` keys already
+  offered, so a key whose first message was still queued after two launches
+  was deleted before it was read (the binding test
+  `a_stopped_or_released_client_takes_nothing_more` caught it). The same trim
+  applies to a directory-mode client that reconnects twice before reading;
+  no shipped head connects that way.
 
 ## Evidence
 

@@ -228,6 +228,11 @@ pub struct Received {
     pub id: String,
 }
 
+/// A sent message's id as an app sees it: 32 lowercase hex digits.
+fn id_hex(id: &delivery::MsgId) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The key a device's message ids are made under: SHA-256 over a label and
 /// the device's exported identity, which holds its private key. The same
 /// identity gives the same key after any restore; nobody without the
@@ -257,7 +262,7 @@ fn message_id(key: &[u8; 32], from: &DeviceAddr, ciphertext: &[u8]) -> String {
         .collect()
 }
 
-/// The inbox section of a v7 or v8 state: the batch handed over but not yet
+/// The inbox section of a v7, v8 or v9 state: the batch handed over but not yet
 /// confirmed by the caller asking again (decision 0153). `u32` count, then
 /// for each `lp(user) || device (u32) || lp(id) || lp(plaintext)`.
 fn encode_inbox(inbox: &[Received]) -> Vec<u8> {
@@ -294,34 +299,58 @@ fn split_keys(keys: &[u8; 64]) -> (&[u8; 32], &[u8; 32]) {
     )
 }
 
-/// Encrypt an encoded inbox for a sealed state: `iv (16) || ciphertext ||
-/// tag (32)`, AES-256-CBC then HMAC-SHA-256 (open-tacenta's
-/// `tacenta_boundary::aead`), with a fresh IV each time. A copy of the
-/// sealed state then holds no message text: only keys, which cannot read a
-/// message already decrypted.
-fn encrypt_inbox(wrap_key: &[u8; 32], inbox: &[u8]) -> Vec<u8> {
+/// Encrypt `plain` under `keys` (encryption key, then MAC key): `iv (16) ||
+/// ciphertext || tag (32)`, AES-256-CBC then HMAC-SHA-256 (open-tacenta's
+/// `tacenta_boundary::aead`), with a fresh IV each time. `ad` is constant
+/// per use, so self-delimiting as that module requires.
+fn encrypt_under(keys: &[u8; 64], ad: &[u8], plain: &[u8]) -> Vec<u8> {
     use rand::TryRngCore as _;
-    let keys = inbox_keys(wrap_key);
-    let (enc, mac) = split_keys(&keys);
+    let (enc, mac) = split_keys(keys);
     let mut iv = [0u8; 16];
     rand::rngs::OsRng
         .try_fill_bytes(&mut iv)
         .expect("the operating system's random source");
     let mut out = iv.to_vec();
-    out.extend_from_slice(&tacenta_boundary::aead::encrypt(
-        enc, mac, &iv, inbox, INBOX_AD,
-    ));
+    out.extend_from_slice(&tacenta_boundary::aead::encrypt(enc, mac, &iv, plain, ad));
     out
+}
+
+/// Decrypt what [`encrypt_under`] made; `None` if it does not authenticate.
+fn decrypt_under(keys: &[u8; 64], ad: &[u8], sealed: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let (iv, rest) = sealed.split_at_checked(16)?;
+    let (enc, mac) = split_keys(keys);
+    tacenta_boundary::aead::decrypt(enc, mac, iv.try_into().ok()?, rest, ad)
+        .ok()
+        .map(zeroize::Zeroizing::new)
+}
+
+/// Encrypt an encoded inbox for a sealed state. A v8 state then holds no
+/// message text, only keys; a v9 state encrypts the keys too.
+fn encrypt_inbox(wrap_key: &[u8; 32], inbox: &[u8]) -> Vec<u8> {
+    encrypt_under(&inbox_keys(wrap_key), INBOX_AD, inbox)
 }
 
 /// Decrypt a sealed state's inbox; `None` if it does not authenticate.
 fn decrypt_inbox(wrap_key: &[u8; 32], sealed: &[u8]) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-    let (iv, rest) = sealed.split_at_checked(16)?;
-    let keys = inbox_keys(wrap_key);
-    let (enc, mac) = split_keys(&keys);
-    tacenta_boundary::aead::decrypt(enc, mac, iv.try_into().ok()?, rest, INBOX_AD)
-        .ok()
-        .map(zeroize::Zeroizing::new)
+    decrypt_under(&inbox_keys(wrap_key), INBOX_AD, sealed)
+}
+
+/// The associated data of a v9 state's encrypted part.
+const STATE_AD: &[u8] = b"tacenta sealed state v9";
+
+/// The associated data of an encrypted pending identity.
+const PENDING_AD: &[u8] = b"tacenta pending identity v2";
+
+/// The encryption and MAC keys of a sealed state's contents and of a
+/// pending identity: HKDF-SHA-256 of the secure store's wrapping key under
+/// their own label, independent of the inbox keys and of the authenticator
+/// the same key makes. The two uses are kept apart by their associated data.
+fn state_keys(wrap_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 64]> {
+    zeroize::Zeroizing::new(tacenta_kdf::hkdf_sha256::<64>(
+        &[],
+        wrap_key,
+        b"tacenta sealed state keys v1",
+    ))
 }
 
 /// Read an inbox section, and the delivery record that follows it when
@@ -666,7 +695,7 @@ mod tests {
             b.extend_from_slice(&identity);
             b
         };
-        let mut bad_version = vec![STATE_TAGGED, 0x09, SessionProvider::Legacy.to_byte()];
+        let mut bad_version = vec![STATE_TAGGED, 0x0a, SessionProvider::Legacy.to_byte()];
         bad_version.extend_from_slice(&body);
         assert!(split_state(&bad_version).is_err());
 
@@ -806,6 +835,75 @@ mod tests {
         );
     }
 
+    /// A pending identity holds the private key encrypted: the sealed bytes
+    /// do not contain it, and it opens to the same key. One written before
+    /// encryption (0x40) still opens.
+    #[test]
+    fn a_pending_identity_is_encrypted_and_the_older_form_still_opens() {
+        let store = FixedKeyStore::new([0x5a; 32]);
+        let identity = [0x11_u8; 36];
+        let sealed = seal_pending_identity(&store, "acme/bob", 1, &identity).unwrap();
+        assert!(is_pending_identity(&sealed));
+        assert!(
+            !sealed.windows(8).any(|w| w == &identity[..8]),
+            "the identity is in the clear"
+        );
+        let opened = open_pending_identity(&store, &sealed, "acme/bob", 1).unwrap();
+        assert_eq!(*opened, identity);
+
+        // The form written before this change.
+        let key = store.wrap_key().unwrap();
+        let mut payload = Vec::new();
+        put_lp(&mut payload, b"acme/bob");
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        put_lp(&mut payload, &identity);
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        let mut old = vec![STATE_TAGGED, STATE_PENDING_IDENTITY];
+        old.extend_from_slice(&seal(&key, 0, &payload));
+        assert!(is_pending_identity(&old));
+        let opened = open_pending_identity(&store, &old, "acme/bob", 1).unwrap();
+        assert_eq!(*opened, identity);
+
+        // Under another key it does not open.
+        let other = FixedKeyStore::new([0x5b; 32]);
+        assert!(open_pending_identity(&other, &sealed, "acme/bob", 1).is_err());
+    }
+
+    /// A v8 state, written before the state was encrypted, still opens.
+    #[test]
+    fn a_v8_state_still_opens() {
+        let store = FixedKeyStore::new([0x5a; 32]);
+        let key = store.wrap_key().unwrap();
+        let body = {
+            let mut b = vec![
+                STATE_TAGGED,
+                STATE_VERSION_3,
+                SessionProvider::Legacy.to_byte(),
+            ];
+            put_lp(&mut b, &[0x11; 36]);
+            put_lp(&mut b, &[]);
+            put_lp(&mut b, &[]);
+            b
+        };
+        let mut payload = Vec::new();
+        put_lp(&mut payload, b"acme/bob");
+        payload.extend_from_slice(&1u32.to_be_bytes());
+        payload.extend_from_slice(&body);
+        let inbox = encrypt_inbox(&key, &encode_inbox(&[]));
+        payload.extend_from_slice(&inbox);
+        payload.extend_from_slice(&(inbox.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&3u64.to_be_bytes());
+        payload.extend_from_slice(&5u64.to_be_bytes());
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        let mut v8 = vec![STATE_TAGGED, STATE_VERSION_8];
+        v8.extend_from_slice(&seal(&key, 2, &payload));
+        let opened = open_sealed(&store, &v8).unwrap();
+        assert_eq!(*opened.body, body);
+        assert_eq!(opened.handed, Some((3, 5)));
+        assert_eq!(opened.bound, Some(DeviceAddr::new("acme/bob", 1)));
+        assert_eq!(opened.generation, 2);
+    }
+
     /// The authenticated generation cannot be forged: altering it in the sealed
     /// bytes makes the restore fail closed (the crate-level counterpart of the
     /// end-to-end `a_forged_sealed_generation_is_refused`).
@@ -851,6 +949,7 @@ mod tests {
             registration_policy: None,
             close_tenant_lookup: false,
             max_connections: None,
+            user_signups_per_tenant_hour: None,
         })
         .await
         .unwrap();
@@ -955,7 +1054,7 @@ mod tests {
 
     /// Decision 0161, the retry path. A republish whose deposit the directory
     /// applied but whose answer never arrived is retried: the retry registers
-    /// again, which empties the pool, and deposits again. The directory may
+    /// again and deposits again, which replaces the pool. The directory may
     /// have handed out part of the first deposit in between, so the retry must
     /// offer none of it.
     ///
@@ -999,6 +1098,7 @@ mod tests {
             registration_policy: None,
             close_tenant_lookup: true,
             max_connections: None,
+            user_signups_per_tenant_hour: None,
         })
         .await
         .unwrap();
@@ -1063,7 +1163,7 @@ mod tests {
             ids(&dir.take_bundle(&me).unwrap())
         };
 
-        // The retry: redial, register (which empties the pool), deposit.
+        // The retry: redial, register, deposit (which replaces the pool).
         bob.reconnect().await.unwrap();
         assert!(!bob.republish_pending);
         let mut dir = state.lock().unwrap();
@@ -1090,6 +1190,9 @@ pub enum Error {
     Io(std::io::Error),
     /// The relay refused a send, returning this outcome.
     Relay(RelayRefusal),
+    /// Too many sent messages are still being resent while they wait for
+    /// their receipts; none is dropped to make room (decision 0166).
+    OutboxFull,
     /// The caller's own input was wrong: a device number the protocol cannot
     /// carry, a message over the size limit, a call the client's shape does
     /// not support. Fix the call, not the network.
@@ -1271,6 +1374,7 @@ impl Error {
             Error::Discovery(_) => ErrorKind::Discovery,
             Error::Relay(RelayRefusal::TooLarge) => ErrorKind::InvalidArgument,
             Error::Relay(RelayRefusal::QueueFull) => ErrorKind::RateLimited,
+            Error::OutboxFull => ErrorKind::RateLimited,
             Error::Relay(RelayRefusal::UnknownRecipient) => ErrorKind::NotFound,
             Error::Account(response) => match response {
                 AccountResponse::UnknownTenant => ErrorKind::UnknownTenant,
@@ -1327,6 +1431,10 @@ impl std::fmt::Display for Error {
             Error::Relay(RelayRefusal::QueueFull) => {
                 write!(f, "recipient's queue is full; retry after it drains")
             }
+            Error::OutboxFull => write!(
+                f,
+                "too many sent messages are still waiting for their receipts; retry after some arrive"
+            ),
             Error::Relay(RelayRefusal::UnknownRecipient) => {
                 write!(f, "recipient is not registered")
             }
@@ -1502,6 +1610,106 @@ const STATE_VERSION_7: u8 = 0x07;
 /// body and the counter: `lp(user) || device || v3 body || from || to ||
 /// counter`. Written by every sealed export; v5 and v6 are still read.
 const STATE_VERSION_8: u8 = 0x08;
+
+/// The v9 marker: v8 with everything but the counter **encrypted** as well as
+/// authenticated: the seal is over `iv || aead(lp(user) || device || v3 body
+/// || inbox || len || from || to) || counter`, under [`state_keys`]. A copy
+/// of the file alone then holds no key, no contact and no message: reading
+/// it needs the secure store's wrapping key (the keychain or keystore), as
+/// altering it already did. Written by every sealed export; v5, v6 and v8
+/// are still read.
+const STATE_VERSION_9: u8 = 0x09;
+
+/// The marker of a **pending identity**: a device identity sealed before it
+/// is bound at the server, so a sign-in whose first full save fails can be
+/// retried under the same key, which the server's trust on first use would
+/// otherwise refuse. `STATE_TAGGED, STATE_PENDING_IDENTITY`, then a seal over
+/// `lp(username) || device (u32 BE) || lp(identity) || counter`. It names the
+/// username and device it was made for, like v6, so it is never bound under
+/// another; it holds no sessions or prekeys. Replaced by the full state as
+/// soon as the device is bound. Outside the version sequence on purpose.
+/// Still read; no longer written.
+const STATE_PENDING_IDENTITY: u8 = 0x40;
+
+/// The marker of an **encrypted** pending identity: as
+/// [`STATE_PENDING_IDENTITY`], but the identity's `lp` is encrypted under
+/// [`state_keys`] (`iv || aead(identity)`), so a copy of the file alone does
+/// not hold the private key. Written by every new sign-in.
+const STATE_PENDING_IDENTITY_ENCRYPTED: u8 = 0x41;
+
+/// Whether `state` is a pending identity rather than a full state.
+pub(crate) fn is_pending_identity(state: &[u8]) -> bool {
+    state.starts_with(&[STATE_TAGGED, STATE_PENDING_IDENTITY])
+        || state.starts_with(&[STATE_TAGGED, STATE_PENDING_IDENTITY_ENCRYPTED])
+}
+
+/// Seal `identity`, for `username` on `device`, as a pending identity.
+pub(crate) fn seal_pending_identity(
+    store: &dyn SecureStore,
+    username: &str,
+    device: u32,
+    identity: &[u8],
+) -> Result<Vec<u8>> {
+    let key = zeroize::Zeroizing::new(store.wrap_key().map_err(store_err)?);
+    let counter = store.rollback_counter().map_err(store_err)?;
+    let mut payload = zeroize::Zeroizing::new(Vec::new());
+    put_lp(&mut payload, username.as_bytes());
+    payload.extend_from_slice(&device.to_be_bytes());
+    put_lp(
+        &mut payload,
+        &encrypt_under(&state_keys(&key), PENDING_AD, identity),
+    );
+    payload.extend_from_slice(&counter.to_be_bytes());
+    let mut out = vec![STATE_TAGGED, STATE_PENDING_IDENTITY_ENCRYPTED];
+    out.extend_from_slice(&seal(&key, 0, &payload));
+    Ok(out)
+}
+
+/// Open a pending identity sealed for `username` on `device`. Refused if it
+/// was altered, made for another user or device, or is older than the
+/// store's counter: once the device has sent or received, a pending identity
+/// is stale, and a copy of it put back is caught here.
+pub(crate) fn open_pending_identity(
+    store: &dyn SecureStore,
+    state: &[u8],
+    username: &str,
+    device: u32,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let (encrypted, sealed) = match state {
+        [STATE_TAGGED, STATE_PENDING_IDENTITY, sealed @ ..] => (false, sealed),
+        [STATE_TAGGED, STATE_PENDING_IDENTITY_ENCRYPTED, sealed @ ..] => (true, sealed),
+        _ => return Err(Error::SecureStore("not a pending identity".into())),
+    };
+    let key = zeroize::Zeroizing::new(store.wrap_key().map_err(store_err)?);
+    let opened = unseal(&key, sealed).map_err(|_| {
+        Error::SecureStore("pending identity does not open: altered, or the key is wrong".into())
+    })?;
+    let bad = || Error::SecureStore("pending identity is malformed".into());
+    let (user, rest) = take_lp(&opened.payload).ok_or_else(bad)?;
+    let (dev, rest) = rest.split_at_checked(4).ok_or_else(bad)?;
+    let (identity, rest) = take_lp(rest).ok_or_else(bad)?;
+    let counter: [u8; 8] = rest.try_into().map_err(|_| bad())?;
+    let made_for = DeviceAddr::new(
+        String::from_utf8_lossy(user).into_owned(),
+        u32::from_be_bytes(dev.try_into().expect("4 bytes")),
+    );
+    if made_for.user != username || made_for.device != device {
+        return Err(Error::StateMismatch {
+            state: made_for,
+            client: DeviceAddr::new(username, device),
+        });
+    }
+    if u64::from_be_bytes(counter) < store.rollback_counter().map_err(store_err)? {
+        return Err(Error::SecureStore(
+            "pending identity is older than this device's latest state".into(),
+        ));
+    }
+    if encrypted {
+        decrypt_under(&state_keys(&key), PENDING_AD, identity).ok_or_else(bad)
+    } else {
+        Ok(zeroize::Zeroizing::new(identity.to_vec()))
+    }
+}
 
 /// The parts of an [`export_state`](Client::export_state) blob. `prekeys` is
 /// `None` for a v2 or legacy blob that never carried them; `Some` (possibly
@@ -1750,7 +1958,10 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     let (&version, sealed) = rest
         .split_first()
         .ok_or(Error::Protocol("state blob truncated"))?;
-    if !matches!(version, STATE_VERSION_5 | STATE_VERSION_6 | STATE_VERSION_8) {
+    if !matches!(
+        version,
+        STATE_VERSION_5 | STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9
+    ) {
         return Err(Error::SecureStore("not a sealed state blob".into()));
     }
     let key = zeroize::Zeroizing::new(store.wrap_key().map_err(store_err)?);
@@ -1770,12 +1981,21 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
         .ok_or(Error::SecureStore(
             "sealed state missing its rollback counter".into(),
         ))?;
-    let (mut body, counter_bytes) = opened.payload.split_at(split_at);
+    let (body, counter_bytes) = opened.payload.split_at(split_at);
     let counter = u64::from_be_bytes(counter_bytes.try_into().expect("8 bytes"));
+    // v9 encrypts the rest; once decrypted it reads as v8.
+    let decrypted;
+    let mut body = if version == STATE_VERSION_9 {
+        decrypted = decrypt_under(&state_keys(&key), STATE_AD, body)
+            .ok_or_else(|| Error::SecureStore("sealed state does not decrypt".into()))?;
+        &decrypted[..]
+    } else {
+        body
+    };
     // v8 carries, before the counter and under the same authenticator, the
     // batch handed over but not confirmed, its length, and the relay range of
     // the last batch handed over.
-    let (handed, inbox, delivery) = if version == STATE_VERSION_8 {
+    let (handed, inbox, delivery) = if matches!(version, STATE_VERSION_8 | STATE_VERSION_9) {
         let short = || Error::SecureStore("sealed state missing its handed-over range".into());
         let at = body.len().checked_sub(20).ok_or_else(short)?;
         let (rest, tail) = body.split_at(at);
@@ -1794,8 +2014,8 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     } else {
         (None, Vec::new(), delivery::Delivery::default())
     };
-    // v6 and v8 lead with the address the state was sealed for.
-    let bound = if matches!(version, STATE_VERSION_6 | STATE_VERSION_8) {
+    // v6, v8 and v9 lead with the address the state was sealed for.
+    let bound = if matches!(version, STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9) {
         let truncated = || Error::SecureStore("sealed state missing its address".into());
         let (len, rest) = body.split_at_checked(4).ok_or_else(truncated)?;
         let len = u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize;
@@ -2412,8 +2632,9 @@ impl<P: CryptoProvider> Engine<P> {
         }
 
         // Stock the one-time bundle pool the directory dispenses from
-        // (decision 0074). Registration replaces the pool, so this has to
-        // follow it rather than precede it.
+        // (decision 0074). A deposit replaces the pool, and registering a new
+        // bundle empties it (decision 0165), so this has to follow the
+        // registration rather than precede it.
         //
         // **Not fatal if it fails, and that is a deliberate asymmetry.**
         // Without a pool the directory serves the multi-use bundle to
@@ -2621,21 +2842,23 @@ impl<P: CryptoProvider> Engine<P> {
         // or send (`receive_advance_due`).
         let counter =
             store.rollback_counter().map_err(store_err)? + u64::from(self.receive_advance_due);
-        let mut payload = Vec::new();
-        put_lp(&mut payload, self.me.user.as_bytes());
-        payload.extend_from_slice(&self.me.device.to_be_bytes());
-        payload.extend_from_slice(&self.export_body_v3().await?);
-        // The messages it carries are encrypted, not only authenticated.
+        let mut inner = zeroize::Zeroizing::new(Vec::new());
+        put_lp(&mut inner, self.me.user.as_bytes());
+        inner.extend_from_slice(&self.me.device.to_be_bytes());
+        inner.extend_from_slice(&zeroize::Zeroizing::new(self.export_body_v3().await?));
         let inbox = encrypt_inbox(&key, &zeroize::Zeroizing::new(self.inbox(unconfirmed)));
-        payload.extend_from_slice(&inbox);
-        payload.extend_from_slice(&(inbox.len() as u32).to_be_bytes());
-        payload.extend_from_slice(&self.handed.0.to_be_bytes());
-        payload.extend_from_slice(&self.handed.1.to_be_bytes());
+        inner.extend_from_slice(&inbox);
+        inner.extend_from_slice(&(inbox.len() as u32).to_be_bytes());
+        inner.extend_from_slice(&self.handed.0.to_be_bytes());
+        inner.extend_from_slice(&self.handed.1.to_be_bytes());
+        // All of it is encrypted, not only authenticated; the counter stays
+        // outside the encryption, under the authenticator.
+        let mut payload = encrypt_under(&state_keys(&key), STATE_AD, &inner);
         payload.extend_from_slice(&counter.to_be_bytes());
         let sealed = seal(&key, self.state_generation, &payload);
         let mut out = Vec::with_capacity(2 + sealed.len());
         out.push(STATE_TAGGED);
-        out.push(STATE_VERSION_8);
+        out.push(STATE_VERSION_9);
         out.extend_from_slice(&sealed);
         Ok(out)
     }
@@ -2760,7 +2983,7 @@ impl<P: CryptoProvider> Engine<P> {
         }
         // Until the pool holds a batch from the new store the multi-use bundle
         // is served; a failed deposit keeps this pending, and the retry
-        // registers again (which empties the pool) and deposits again. The
+        // registers again and deposits again (which replaces the pool). The
         // retry offers new keys only (decision 0161): the directory may have
         // applied the failed deposit and handed some of it out.
         let deposited = Self::deposit_prekeys(&mut self.party, &mut self.directory, &self.me).await;
@@ -3083,7 +3306,7 @@ impl<P: CryptoProvider> Engine<P> {
     /// polls, and after a restore. A network failure after it is kept
     /// returns `Ok`, since it will be resent; do not send it again.
     /// [`unconfirmed_sends`](Client::unconfirmed_sends) counts what waits.
-    pub async fn send(&mut self, to: &DeviceAddr, message: &[u8]) -> Result<()> {
+    pub async fn send(&mut self, to: &DeviceAddr, message: &[u8]) -> Result<String> {
         let sink = self.state_sink.clone();
         let sent = self
             .send_inner(
@@ -3096,7 +3319,7 @@ impl<P: CryptoProvider> Engine<P> {
             )
             .await;
         self.wake_receive();
-        sent
+        sent.map(|id| id.map(|id| id_hex(&id)).unwrap_or_default())
     }
 
     /// [`send`](Client::send), saving through `save` where a sink is called
@@ -3108,14 +3331,14 @@ impl<P: CryptoProvider> Engine<P> {
         to: &DeviceAddr,
         message: &[u8],
         save: F,
-    ) -> Result<()>
+    ) -> Result<String>
     where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let sent = self.send_inner(to, message, true, Some(save)).await;
         self.wake_receive();
-        sent
+        sent.map(|id| id.map(|id| id_hex(&id)).unwrap_or_default())
     }
 
     /// Ping [`mail`](Client::mail) after an app's send. A receive already
@@ -3136,7 +3359,7 @@ impl<P: CryptoProvider> Engine<P> {
         message: &[u8],
         frame: bool,
         save: Option<F>,
-    ) -> Result<()>
+    ) -> Result<Option<delivery::MsgId>>
     where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -3147,6 +3370,12 @@ impl<P: CryptoProvider> Engine<P> {
             return Err(Error::InvalidArgument(
                 "message exceeds the relay's per-message size limit",
             ));
+        }
+        // Backpressure (decision 0166): a message still being resent is
+        // never dropped to make room, so a full outbox refuses the send here,
+        // before anything advances.
+        if frame && !self.delivery.has_room(to) {
+            return Err(Error::OutboxFull);
         }
         self.ensure_signed_in()?;
         let _ = self.republish().await;
@@ -3198,14 +3427,15 @@ impl<P: CryptoProvider> Engine<P> {
         // A receive's advance still owed is recorded first, so the state saved
         // after that receive is older than this send too.
         self.settle_receive_advance();
-        self.commit_ratchet_advance()?;
         // The app's save, when it gave a sink: the state past this message is
         // durable before the message can be seen (decision 0153). A failure
-        // sends nothing.
-        if let Some(save) = save {
-            let state = self.state_for_sink().await?;
-            save(state).await?;
-            self.saved();
+        // sends nothing, now or later: the message leaves the outbox too, so
+        // no resend delivers a message whose send was reported as failed.
+        if let Err(e) = self.make_send_durable(save).await {
+            if let Some(id) = &frame_id {
+                self.delivery.forget(to, id);
+            }
+            return Err(e);
         }
         let request = encode_request(&Request::Send {
             to: to.clone(),
@@ -3224,7 +3454,7 @@ impl<P: CryptoProvider> Engine<P> {
         let resp = match sent {
             Ok(resp) => resp,
             // Kept in the outbox, and resent until the peer confirms it.
-            Err(Error::Io(_)) if frame_id.is_some() => return Ok(()),
+            Err(Error::Io(_)) if frame_id.is_some() => return Ok(frame_id),
             Err(e) => return Err(e),
         };
         let answer = decode_response(&resp);
@@ -3235,7 +3465,7 @@ impl<P: CryptoProvider> Engine<P> {
             self.delivery.forget(to, id);
         }
         match answer {
-            Some(Response::Ok) => Ok(()),
+            Some(Response::Ok) => Ok(frame_id),
             // Permanent: the message is over the relay's per-message size limit
             // Distinct from backpressure so a caller does not retry it.
             Some(Response::TooLarge) => Err(Error::Relay(RelayRefusal::TooLarge)),
@@ -3244,6 +3474,22 @@ impl<P: CryptoProvider> Engine<P> {
             Some(Response::UnknownRecipient) => Err(Error::Relay(RelayRefusal::UnknownRecipient)),
             _ => Err(Error::Protocol("send was not accepted")),
         }
+    }
+
+    /// Record a send's ratchet advance in secure storage, then save through
+    /// `save` if given. Either failing fails the send.
+    async fn make_send_durable<F, Fut>(&mut self, save: Option<F>) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.commit_ratchet_advance()?;
+        if let Some(save) = save {
+            let state = self.state_for_sink().await?;
+            save(state).await?;
+            self.saved();
+        }
+        Ok(())
     }
 
     /// Wait for the next non-empty batch of mail, decrypting every pending
@@ -3325,6 +3571,15 @@ impl<P: CryptoProvider> Engine<P> {
     #[doc(hidden)]
     pub fn confirm_handed(&mut self) {
         self.unconfirmed.clear();
+        self.release_notices();
+    }
+
+    /// The delivered notices last handed over are had: drop them from the
+    /// saved state, which is then owed a save (decision 0166).
+    fn release_notices(&mut self) {
+        if self.delivery.release_notices() {
+            self.save_due = true;
+        }
     }
 
     /// A head with an asynchronous sink has saved the state.
@@ -3338,7 +3593,15 @@ impl<P: CryptoProvider> Engine<P> {
     /// (decision 0153); only a save made after the caller asked again
     /// settles it.
     fn saved(&mut self) {
-        self.save_due = !self.unconfirmed.is_empty();
+        self.save_due = !self.unconfirmed.is_empty() || self.delivery.has_handed_notices();
+    }
+
+    /// Whether a send to `to` would be kept, or refused with
+    /// [`Error::OutboxFull`] (decision 0166). For a head that commits
+    /// anything before it sends, so a refusal commits nothing.
+    #[doc(hidden)]
+    pub fn has_room_for(&self, to: &DeviceAddr) -> bool {
+        self.delivery.has_room(to)
     }
 
     /// Take the reports of messages that arrived and could not be decrypted
@@ -3349,6 +3612,26 @@ impl<P: CryptoProvider> Engine<P> {
     /// process ends are not given again.
     pub fn undecryptable(&mut self) -> Vec<Undecryptable> {
         std::mem::take(&mut self.undecryptable)
+    }
+
+    /// Keep at most `max` sent messages waiting, for a test of the outbox's
+    /// backpressure (decision 0166) without sending thousands. Not saved.
+    #[doc(hidden)]
+    pub fn limit_outbox(&mut self, max: usize) {
+        self.delivery.cap = Some(max);
+    }
+
+    /// The sent messages whose receipts arrived since the last call, as the
+    /// recipient and the id [`send`](Client::send) returned, oldest first
+    /// (decision 0166). Each is given once, and again after a restore of a
+    /// state saved before the next poll, so an app that marks a message
+    /// delivered by id does so idempotently.
+    pub fn delivered(&mut self) -> Vec<(DeviceAddr, String)> {
+        self.delivery
+            .take_notices()
+            .into_iter()
+            .map(|(to, id)| (to, id_hex(&id)))
+            .collect()
     }
 
     /// The signal that says mail may be waiting: pinged on every push from
@@ -3412,8 +3695,10 @@ impl<P: CryptoProvider> Engine<P> {
         let _ = self.republish().await;
         // The batch handed over last is stored (the caller asked again): it
         // leaves the saved inbox, and the state past it is saved before the
-        // poll acknowledges it (decision 0153).
+        // poll acknowledges it (decision 0153). So do the delivered notices
+        // handed over with it (decision 0166).
         self.unconfirmed.clear();
+        self.release_notices();
         if self.save_due
             && let Some(sink) = self.state_sink.clone()
         {
@@ -3468,6 +3753,7 @@ impl<P: CryptoProvider> Engine<P> {
         // again.
         self.settle_receive_advance();
         self.unconfirmed.clear();
+        self.release_notices();
         if let Some(up_to) = self.ack_due {
             let ack = encode_request(&Request::Ack {
                 device: self.me.clone(),
@@ -3590,7 +3876,9 @@ impl<P: CryptoProvider> Engine<P> {
                 }
                 delivery::Frame::Receipt(ids) => {
                     self.delivery.saw(cid, None);
-                    self.delivery.confirm(from_peer, &ids);
+                    if self.delivery.confirm(from_peer, &ids) {
+                        self.save_due = true;
+                    }
                 }
                 // A type this client does not know: never shown as text.
                 delivery::Frame::Unknown => {
@@ -3664,7 +3952,7 @@ impl<P: CryptoProvider> Engine<P> {
             .cloned()
             .collect();
         let mut out = encode_inbox(&held);
-        self.delivery.encode(&mut out);
+        self.delivery.encode(&mut out, unconfirmed);
         out
     }
 
@@ -3808,6 +4096,30 @@ impl<P: CryptoProvider> Engine<P> {
         }
     }
 
+    /// Change a user's password (decision 0169). A wrong `current` is
+    /// refused as sign-in refuses it (`SignInRefused`, or `RateLimited` after
+    /// too many), a weak `new` as signup does (`WeakPassword`).
+    pub(crate) async fn change_password_trusting(
+        accounts: SocketAddr,
+        dialer: &Dialer,
+        api_key: &str,
+        username: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<()> {
+        let mut conn = dialer.accounts(accounts).await?;
+        match conn
+            .change_password(api_key, username, current, new)
+            .await?
+        {
+            AccountResponse::PasswordChanged => Ok(()),
+            AccountResponse::TenantCreated { .. } | AccountResponse::SignedIn { .. } => {
+                Err(Error::Protocol("unexpected account response"))
+            }
+            other => Err(Error::Account(other)),
+        }
+    }
+
     /// Sign in and provision a fresh device identity, returning a client that
     /// sends and receives under the account's handle (e.g. `acme/alice`).
     ///
@@ -3835,6 +4147,25 @@ impl<P: CryptoProvider> Engine<P> {
     pub(crate) async fn sign_in_trusting(config: &AccountConfig, dialer: &Dialer) -> Result<Self> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let party = P::generate(&config.identifier, config.device, &mut rng).map_err(crypto)?;
+        Self::sign_in_with_party(config, party, dialer).await
+    }
+
+    /// A new device identity for `identifier` on `device`, exported, not yet
+    /// bound anywhere.
+    pub(crate) fn fresh_identity(identifier: &str, device: u8) -> Result<Vec<u8>> {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let party = P::generate(identifier, device, &mut rng).map_err(crypto)?;
+        Ok(party.export_identity())
+    }
+
+    /// [`sign_in_with_identity`](Client::sign_in_with_identity) over `dialer`.
+    pub(crate) async fn sign_in_with_identity_trusting(
+        config: &AccountConfig,
+        dialer: &Dialer,
+        identity: &[u8],
+    ) -> Result<Self> {
+        let party =
+            P::from_identity(&config.identifier, config.device, identity).map_err(crypto)?;
         Self::sign_in_with_party(config, party, dialer).await
     }
 
@@ -4030,7 +4361,14 @@ impl<P: CryptoProvider> Engine<P> {
     ) -> Result<Self> {
         let token = Self::account_token(config, dialer).await?;
         let me = Self::provision(config, &mut party, dialer, &token).await?;
-        let directory = dialer.directory(config.directory).await?;
+        let mut directory = dialer.directory(config.directory).await?;
+        // Stock the one-time pool at enrollment, as `connect` does, so the
+        // first contacts get one-time keys. Best-effort, for the reason given
+        // there. Not on a sign-in from saved state: each deposit keeps only
+        // the newest `RETIRED_KEPT` keys already offered, so depositing at
+        // every launch would drop a key whose first message is still queued
+        // after two launches (decision 0161).
+        let _ = Self::deposit_prekeys(&mut party, &mut directory, &me).await;
         Self::account_client(config, party, dialer, directory, me).await
     }
 

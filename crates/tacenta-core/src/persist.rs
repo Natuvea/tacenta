@@ -953,7 +953,8 @@ pub struct Unsealed {
 /// The payload is authenticated, not encrypted. At-rest confidentiality is a
 /// separate boundary, stated in open-tacenta's `key-deletion.md` as the
 /// caller's job, and widening it here would be a decision rather than an
-/// implementation detail.
+/// implementation detail. The client is that caller: it encrypts what it
+/// seals (decision 0167).
 pub fn seal(key: &[u8; 32], generation: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(SEAL_OVERHEAD + payload.len());
     out.push(SEAL_VERSION);

@@ -267,6 +267,7 @@ mod tests {
             vec![b"p1".to_vec(), b"p2".to_vec(), b"p3".to_vec()],
         );
         assert_eq!(live.take_bundle(&addr("a")), Some(b"p1".to_vec()));
+        live.register(&addr("a"), b"ida".to_vec(), b"ba".to_vec()); // same bundle: pool kept
         live.set_recovery(&addr("b"), b"rec".to_vec());
         live.witness(&addr("a"), 7);
         live.witness(&addr("a"), 3); // rolled back: no change
@@ -276,7 +277,7 @@ mod tests {
         live.take_bundle(&addr("b")); // empty pool: no change
 
         let changes = sink.0.lock().unwrap().clone();
-        assert_eq!(changes.len(), 8, "{changes:?}");
+        assert_eq!(changes.len(), 9, "{changes:?}");
         let mut replayed = Directory::new();
         for c in changes {
             let c = Change::decode(&c.encode()).expect("round trip");

@@ -6,6 +6,48 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
+## v1.15.0 (2026-12-14)
+
+- `tacenta-client`: a send whose save failed is no longer delivered later; a
+  first sign-in whose save failed can be retried on the same device; a
+  replaced Swift or Kotlin message stream no longer loses a message
+  (decision 0164).
+- `tacenta-accounts`: sign-in is throttled on the PostgreSQL store, as on the
+  built-in one.
+- `tacenta-server`: a tenant creates at most 200 users an hour; past that a
+  signup is refused as rate limited until the hour has passed.
+  `TACENTA_USER_SIGNUPS_PER_TENANT_HOUR` sets another cap (decision 0168).
+- Every head: `Client.changePassword(current, new)` (`change_password` in
+  Rust) changes a signed-in user's password. It needs the current one, and
+  every other session ends (decision 0169).
+- `tacenta-client`: an account's first sign-in stocks the one-time key pool,
+  as `connect` does (decision 0161, amended).
+- `tacenta-directory`: registering the same bundle again keeps the one-time
+  key pool, so first contacts after a relaunch get one-time keys; a deposit
+  replaces the pool instead of adding to it (decision 0165). Server only.
+- Every head: the sealed state is encrypted as well as authenticated, keys
+  included, under the store's key (decision 0167). Nothing changes for apps;
+  older states are read and replaced at the next save. A client from before
+  this release refuses to sign in with a state saved by this one.
+- Every head: `send` returns the message's id, and a new item,
+  `Delivered { to, id }` (`{ kind: "delivered", to, id }` in TypeScript),
+  says when the recipient's device has it. A full outbox refuses a send with
+  `RateLimited` instead of dropping a message still being resent (decision
+  0166). Apps that match every item kind need one more case. A saved state
+  with notices not yet released does not read in older clients.
+- `tacenta init` keeps the API key in an owner-only, git-ignored file, not in
+  source.
+- TypeScript: the declarations typecheck in a Node-only project.
+- `tacenta init`: the Rust app's README copies the repository's `Cargo.lock`
+  before the first build, so the app builds with the versions the repository
+  is tested with.
+- **Deploy order:** the server first. The PostgreSQL store adds an index on
+  users (migration 0005), applied at start. The directory's snapshot and
+  journal formats are unchanged, and older clients keep working against the
+  new server. A client from this release needs this server for
+  `changePassword`; a saved state written by it does not read in older
+  clients, so an app cannot roll back to an older SDK and keep its state.
+
 ## v1.14.0 (2026-12-13)
 
 - `tacenta-client`: a device replaces its last-resort prekey while at least 256

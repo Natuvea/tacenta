@@ -14,7 +14,7 @@
 use crate::SignupError;
 
 /// A client's request to the account service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AccountRequest {
     /// Create a new tenant with a unique username, email, and password.
     SignUpTenant {
@@ -36,6 +36,52 @@ pub enum AccountRequest {
         identifier: String,
         password: String,
     },
+    /// Change a user's password (decision 0169): `password` is the current
+    /// one, checked as at sign-in and under the same throttle.
+    ChangePassword {
+        api_key: String,
+        identifier: String,
+        password: String,
+        new_password: String,
+    },
+}
+
+/// Redacts the passwords and the API key, as [`AccountResponse`]'s debug
+/// form redacts its secrets: a request in a log line or an error string
+/// must not carry them.
+impl std::fmt::Debug for AccountRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const HIDDEN: &str = "<redacted>";
+        match self {
+            AccountRequest::SignUpTenant {
+                username, email, ..
+            } => f
+                .debug_struct("SignUpTenant")
+                .field("username", username)
+                .field("email", email)
+                .field("password", &HIDDEN)
+                .finish(),
+            AccountRequest::SignUpUser { username, .. } => f
+                .debug_struct("SignUpUser")
+                .field("api_key", &HIDDEN)
+                .field("username", username)
+                .field("password", &HIDDEN)
+                .finish(),
+            AccountRequest::SignIn { identifier, .. } => f
+                .debug_struct("SignIn")
+                .field("api_key", &HIDDEN)
+                .field("identifier", identifier)
+                .field("password", &HIDDEN)
+                .finish(),
+            AccountRequest::ChangePassword { identifier, .. } => f
+                .debug_struct("ChangePassword")
+                .field("api_key", &HIDDEN)
+                .field("identifier", identifier)
+                .field("password", &HIDDEN)
+                .field("new_password", &HIDDEN)
+                .finish(),
+        }
+    }
 }
 
 /// The account service's response.
@@ -62,6 +108,8 @@ pub enum AccountResponse {
     /// check was refused without running. Not an existence oracle: the
     /// counter keys unknown identifiers too (see `ratelimit`). Back off.
     RateLimited,
+    /// The password was changed, and every session the user held ended.
+    PasswordChanged,
 }
 
 /// Redacts the API key and the session token: a reply in a log line or an
@@ -91,6 +139,7 @@ impl std::fmt::Debug for AccountResponse {
             AccountResponse::UnknownTenant => f.write_str("UnknownTenant"),
             AccountResponse::ServerError => f.write_str("ServerError"),
             AccountResponse::RateLimited => f.write_str("RateLimited"),
+            AccountResponse::PasswordChanged => f.write_str("PasswordChanged"),
         }
     }
 }
@@ -108,8 +157,9 @@ pub enum SignupReason {
 }
 
 impl SignupError {
-    /// The wire reason for this error, or `None` for `UnknownTenant` (which
-    /// the protocol surfaces as [`AccountResponse::UnknownTenant`]).
+    /// The wire reason for this error, or `None` for `UnknownTenant` and
+    /// `RateLimited` (which the protocol surfaces as
+    /// [`AccountResponse::UnknownTenant`] and [`AccountResponse::RateLimited`]).
     pub fn reason(&self) -> Option<SignupReason> {
         match self {
             SignupError::UsernameTaken => Some(SignupReason::UsernameTaken),
@@ -117,7 +167,7 @@ impl SignupError {
             SignupError::InvalidUsername => Some(SignupReason::InvalidUsername),
             SignupError::InvalidEmail => Some(SignupReason::InvalidEmail),
             SignupError::WeakPassword => Some(SignupReason::WeakPassword),
-            SignupError::UnknownTenant => None,
+            SignupError::UnknownTenant | SignupError::RateLimited => None,
         }
     }
 }
@@ -151,7 +201,8 @@ pub(crate) fn take_str(bytes: &[u8]) -> Option<(String, &[u8])> {
     Some((String::from_utf8(s.to_vec()).ok()?, rest))
 }
 
-/// Encode a request. Tags: 1 = SignUpTenant, 2 = SignUpUser, 3 = SignIn.
+/// Encode a request. Tags: 1 = SignUpTenant, 2 = SignUpUser, 3 = SignIn,
+/// 4 = ChangePassword.
 pub fn encode_account_request(request: &AccountRequest) -> Vec<u8> {
     let mut out = Vec::new();
     match request {
@@ -184,6 +235,18 @@ pub fn encode_account_request(request: &AccountRequest) -> Vec<u8> {
             put_str(&mut out, api_key);
             put_str(&mut out, identifier);
             put_str(&mut out, password);
+        }
+        AccountRequest::ChangePassword {
+            api_key,
+            identifier,
+            password,
+            new_password,
+        } => {
+            out.push(4);
+            put_str(&mut out, api_key);
+            put_str(&mut out, identifier);
+            put_str(&mut out, password);
+            put_str(&mut out, new_password);
         }
     }
     out
@@ -223,13 +286,25 @@ pub fn decode_account_request(bytes: &[u8]) -> Option<AccountRequest> {
                 password,
             })
         }
+        4 => {
+            let (api_key, rest) = take_str(rest)?;
+            let (identifier, rest) = take_str(rest)?;
+            let (password, rest) = take_str(rest)?;
+            let (new_password, rest) = take_str(rest)?;
+            rest.is_empty().then_some(AccountRequest::ChangePassword {
+                api_key,
+                identifier,
+                password,
+                new_password,
+            })
+        }
         _ => None,
     }
 }
 
 /// Encode a response. Tags: 1 = TenantCreated, 2 = UserCreated, 3 = SignedIn,
 /// 4 = SignupRefused, 5 = SignInRefused, 6 = UnknownTenant, 7 = ServerError,
-/// 8 = RateLimited.
+/// 8 = RateLimited, 9 = PasswordChanged.
 pub fn encode_account_response(response: &AccountResponse) -> Vec<u8> {
     let mut out = Vec::new();
     match response {
@@ -255,6 +330,7 @@ pub fn encode_account_response(response: &AccountResponse) -> Vec<u8> {
         AccountResponse::UnknownTenant => out.push(6),
         AccountResponse::ServerError => out.push(7),
         AccountResponse::RateLimited => out.push(8),
+        AccountResponse::PasswordChanged => out.push(9),
     }
     out
 }
@@ -291,6 +367,7 @@ pub fn decode_account_response(bytes: &[u8]) -> Option<AccountResponse> {
         6 => rest.is_empty().then_some(AccountResponse::UnknownTenant),
         7 => rest.is_empty().then_some(AccountResponse::ServerError),
         8 => rest.is_empty().then_some(AccountResponse::RateLimited),
+        9 => rest.is_empty().then_some(AccountResponse::PasswordChanged),
         _ => None,
     }
 }
@@ -351,6 +428,45 @@ mod tests {
             identifier: "alice".into(),
             password: "hunter2!!".into(),
         });
+        request_round_trips(AccountRequest::ChangePassword {
+            api_key: "tct_abc".into(),
+            identifier: "alice".into(),
+            password: "hunter2!!".into(),
+            new_password: "a new and longer one".into(),
+        });
+    }
+
+    #[test]
+    fn a_request_never_shows_its_secrets() {
+        let secrets = ["tct_secretkey", "pw-one-secret", "pw-two-secret"];
+        for request in [
+            AccountRequest::SignUpTenant {
+                username: "acme".into(),
+                email: "a@acme.example".into(),
+                password: secrets[1].into(),
+            },
+            AccountRequest::SignUpUser {
+                api_key: secrets[0].into(),
+                username: "alice".into(),
+                password: secrets[1].into(),
+            },
+            AccountRequest::SignIn {
+                api_key: secrets[0].into(),
+                identifier: "alice".into(),
+                password: secrets[1].into(),
+            },
+            AccountRequest::ChangePassword {
+                api_key: secrets[0].into(),
+                identifier: "alice".into(),
+                password: secrets[1].into(),
+                new_password: secrets[2].into(),
+            },
+        ] {
+            let shown = format!("{request:?} {request:#?}");
+            for secret in secrets {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        }
     }
 
     #[test]
@@ -373,6 +489,7 @@ mod tests {
         response_round_trips(AccountResponse::UnknownTenant);
         response_round_trips(AccountResponse::ServerError);
         response_round_trips(AccountResponse::RateLimited);
+        response_round_trips(AccountResponse::PasswordChanged);
     }
 
     #[test]

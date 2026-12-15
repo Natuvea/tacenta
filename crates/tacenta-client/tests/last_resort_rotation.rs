@@ -47,6 +47,7 @@ async fn start() -> Running {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();
@@ -319,4 +320,92 @@ async fn a_lookup_flood_is_rate_limited() {
             "{target}"
         );
     }
+}
+
+/// A device signed in through an account starts with a stocked one-time pool,
+/// as one from `connect` does, so its first contacts get one-time keys.
+#[tokio::test]
+async fn an_account_sign_in_stocks_the_one_time_pool() {
+    use tacenta_client::{Endpoints, Tenant, TenantHandle};
+    let s = start().await;
+    let k = s.tenant(&["alice"]).await;
+    let t = Tenant::from_handle(TenantHandle::from_endpoints(
+        &k,
+        Endpoints {
+            directory: s.directory,
+            relay: s.relay,
+            accounts: s.accounts,
+            provisioning: s.provisioning,
+        },
+        None,
+    ));
+    let a = t.sign_in("alice", "hunter2!!", None).await.unwrap();
+    let depth = s.state.lock().unwrap().pool_depth(a.address());
+    assert!(
+        depth > 0,
+        "freshly provisioned account has {depth} one-time bundles"
+    );
+}
+
+/// Decision 0165: a sign-in from the saved state registers the same bundle
+/// again, and the directory keeps the pool the first sign-in stocked, less
+/// what it handed out. Before 0165 every such sign-in emptied it, so first
+/// contacts after any relaunch got the last-resort key.
+#[tokio::test]
+async fn a_sign_in_from_saved_state_keeps_the_one_time_pool() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tacenta_client::{
+        Endpoints, FileStateSink, KeepState, SecureStore, SecureStoreError, Tenant, TenantHandle,
+    };
+    struct Store(AtomicU64);
+    impl SecureStore for Store {
+        fn wrap_key(&self) -> Result<[u8; 32], SecureStoreError> {
+            Ok([0x5a; 32])
+        }
+        fn rollback_counter(&self) -> Result<u64, SecureStoreError> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+        fn bump_rollback_counter(&self) -> Result<u64, SecureStoreError> {
+            Ok(self.0.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+    }
+    let s = start().await;
+    let k = s.tenant(&["alice"]).await;
+    let t = Tenant::from_handle(TenantHandle::from_endpoints(
+        &k,
+        Endpoints {
+            directory: s.directory,
+            relay: s.relay,
+            accounts: s.accounts,
+            provisioning: s.provisioning,
+        },
+        None,
+    ));
+    let dir = std::env::temp_dir().join(format!("tacenta-pool-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store: Arc<Store> = Arc::new(Store(AtomicU64::new(0)));
+    let keep = || {
+        Some(KeepState {
+            sink: Arc::new(FileStateSink::new(dir.join("alice.state"))),
+            store: store.clone(),
+        })
+    };
+
+    let a = t.sign_in("alice", "hunter2!!", keep()).await.unwrap();
+    let me = a.address().clone();
+    let stocked = s.state.lock().unwrap().pool_depth(&me);
+    assert!(stocked > 1, "enrollment stocked {stocked}");
+    assert!(s.state.lock().unwrap().take_bundle(&me).is_some());
+    a.shutdown().await;
+
+    let again = t.sign_in("alice", "hunter2!!", keep()).await.unwrap();
+    assert_eq!(again.address(), &me);
+    assert_eq!(
+        s.state.lock().unwrap().pool_depth(&me),
+        stocked - 1,
+        "the pool survives a sign-in from saved state"
+    );
+    again.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

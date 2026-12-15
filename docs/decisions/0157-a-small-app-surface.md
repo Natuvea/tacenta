@@ -38,7 +38,9 @@ every app.
    - `messages()` yields each message (`from`, `content`, a stable `id`)
      and, in arrival order, a notice that a message from someone could not
      be read; and, before anything else, a notice that signing in discarded
-     this device's sessions (`sessionsReset`, point 4).
+     this device's sessions (`sessionsReset`, point 4). Since 0166, `send`
+     returns the message's id, and the stream also gives a notice when a
+     sent message reaches the recipient's device (`delivered`).
    Everything else is internal: hidden from the Rust documentation, absent
    from the bindings, or (`awaitingReceipt`) built only with the `harness`
    feature, which no release enables.
@@ -53,14 +55,18 @@ every app.
    - Either way the state is saved at once, before `signIn` returns.
    - A sink that cannot be read stops the sign-in and saves nothing, so an
      unreadable state is never overwritten by a new identity.
+   - Amended by 0164: a new device's identity is saved first, as a pending
+     identity, before it is bound, so a sign-in whose first full save fails
+     can be retried under the same key.
 4. **Recovery happens inside, and the app is told.** An older copy of the
    state put back is caught by the store's counter or by the directory
    (0078). The client keeps the identity, drops the sessions, and saves at
    once. The stream then gives `sessionsReset` before anything else, and
    what the client can no longer read arrives as the unreadable notice. The
-   directory's verdict alone is enough to discard the sessions, and a
-   server could give it falsely; the app cannot tell the two apart, so the
-   reset is always surfaced and never only logged. A directory that refuses
+   reset is always surfaced and never only logged. (Amended by 0163: this
+   record first said the directory's verdict alone discarded the sessions,
+   so a server could cause a reset. The directory must now show a record
+   this device signed, which the server cannot forge.) A directory that refuses
    the state as rolled back after sign-in makes the client sign in again
    with the credentials it was given, and a reset that sign-in makes is
    surfaced the same way; that path has no test of its own yet (below).

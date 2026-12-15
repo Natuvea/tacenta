@@ -209,8 +209,8 @@ func str(_ cmd: [String: Any], _ name: String) throws -> String {
         let found = try await client(cmd).find(username: try str(cmd, "user"))
         return ["address": found.map(show) ?? NSNull()]
     case "send":
-        try await client(cmd).send(to: try parse(try str(cmd, "to")), content: try contentIn(cmd))
-        return [:]
+        let sent = try await client(cmd).send(to: try parse(try str(cmd, "to")), content: try contentIn(cmd))
+        return ["sent": sent]
     case "next":
         let id = try str(cmd, "id")
         _ = try client(cmd)
@@ -232,6 +232,8 @@ func str(_ cmd: [String: Any], _ name: String) throws -> String {
                              "content": contentOut(content), "text": text]]
         case let .unreadable(from):
             return ["item": ["kind": "unreadable", "from": show(from)]]
+        case let .delivered(to, sentId):
+            return ["item": ["kind": "delivered", "to": show(to), "id": sentId]]
         case .sessionsReset:
             return ["item": ["kind": "sessionsReset"]]
         }

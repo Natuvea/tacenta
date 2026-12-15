@@ -9,7 +9,8 @@
 use std::sync::Mutex;
 
 use crate::{
-    Accounts, ApiKey, ApiKeyInfo, AuthError, SessionToken, SignupError, Tenant, TenantId, User,
+    Accounts, ApiKey, ApiKeyInfo, AuthError, PasswordChangeError, SessionToken, SignupError,
+    Tenant, TenantId, User,
 };
 
 /// What can go wrong at the store: a domain refusal (the same the in-memory
@@ -92,6 +93,18 @@ impl AccountStore {
         }
     }
 
+    /// Set the cap on users one tenant may create in an hour (decision 0168).
+    pub fn set_user_signups_per_hour(&self, cap: u32) {
+        match self {
+            AccountStore::Memory(m) => m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .set_user_signups_per_hour(cap),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s.set_user_signups_per_hour(cap),
+        }
+    }
+
     /// Sign up a user within a tenant.
     pub async fn sign_up_user(
         &self,
@@ -129,6 +142,34 @@ impl AccountStore {
             #[cfg(feature = "postgres")]
             AccountStore::Postgres(s) => s
                 .sign_in(tenant, identifier, password)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Change a user's password (decision 0169). A wrong current password is
+    /// `Auth`, as at sign-in; a weak new one is `Signup(WeakPassword)`.
+    pub async fn change_password(
+        &self,
+        tenant: &TenantId,
+        identifier: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .change_password(tenant, identifier, current, new)
+                .map_err(|e| match e {
+                    PasswordChangeError::Auth(a) => StoreError::Auth(a),
+                    PasswordChangeError::WeakPassword => {
+                        StoreError::Signup(SignupError::WeakPassword)
+                    }
+                }),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .change_password(tenant, identifier, current, new)
                 .await
                 .map_err(StoreError::from),
         }

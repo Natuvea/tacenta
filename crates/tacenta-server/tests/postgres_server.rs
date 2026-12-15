@@ -43,6 +43,7 @@ async fn the_server_runs_accounts_on_postgres() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();

@@ -17,7 +17,7 @@
 //! in-memory today; it is the natural first consumer of the durable store
 //! (decision record 0030).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use argon2::Argon2;
@@ -154,6 +154,10 @@ pub enum SignupError {
     WeakPassword,
     /// A user signup named a tenant that does not exist.
     UnknownTenant,
+    /// The tenant has created as many users in the last hour as it may
+    /// (decision 0168); a later attempt can succeed. Only user signups are
+    /// counted, and only those that created an account.
+    RateLimited,
 }
 
 /// Why an authentication attempt failed. Deliberately coarse: it does not
@@ -169,6 +173,16 @@ pub enum AuthError {
     /// check was refused without running. Throttles online password guessing.
     /// Keyed so it is not an account-existence oracle (see `ratelimit`).
     RateLimited,
+}
+
+/// Why a password change was refused (decision 0169).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordChangeError {
+    /// The current password was wrong, the tenant unknown, or the account
+    /// throttled: the same coarse answer, and the same throttle, as sign-in.
+    Auth(AuthError),
+    /// The new password is too short (or implausibly long), as at signup.
+    WeakPassword,
 }
 
 struct TenantRecord {
@@ -206,7 +220,23 @@ pub struct Accounts {
     sessions: HashMap<[u8; 32], (TenantId, String, u64)>,
     // Failed-sign-in throttle, keyed by (tenant, identifier).
     limiter: ratelimit::RateLimiter,
+    // When each tenant created its users in the last hour (decision 0168),
+    // oldest first. In memory only: a restart clears it, as it does the
+    // sign-in throttle. At most the cap per tenant.
+    user_signups: HashMap<TenantId, VecDeque<u64>>,
+    // The operator's cap on user signups per tenant per hour; `None` is
+    // [`USER_SIGNUPS_PER_TENANT_HOUR`].
+    user_signup_cap: Option<u32>,
 }
+
+/// The users one tenant may create in an hour unless the operator sets
+/// another cap (decision 0168). An app's API key is in every copy of the app,
+/// so anyone can sign users up under it; this bounds how many accounts that
+/// makes. Two hundred an hour is a class or a team at once, not a script.
+pub const USER_SIGNUPS_PER_TENANT_HOUR: u32 = 200;
+
+/// The window the user-signup cap counts over, in seconds.
+const USER_SIGNUP_WINDOW_SECS: u64 = 60 * 60;
 
 impl Accounts {
     /// An empty store.
@@ -365,8 +395,24 @@ impl Accounts {
     /// Sign up a new user within a tenant. The username is unique within that
     /// tenant only and is the user's messaging handle. Users have no email —
     /// only tenants do.
+    ///
+    /// A tenant that has created its hourly allowance of users is refused
+    /// with [`SignupError::RateLimited`] (decision 0168), before the password
+    /// is hashed.
     pub fn sign_up_user(
         &mut self,
+        tenant: &TenantId,
+        username: &str,
+        password: &str,
+    ) -> Result<User, SignupError> {
+        self.sign_up_user_at(current_unix(), tenant, username, password)
+    }
+
+    /// [`sign_up_user`](Accounts::sign_up_user) with an explicit clock (`now`,
+    /// unix seconds), so the hourly cap is testable.
+    pub fn sign_up_user_at(
+        &mut self,
+        now: u64,
         tenant: &TenantId,
         username: &str,
         password: &str,
@@ -376,9 +422,23 @@ impl Accounts {
         }
         let username = normalize_username(username)?;
         validate_password(password)?;
+        // The cap before the name, as the PostgreSQL store checks them, so
+        // both stores refuse the same request the same way.
+        let cap = self.user_signup_cap.unwrap_or(USER_SIGNUPS_PER_TENANT_HOUR) as usize;
+        let recent = self.user_signups.entry(tenant.clone()).or_default();
+        while recent
+            .front()
+            .is_some_and(|&t| t.saturating_add(USER_SIGNUP_WINDOW_SECS) <= now)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= cap {
+            return Err(SignupError::RateLimited);
+        }
         if self.users.contains_key(&(tenant.clone(), username.clone())) {
             return Err(SignupError::UsernameTaken);
         }
+        recent.push_back(now);
 
         self.users.insert(
             (tenant.clone(), username.clone()),
@@ -392,6 +452,13 @@ impl Accounts {
             tenant: tenant.clone(),
             username,
         })
+    }
+
+    /// Set the cap on users one tenant may create in an hour (decision 0168),
+    /// in place of [`USER_SIGNUPS_PER_TENANT_HOUR`]. Zero refuses every user
+    /// signup.
+    pub fn set_user_signups_per_hour(&mut self, cap: u32) {
+        self.user_signup_cap = Some(cap);
     }
 
     /// Authenticate a user within a tenant by username plus password.
@@ -446,24 +513,10 @@ impl Accounts {
         identifier: &str,
         password: &str,
     ) -> Result<(User, SessionToken), AuthError> {
-        let key = ratelimit_key(tenant, identifier);
-        if self.limiter.is_blocked(&key, now) {
-            return Err(AuthError::RateLimited);
-        }
-        // **A flood is refused before argon2 runs at all**, which the
-        // per-identifier ceiling above cannot do: a caller cycling identifiers
-        // never reaches it on any single key, while every attempt still costs
-        // 19 MiB because unknown accounts run the dummy verify. Internal audit,
-        // 2026-08-06. The trade this makes -- enumeration resistance for
-        // availability, and only while the flood lasts -- is argued at
-        // `TENANT_FLOOD_CEILING`.
-        if self.limiter.tenant_is_flooded(&tenant_prefix(tenant), now) {
-            self.limiter.record_failure(&key, now);
-            return Err(AuthError::RateLimited);
-        }
+        let key = self.limiter.admit(tenant, identifier, now)?;
         match self.authenticate_user(tenant, identifier, password) {
             Ok(user) => {
-                self.limiter.record_success(&key);
+                self.limiter.settle(&key, true, now);
                 let token = SessionToken(random_token("ses"));
                 self.sessions.insert(
                     sha256(token.as_str().as_bytes()),
@@ -476,13 +529,57 @@ impl Accounts {
                 Ok((user, token))
             }
             Err(e) => {
-                // Any failure — wrong password, unknown account, unknown
-                // tenant — counts toward the throttle, so guessing gains no
-                // signal from which error it is.
-                self.limiter.record_failure(&key, now);
+                self.limiter.settle(&key, false, now);
                 Err(e)
             }
         }
+    }
+
+    /// Change a user's password (decision 0169): `current` must be right, and
+    /// is checked under the sign-in throttle, so this is no way around it;
+    /// `new` must pass the signup check. On success every session the user
+    /// holds ends, so a new device must sign in with the new password.
+    pub fn change_password(
+        &mut self,
+        tenant: &TenantId,
+        identifier: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PasswordChangeError> {
+        self.change_password_at(current_unix(), tenant, identifier, current, new)
+    }
+
+    /// [`change_password`](Accounts::change_password) with an explicit clock.
+    pub fn change_password_at(
+        &mut self,
+        now: u64,
+        tenant: &TenantId,
+        identifier: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PasswordChangeError> {
+        validate_password(new).map_err(|_| PasswordChangeError::WeakPassword)?;
+        let key = self
+            .limiter
+            .admit(tenant, identifier, now)
+            .map_err(PasswordChangeError::Auth)?;
+        let user = match self.authenticate_user(tenant, identifier, current) {
+            Ok(user) => {
+                self.limiter.settle(&key, true, now);
+                user
+            }
+            Err(e) => {
+                self.limiter.settle(&key, false, now);
+                return Err(PasswordChangeError::Auth(e));
+            }
+        };
+        let record = self
+            .users
+            .get_mut(&(user.tenant.clone(), user.username.clone()))
+            .expect("the user just authenticated");
+        record.password_hash = hash_password(new);
+        self.revoke_user_sessions(&user.tenant, &user.username);
+        Ok(())
     }
 
     /// The user a session token authorises — its tenant and username — or
@@ -561,14 +658,14 @@ fn normalize(s: &str) -> String {
 /// by resolved user) means the throttle applies whether or not the account
 /// exists, so it reveals nothing about existence, and one account's failures
 /// cannot lock out another.
-fn ratelimit_key(tenant: &TenantId, identifier: &str) -> String {
+pub(crate) fn ratelimit_key(tenant: &TenantId, identifier: &str) -> String {
     format!("{}\u{0}{}", tenant.as_str(), normalize(identifier))
 }
 
 /// The prefix every key for one tenant shares, so a coarse count can be taken
 /// without a second index. The NUL separator cannot occur in a tenant id, so a
 /// prefix match cannot reach into a neighbouring tenant's keys.
-fn tenant_prefix(tenant: &TenantId) -> String {
+pub(crate) fn tenant_prefix(tenant: &TenantId) -> String {
     format!("{}\u{0}", tenant.as_str())
 }
 
@@ -580,7 +677,7 @@ const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
 /// The current unix time in seconds, for the sign-in rate limiter and session
 /// expiry. Falls back to 0 only if the system clock is before the epoch, which
 /// cannot happen in practice; callers degrade safely (treat it as one instant).
-fn current_unix() -> u64 {
+pub(crate) fn current_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -37,6 +37,7 @@ async fn a_client_points_at_a_running_server() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
     let server = Server::bind(&config).await.unwrap();
     let dir_addr = server.directory_addr().unwrap();

@@ -117,7 +117,7 @@ device then goes undetected.
 
 - **A one-time prekey is offered to the directory once** (decision 0161).
   The device keeps a one-time key until a first message naming it arrives, and
-  registering a bundle empties the directory's pool, so a device that deposited
+  each connect emptied the directory's pool, so a device that deposited
   its whole store on every connect put back keys the directory had already
   handed out. A second peer could then be given the same key, and whichever
   first message arrived second was refused (`UnknownPrekeyId`) and lost: the
@@ -236,26 +236,45 @@ device then goes undetected.
   the credential check runs, on a sliding window (`tacenta-accounts`,
   `ratelimit`). It is keyed by `(tenant, identifier)`, so it applies whether or
   not the account exists — no existence oracle — and one account's failures
-  cannot lock out another. It lives on the in-memory store path (the live
-  server path); the Postgres store path is a follow-up. See decision record
-  0042.
+  cannot lock out another. Both account stores apply the same checks
+  (`RateLimiter::admit` and `settle`), the in-memory one and the Postgres one
+  that production runs; the counts are kept in the server's memory, so a
+  restart clears them. See decision record 0042.
+- **A password can be changed** from a signed-in client, with the current
+  password (decision 0169). The current one is checked under the sign-in
+  throttle and its key, so a change is not a second way to guess, and every
+  session the user holds ends. A leaked password then stops binding devices;
+  a device already bound with it stays bound until device removal exists.
 - **Tenant signup is rate-limited too, one layer up.** `tacenta-accounts` has no
   source address to key on, so the throttle sits where the address exists: the
   gateway checks a per-IP sliding window before every `/v1/tenants` signup and
-  every key-management call, keyed by the left-most `X-Forwarded-For` entry a
-  trusted proxy set (`tacenta-gateway`, `throttled`). With no proxy in front,
+  every key-management call, keyed by the rightmost `X-Forwarded-For` entry,
+  the one the trusted front proxy added (`tacenta-gateway`, `throttled`). With no proxy in front,
   every request shares one bucket — blunt, and deliberately the safe direction.
-  **Remaining gap:** *user* signup inside a tenant is not separately throttled;
-  it already requires a valid tenant API key, so the ceiling on it is the
-  tenant's own.
+- **User signup inside a tenant is capped per tenant** (decision 0168). The
+  tenant's API key ships in its app, so it is no bar; instead a tenant creates
+  at most 200 users an hour (`TACENTA_USER_SIGNUPS_PER_TENANT_HOUR` changes it
+  for the server), counted from the database on PostgreSQL. Only created
+  accounts count. A script can still create up to the cap, and can use it up
+  as it frees, so the tenant's real new users are refused for as long as the
+  script runs; existing users are unaffected.
 
 ### 5. Compromised client or lost device
 
 - **Forward secrecy** (Double Ratchet) bounds what a device compromise exposes
   of *past* messages.
+- **A copy of the saved state alone reads nothing** (decision 0167). The
+  sealed state, keys included, is encrypted under the key in the device's
+  keychain or keystore, so a backup, a sync service or a disk image that
+  takes the file without that key gets no key, contact or message. **What is
+  left**: whoever can use that store (the unlocked device, or code running as
+  the app) can read it; the unsealed state is not encrypted and relies on the
+  app's storage; behaviour across lock, reinstall and backup restore is not
+  yet tested on real devices.
 - **Device loss** is recoverable via a pre-provisioned **offline recovery key**
-  (0025); proactive **re-keying** is available via rotation (0024). A peer who
-  verified the old key sees a safety-number change and should re-verify.
+  (0025); proactive **re-keying** is available via rotation (0024). The SDK
+  offers no key verification yet (section 2), so a peer is not shown that
+  the key changed and has nothing to re-verify against.
 
 ### 6. The TypeScript head: Node only
 
@@ -317,16 +336,17 @@ are explicit backlog items, not shipped.
   taken from the specification. This is the open verification frontier
   (backlog), and the ceiling on the assurance story.
 - **Sign-in is rate-limited** (sliding window, keyed by identifier) and tenant
-  signup is rate-limited per source IP at the gateway; neither covers *user*
-  signup inside a tenant, which is bounded only by the tenant's own API key. The
-  sign-in throttle is on the in-memory store path, not yet the Postgres one.
+  signup is rate-limited per source IP at the gateway; *user* signup inside a
+  tenant is capped per tenant per hour (decision 0168), which bounds a script
+  holding the app's key but does not stop it.
+  The sign-in throttle counts in one server's memory, so with several replicas
+  its ceiling multiplies by their number.
 - **Sessions expire** a fixed time after sign-in (24h, decision record 0043) and
   can be **revoked** before their TTL — one token, or every token for a user
   ("sign out everywhere" / compromise response, decision record 0044).
   Refresh/sliding sessions remain a follow-up. Expiry and revocation are enforced
-  on **both** the in-memory and the Postgres store paths; the sign-in rate limit
-  (above) is in-memory only, since a cross-replica throttle needs a shared
-  counter store. TLS certificates are managed manually (0023).
+  on **both** the in-memory and the Postgres store paths, and so is the sign-in
+  rate limit (above), counted per server. TLS certificates are managed manually (0023).
 - **Availability / anonymity** (DoS resistance, network-level anonymity) are out
   of scope.
 

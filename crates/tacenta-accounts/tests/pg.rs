@@ -318,3 +318,293 @@ async fn sweep_removes_expired_sessions_on_postgres() {
     );
     assert_eq!(store.sweep_expired_sessions().await.unwrap(), 0);
 }
+
+/// Sign-in on Postgres is throttled as on the in-memory store (decision
+/// 0042): five failures in the window block the identifier before the
+/// password is checked, an unknown account counts like a wrong password, the
+/// block ends with the window, and one identifier's failures leave another's
+/// alone.
+#[tokio::test]
+async fn sign_in_is_rate_limited_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let (tenant, _) = store
+        .sign_up_tenant("Acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    let t = tenant.id;
+    store
+        .sign_up_user(&t, "alice", "alice correct horse")
+        .await
+        .unwrap();
+    store
+        .sign_up_user(&t, "bob", "bob correct horse")
+        .await
+        .unwrap();
+    let now = 1_000_000;
+    for _ in 0..5 {
+        assert!(matches!(
+            store.sign_in_at(now, &t, "alice", "wrong").await,
+            Err(PgError::Auth(AuthError::InvalidCredentials))
+        ));
+    }
+    // Blocked, even with the right password.
+    assert!(matches!(
+        store
+            .sign_in_at(now, &t, "alice", "alice correct horse")
+            .await,
+        Err(PgError::Auth(AuthError::RateLimited))
+    ));
+    // Another user is untouched.
+    assert!(
+        store
+            .sign_in_at(now, &t, "bob", "bob correct horse")
+            .await
+            .is_ok()
+    );
+    // An unknown account is throttled the same way.
+    for _ in 0..5 {
+        let _ = store.sign_in_at(now, &t, "nobody", "guess").await;
+    }
+    assert!(matches!(
+        store.sign_in_at(now, &t, "nobody", "guess").await,
+        Err(PgError::Auth(AuthError::RateLimited))
+    ));
+    // Past the window, the right password works again.
+    assert!(
+        store
+            .sign_in_at(now + 120, &t, "alice", "alice correct horse")
+            .await
+            .is_ok()
+    );
+}
+
+/// The hourly cap on a tenant's new users (decision 0168), counted from the
+/// `users` table: ten signups at once under a cap of three create exactly
+/// three, another tenant is not held back, and a user created more than an
+/// hour ago no longer counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_signup_cap_holds_under_concurrent_signups_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    store.set_user_signups_per_hour(3);
+    let store = std::sync::Arc::new(store);
+    let (acme, _) = store
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    let (globex, _) = store
+        .sign_up_tenant("globex", "admin@globex.example", "correct horse")
+        .await
+        .unwrap();
+
+    let tasks: Vec<_> = (0..10)
+        .map(|i| {
+            let store = store.clone();
+            let tenant = acme.id.clone();
+            tokio::spawn(async move {
+                store
+                    .sign_up_user(&tenant, &format!("user{i}"), "correct horse")
+                    .await
+            })
+        })
+        .collect();
+    let mut created = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(_) => created += 1,
+            Err(PgError::Signup(SignupError::RateLimited)) => {}
+            Err(other) => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(created, 3, "exactly the cap, even all at once");
+    // Past the cap a taken name is refused as rate limited, as the
+    // in-memory store refuses it.
+    assert!(matches!(
+        store.sign_up_user(&acme.id, "user0", "correct horse").await,
+        Err(PgError::Signup(SignupError::RateLimited))
+    ));
+
+    store
+        .sign_up_user(&globex.id, "alice", "correct horse")
+        .await
+        .expect("another tenant has its own cap");
+
+    // Move acme's users back past the hour: they no longer count.
+    let url = std::env::var("TACENTA_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::query("update users set created_at = now() - interval '61 minutes' where tenant_id = $1")
+        .bind(acme.id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    store
+        .sign_up_user(&acme.id, "late", "correct horse")
+        .await
+        .expect("the earlier signups aged out");
+}
+
+/// Changing a password on PostgreSQL (decision 0169): the old one stops
+/// working, the user's sessions are deleted, a wrong current one or a weak
+/// new one changes nothing, and guesses are throttled with sign-in.
+#[tokio::test]
+async fn a_password_change_works_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let (acme, _) = store
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    let t = acme.id;
+    for name in ["alice", "bob"] {
+        store.sign_up_user(&t, name, "correct horse").await.unwrap();
+    }
+    let (_, alices) = store.sign_in(&t, "alice", "correct horse").await.unwrap();
+    let (_, bobs) = store.sign_in(&t, "bob", "correct horse").await.unwrap();
+
+    assert!(matches!(
+        store
+            .change_password(&t, "alice", "wrong horse", "a new and longer one")
+            .await,
+        Err(PgError::Auth(AuthError::InvalidCredentials))
+    ));
+    assert!(matches!(
+        store
+            .change_password(&t, "alice", "correct horse", "short")
+            .await,
+        Err(PgError::Signup(SignupError::WeakPassword))
+    ));
+    assert!(
+        store
+            .validate_session(alices.as_str())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store
+        .change_password(&t, "alice", "correct horse", "a new and longer one")
+        .await
+        .expect("the change");
+    assert!(matches!(
+        store.sign_in(&t, "alice", "correct horse").await,
+        Err(PgError::Auth(AuthError::InvalidCredentials))
+    ));
+    assert!(
+        store
+            .sign_in(&t, "alice", "a new and longer one")
+            .await
+            .is_ok()
+    );
+    assert!(
+        store
+            .validate_session(alices.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .validate_session(bobs.as_str())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let now = 1_000;
+    for _ in 0..5 {
+        let _ = store
+            .change_password_at(now, &t, "bob", "guess guess", "a new and longer one")
+            .await;
+    }
+    assert!(matches!(
+        store.sign_in_at(now, &t, "bob", "correct horse").await,
+        Err(PgError::Auth(AuthError::RateLimited))
+    ));
+}
+
+/// A password change that lands while a sign-in or another change with the
+/// old password is in flight wins (decision 0169): the sign-in checked the
+/// old password before the change committed, and is still refused rather
+/// than given a session the change never ended; a second change made with
+/// the same old password is refused. The change is held open in a
+/// transaction of the test's own while the two run, so the order is forced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_password_change_wins_over_a_sign_in_already_in_flight_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let (acme, _) = store
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    let t = acme.id;
+    store
+        .sign_up_user(&t, "alice", "correct horse")
+        .await
+        .unwrap();
+    let store = std::sync::Arc::new(store);
+
+    // Another change, committed only after the sign-in and the second change
+    // have read the old hash.
+    let url = std::env::var("TACENTA_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut change = pool.begin().await.unwrap();
+    sqlx::query(
+        "update users set password_hash = 'changed elsewhere' \
+         where tenant_id = $1 and username = 'alice'",
+    )
+    .bind(t.as_str())
+    .execute(&mut *change)
+    .await
+    .unwrap();
+
+    let sign_in = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move { store.sign_in(&t, "alice", "correct horse").await })
+    };
+    let second = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move {
+            store
+                .change_password(&t, "alice", "correct horse", "another good horse")
+                .await
+        })
+    };
+    // Both read the old hash at once (a row lock does not block a read), then
+    // spend argon2's time checking the password against it.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    change.commit().await.unwrap();
+
+    assert!(
+        matches!(
+            sign_in.await.unwrap(),
+            Err(PgError::Auth(AuthError::InvalidCredentials))
+        ),
+        "a sign-in with the old password got a session after the change"
+    );
+    assert!(
+        matches!(
+            second.await.unwrap(),
+            Err(PgError::Auth(AuthError::InvalidCredentials))
+        ),
+        "a second change with the old password replaced the first"
+    );
+    let sessions: i64 = sqlx::query_scalar("select count(*) from sessions where tenant_id = $1")
+        .bind(t.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+}

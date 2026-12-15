@@ -43,7 +43,8 @@ Owner's decision, 12 Dec 2026: B, opt-in first.
 2. **When the client calls it.**
    - **When the sink is set.** That is the first save, so an app that sets a
      sink right after signing in (or after `SessionsDiscarded`) has a
-     current state at once.
+     current state at once. A fresh sign-in through the facade saves a
+     pending identity before that, before the device is bound (0164).
    - **At the start of the next `receive` or `drain` after a batch was handed
      over, before that batch is acknowledged.** Asking again is the app's
      statement that it has stored the batch (0151). So the save comes after
@@ -59,7 +60,8 @@ Owner's decision, 12 Dec 2026: B, opt-in first.
 3. **A failed save refuses the operation.** It fails with kind `state`:
    - in `receive` or `drain`: the batch is not acknowledged and nothing new
      is fetched, and the next call saves again first;
-   - in `send`: the message is not transmitted, and was never visible;
+   - in `send`: the message is not transmitted, then or later (it leaves the
+     outbox, 0164), and was never visible;
    - in `setStateSink`: the sink is not set.
 4. **The state carries what the app may not have stored.** A save in a
    `send` can fall between handing a batch over and the app asking again,
@@ -117,7 +119,8 @@ TypeScript head awaits its sink's promise in the same places.
     store's wrapping key under their own label, with a fresh IV each save.
     So a copy of a sealed state alone holds keys, which cannot read a
     message already decrypted, and no message text. This is the
-    recommended configuration.
+    recommended configuration. (Decision 0167, 14 Dec 2026, encrypts the
+    rest of the sealed state too, keys included.)
   - **The unsealed state does not.** It carries the inbox in the clear,
     which is why it must be kept in the app's private, encrypted-at-rest
     storage (iOS Data Protection, Android app storage, an encrypted volume),

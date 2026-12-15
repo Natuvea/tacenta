@@ -16,18 +16,19 @@ const alice = await tenant.signIn("alice", "correct-horse-battery-staple", {
 });
 
 const bob = await alice.find("bob");
-if (bob) await alice.send(bob, "hello");
+if (bob) showSent(await alice.send(bob, "hello"));
 
 for await (const item of alice.messages()) {
   if (item.kind === "message") show(item.message.from, item.message.content);
   else if (item.kind === "unreadable") console.log(`a message from ${item.from} could not be read`);
+  else if (item.kind === "delivered") showDelivered(item.id);
   else console.log("this device's conversations were reset");
 }
 ```
 
 That is the whole surface an app uses (decision 0157): `Tenant.connect`,
 `signUp`, `signIn`, and on the client `address`, `find`, `send`,
-`messages()` and `shutdown()`. Delivery, resends, reconnecting, saving the
+`messages()`, `changePassword` and `shutdown()`. Delivery, resends, reconnecting, saving the
 state and recovering from an older copy of it happen inside.
 
 `Tenant.connect` fetches the server's service document
@@ -45,9 +46,9 @@ were handed is released on the server; a later `signIn` with the same pair
 resumes it. A save that fails refuses that call. Without the pair, the
 device lasts as long as the client.
 
-The saved state is sealed: authenticated under the store's key and bound to
-its counter, so an older copy put back is caught. It is not encrypted as a
-whole (the messages it carries are), so keep the file app-private.
+The saved state is sealed: encrypted and authenticated under the store's
+key and bound to its counter, so the file alone cannot be read and an older
+copy put back is caught. Keep it app-private all the same.
 
 The store holds a 32-byte key and a counter that only goes up, both in the
 operating system's keychain, never beside the state. `osKeychainStore`
@@ -59,6 +60,19 @@ reports `storeUnavailable`, and the app must decide where the key and
 counter live. `TACENTA_KEYCHAIN_TEST=1 npm test` runs its tests against the
 real keychain. A sink of your own can write the state in the same
 transaction as your messages.
+
+`examples/chat.mjs` is a small chat that keeps its device between runs. It
+saves the state with `fileStateSink` under `osKeychainStore`, and keeps each
+message by its id before asking for the next one, so a message handed over
+twice is shown once. When a notice arrives, it marks the sent message
+delivered. Run it from this folder once the SDK is built:
+
+```bash
+TACENTA_API_KEY=tct_... TACENTA_PASSWORD='a long password' node examples/chat.mjs bob alice
+```
+
+The test suite runs it against a local server, and `tacenta init typescript`
+puts the same file in a new project as `chat.mjs`.
 
 ## What a message carries
 
@@ -103,6 +117,15 @@ reached this device but cannot be read here, for example after an older copy
 of the state was put back. The notice comes once per sender until one of
 their messages reads again; tell the user, and the conversation goes on with
 the next message either way.
+
+`{ kind: "delivered", to, id }` says a message this device sent has
+arrived on the recipient's device: `id` is what `send` resolved to. Until it
+comes, the message is on its way; the server keeps it until the recipient's
+device takes it, so there is no "failed" after `send` resolves. Like a
+message, it comes again after a restart if the app stopped before asking
+for the next item, so mark the message delivered by `id`. While too many
+sent messages are still waiting for theirs, `send` is refused with
+`rateLimited` and nothing is sent; try again later (decision 0166).
 
 `{ kind: "sessionsReset" }` comes first, before anything else, when signing
 in discarded this device's conversations: its saved state was found older

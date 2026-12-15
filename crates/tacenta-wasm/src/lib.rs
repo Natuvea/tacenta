@@ -267,6 +267,13 @@ fn err(e: tacenta_client::Error) -> JsValue {
     err_kind(e.kind().as_str(), e)
 }
 
+/// The kind [`err_kind`] set on a raised error, if it is one of ours.
+fn kind_of(e: &JsValue) -> Option<String> {
+    Reflect::get(e, &JsValue::from_str("kind"))
+        .ok()
+        .and_then(|k| k.as_string())
+}
+
 /// One tenant's handle: the API key, the service document JavaScript
 /// fetched, and the socket opener. The TypeScript head presents it as
 /// `Tenant`.
@@ -386,7 +393,8 @@ impl TacentaHandle {
         let signer = Rc::new(Signer {
             handle: self.inner.clone(),
             username,
-            password: zeroize::Zeroizing::new(password),
+            password: RefCell::new(zeroize::Zeroizing::new(password)),
+            unconfirmed: RefCell::new(None),
             keep,
         });
         let (engine, hook) = signer.sign_in().await?;
@@ -399,31 +407,93 @@ impl TacentaHandle {
 struct Signer {
     handle: TenantHandle,
     username: String,
-    password: zeroize::Zeroizing<String>,
+    /// Replaced by `Client.changePassword`.
+    password: RefCell<zeroize::Zeroizing<String>>,
+    /// A new password whose change ended without an answer: tried if
+    /// `password` is refused, and kept if it signs in (as the native facade
+    /// does, decision 0169).
+    unconfirmed: RefCell<Option<zeroize::Zeroizing<String>>>,
     keep: Option<(JsValue, JsValue)>,
 }
 
 impl Signer {
     async fn sign_in(&self) -> Result<(DefaultClient, Option<Rc<SealedHook>>), JsValue> {
-        let (user, password) = (self.username.as_str(), self.password.as_str());
+        let password = self.password.borrow().clone();
+        let refused = match self.sign_in_as(&password).await {
+            Err(e)
+                if kind_of(&e).as_deref()
+                    == Some(tacenta_client::ErrorKind::SignInRefused.as_str()) =>
+            {
+                e
+            }
+            other => return other,
+        };
+        let Some(candidate) = self.unconfirmed.borrow_mut().take() else {
+            return Err(refused);
+        };
+        let signed_in = self.sign_in_as(&candidate).await?;
+        *self.password.borrow_mut() = candidate;
+        Ok(signed_in)
+    }
+
+    /// A refusal means nothing changed; any other failure may have come
+    /// after the change was made.
+    fn note_change(&self, new: String, outcome: &Result<(), tacenta_client::Error>) {
+        use tacenta_client::ErrorKind;
+        let new = zeroize::Zeroizing::new(new);
+        match outcome.as_ref().map_err(|e| e.kind()) {
+            Ok(()) => {
+                *self.password.borrow_mut() = new;
+                *self.unconfirmed.borrow_mut() = None;
+            }
+            Err(
+                ErrorKind::SignInRefused
+                | ErrorKind::WeakPassword
+                | ErrorKind::RateLimited
+                | ErrorKind::InvalidArgument,
+            ) => {}
+            Err(_) => *self.unconfirmed.borrow_mut() = Some(new),
+        }
+    }
+
+    async fn sign_in_as(
+        &self,
+        password: &str,
+    ) -> Result<(DefaultClient, Option<Rc<SealedHook>>), JsValue> {
+        let user = self.username.as_str();
         let Some((sink, store)) = &self.keep else {
             let engine = self.handle.sign_in(user, password).await.map_err(err)?;
             return Ok((engine, None));
         };
         let hook = SealedHook::load(store.clone()).await?;
-        let mut engine = match load_from_sink(sink).await? {
-            Some(state) => self
-                .handle
-                .sign_in_with_state_sealed(user, password, 1, &state, hook.cache.clone())
-                .await
-                .map_err(err)?,
-            None => {
-                let mut engine = self.handle.sign_in(user, password).await.map_err(err)?;
-                engine
-                    .attach_secure_store(hook.cache.clone())
-                    .map_err(err)?;
-                engine
-            }
+        let loaded = load_from_sink(sink).await?;
+        // A pending identity is saved before the device is bound; its
+        // failure comes back here with its own kind, not as a sink error.
+        let failed_save = std::cell::RefCell::new(None);
+        let failed = &failed_save;
+        let signed_in = self
+            .handle
+            .sign_in_kept(
+                user,
+                password,
+                loaded,
+                hook.cache.clone(),
+                |bytes| async move {
+                    match save_to_sink(sink, &bytes).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            failed.replace(Some(e));
+                            Err(tacenta_client::Error::StateSink(
+                                "the pending identity".into(),
+                            ))
+                        }
+                    }
+                },
+            )
+            .await;
+        let mut engine = match signed_in {
+            Ok(engine) => engine,
+            Err(e) => return Err(failed_save.take().unwrap_or_else(|| err(e))),
         };
         // Receipts go out after this head's own save, like any send.
         engine.host_saves();
@@ -493,13 +563,16 @@ fn rolled_back(e: &tacenta_client::Error) -> bool {
 
 /// What arrives, as JavaScript sees it: `kind` is `"message"` (with
 /// `content`, as JSON, and `id`), `"unreadable"` (a message from `from`
-/// arrived and could not be read) or `"sessionsReset"` (this device's
-/// sessions were discarded at sign-in; `from` is this device).
+/// arrived and could not be read), `"delivered"` (the message `id` that
+/// this device sent arrived on `to`'s device; `from` is this device;
+/// decision 0166) or `"sessionsReset"` (this device's sessions were
+/// discarded at sign-in; `from` is this device).
 #[wasm_bindgen(getter_with_clone)]
 #[derive(Clone)]
 pub struct Incoming {
     pub kind: String,
     pub from: String,
+    pub to: Option<String>,
     pub content: Option<String>,
     pub id: Option<String>,
 }
@@ -642,6 +715,7 @@ fn reset_notice(engine: &DefaultClient) -> Option<Incoming> {
         Incoming {
             kind: "sessionsReset".to_owned(),
             from: shown(engine.address()),
+            to: None,
             content: None,
             id: None,
         }
@@ -767,16 +841,26 @@ impl Parts {
         pending.extend(engine.undecryptable().into_iter().map(|u| Incoming {
             kind: "unreadable".to_owned(),
             from: shown(&u.from),
+            to: None,
             content: None,
             id: None,
         }));
         pending.extend(batch.into_iter().map(|m| Incoming {
             kind: "message".to_owned(),
             from: shown(&m.from),
+            to: None,
             content: Some(content_to_json(&tacenta_client::decode_content(
                 &m.plaintext,
             ))),
             id: Some(m.id),
+        }));
+        let me = shown(engine.address());
+        pending.extend(engine.delivered().into_iter().map(|(to, id)| Incoming {
+            kind: "delivered".to_owned(),
+            from: me.clone(),
+            to: Some(shown(&to)),
+            content: None,
+            id: Some(id),
         }));
         Ok((engine.mail(), engine.unconfirmed_sends() > 0))
     }
@@ -877,11 +961,33 @@ impl Client {
         Ok(found.map(|c| shown(&c.address)))
     }
 
+    /// Change this user's password (decision 0169): `current` as well as
+    /// `newPassword`. Every other session ends. A wrong `current` is
+    /// `signInRefused` (`rateLimited` after too many), a weak new one is
+    /// `weakPassword`. This client carries on, and signs in again with the
+    /// new one.
+    #[wasm_bindgen(js_name = changePassword)]
+    pub async fn change_password(
+        &self,
+        current: String,
+        new_password: String,
+    ) -> Result<(), JsValue> {
+        self.open()?;
+        let signer = self.signer.clone();
+        let outcome = signer
+            .handle
+            .change_password(&signer.username, &current, &new_password)
+            .await;
+        signer.note_change(new_password, &outcome);
+        outcome.map_err(err)
+    }
+
     /// Send `content` (JSON, as `content_from_json` reads it) to `to`
     /// (`user/device`). Content that breaks a rule is refused with
     /// `invalidArgument` and nothing is sent. Kept and resent until the
-    /// recipient's device confirms it.
-    pub async fn send(&self, to: String, content: String) -> Result<(), JsValue> {
+    /// recipient's device confirms it. Returns the message's id, which a
+    /// `"delivered"` item names when it arrives (decision 0166).
+    pub async fn send(&self, to: String, content: String) -> Result<String, JsValue> {
         let content = content_from_json(&content)?;
         let body = tacenta_client::encode_content(&content).map_err(invalid)?;
         let body = body.as_slice();
@@ -889,6 +995,11 @@ impl Client {
         let to = parse_address(&to)?;
         let parts = self.parts();
         let mut client = parts.inner.lock().await;
+        // A full outbox refuses before the store's counter is written
+        // ahead, so a refusal commits nothing, as natively (decision 0166).
+        if !client.has_room_for(&to) {
+            return Err(err(tacenta_client::Error::OutboxFull));
+        }
         for attempt in 0..2 {
             // With a store: the value the send will advance to is written
             // first, so it is stored before the message goes out (the native
@@ -924,7 +1035,7 @@ impl Client {
                 other => return other.map_err(err),
             }
         }
-        Ok(())
+        unreachable!("the second attempt returns")
     }
 
     /// The next thing to arrive, waiting for it; `undefined` once the client

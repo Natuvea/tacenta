@@ -233,8 +233,27 @@ const storedBy = (d, id) => {
   return stored.get(key);
 };
 
-/** One item, or null after `timeoutMs`. */
-const nextItem = async (d, id, timeoutMs) => (await d.call("next", { id, timeoutMs })).item;
+/**
+ * The delivered notices each client was given (decision 0166), kept by
+ * `nextItem`, which skips them so the steps about messages need not.
+ */
+const notices = new Map();
+const noticesOf = (d, id) => {
+  const key = `${d.head}/${id}`;
+  if (!notices.has(key)) notices.set(key, []);
+  return notices.get(key);
+};
+
+/** One item other than a delivered notice, or null after `timeoutMs`. */
+const nextItem = async (d, id, timeoutMs) => {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const item = (await d.call("next", { id, timeoutMs: Math.max(1, until - Date.now()) })).item;
+    if (item?.kind !== "delivered") return item;
+    noticesOf(d, id).push(item);
+    if (Date.now() >= until) return null;
+  }
+};
 
 /** Receive until `texts` have arrived (from `from`), failing on anything else. */
 async function expectTexts(driver, id, from, texts, what) {
@@ -298,6 +317,8 @@ async function pair(x, y) {
     try { await f(); } catch (e) { e.message = `[${name}] ${e.message}`; throw e; }
     steps.push(name);
   };
+  // The ids the first step's sends returned (decision 0166).
+  const sentThere = [], sentBack = [];
   try {
 
   await step("first contact, five each way, in order", async () => {
@@ -305,10 +326,10 @@ async function pair(x, y) {
     expect(toB === bAddr, `find gave ${toB}, expected ${bAddr}`);
     expect((await x.call("find", { id: ax, user: `nobody-${tag()}` })).address === null, "find of a stranger was not null");
     const there = [1, 2, 3, 4, 5].map((i) => `${x.head}->${y.head} ${i}`);
-    for (const t of there) await x.call("send", { id: ax, to: bAddr, text: t });
+    for (const t of there) sentThere.push((await x.call("send", { id: ax, to: bAddr, text: t })).sent);
     await expectTexts(y, by, aAddr, there, `${y.head} receiving`);
     const back = [1, 2, 3, 4, 5].map((i) => `${y.head}->${x.head} ${i}`);
-    for (const t of back) await y.call("send", { id: by, to: aAddr, text: t });
+    for (const t of back) sentBack.push((await y.call("send", { id: by, to: aAddr, text: t })).sent);
     await expectTexts(x, ax, bAddr, back, `${x.head} receiving`);
   });
 
@@ -369,6 +390,17 @@ async function pair(x, y) {
       if (waiting.every((n) => n === 0) || Date.now() > until) break;
     }
     expect(waiting.every((n) => n === 0), `still unconfirmed: ${x.head} ${waiting[0]}, ${y.head} ${waiting[1]}`);
+    // Each send returned an id, and its receipt came back as a delivered
+    // notice naming it and the recipient (decision 0166).
+    for (const [d, id, to, sent] of [[x, ax, bAddr, sentThere], [y, by, aAddr, sentBack]]) {
+      expect(sent.length === 5 && sent.every((s) => /^[0-9a-f]{32}$/.test(s)) && new Set(sent).size === 5,
+        `${d.head} send ids: ${JSON.stringify(sent)}`);
+      const given = noticesOf(d, id);
+      expect(given.every((n) => n.to === to), `${d.head} notices name ${JSON.stringify(given.map((n) => n.to))}`);
+      const ids = new Set(given.map((n) => n.id));
+      const missing = sent.filter((s) => !ids.has(s));
+      expect(missing.length === 0, `${d.head} was not told of ${missing.length} delivered: ${JSON.stringify(missing)}`);
+    }
   });
 
   await step("resume from kept state", async () => {

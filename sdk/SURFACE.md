@@ -25,6 +25,7 @@ One signed-in user on one device.
 | address | `Client::address` | `Client.address` | `Client.address` | `Client.address` |
 | find | `Client::find` | `Client.find` | `Client.find` | `Client.find` |
 | send | `Client::send` | `Client.send` | `Client.send` | `Client.send` |
+| changePassword | `Client::change_password` | `Client.changePassword` | `Client.changePassword` | `Client.changePassword` |
 | messages | `Client::messages` | `Client.messages` | `Client.messages` | `Client.messages` |
 | shutdown | `Client::shutdown` | `Client.shutdown` | `Client.shutdown` | `Client.shutdown` |
 

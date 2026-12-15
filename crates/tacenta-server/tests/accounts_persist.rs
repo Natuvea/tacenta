@@ -37,6 +37,7 @@ async fn accounts_and_sessions_survive_a_restart() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
 
     // First run: a tenant, a user, and a signed-in session — then shut down,

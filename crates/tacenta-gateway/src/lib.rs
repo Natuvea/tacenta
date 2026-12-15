@@ -425,10 +425,9 @@ fn throttled(state: &GatewayState, headers: &HeaderMap) -> bool {
     limiter.check_and_record(&ip)
 }
 
-/// The client IP for rate-limiting: the left-most `X-Forwarded-For` entry a
-/// trusted front proxy set, or a single shared bucket if absent. (Absent means
-/// no proxy in front — a single bucket is the safe, if blunt, default.)
-/// The address to throttle on.
+/// The client IP for rate-limiting: the rightmost `X-Forwarded-For` entry,
+/// the one the trusted front proxy added, or a single shared bucket if the
+/// header is absent (no proxy in front; blunt, and the safe default).
 ///
 /// **`x-forwarded-for` is written by the client, and this used to trust the
 /// first element of it.** Caddy *appends* the peer it saw rather than replacing
@@ -480,6 +479,7 @@ fn signup_outcome(e: &SignupError) -> &'static str {
         SignupError::InvalidEmail => "invalid_email",
         SignupError::WeakPassword => "weak_password",
         SignupError::UnknownTenant => "server_error",
+        SignupError::RateLimited => "rate_limited",
     }
 }
 
@@ -531,6 +531,7 @@ fn signup_error(e: SignupError) -> Response {
             StatusCode::UNPROCESSABLE_ENTITY
         }
         SignupError::UnknownTenant => StatusCode::INTERNAL_SERVER_ERROR,
+        SignupError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
     };
     error(status, signup_outcome(&e))
 }

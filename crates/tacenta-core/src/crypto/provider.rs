@@ -174,7 +174,7 @@ pub trait CryptoProvider: Sized {
     ///
     /// **Each call is a deposit, and names only keys no earlier call named**
     /// (decision 0161), including calls made before the party's prekeys were
-    /// saved and restored. Registering a bundle empties the directory's pool,
+    /// saved and restored. The directory replaces its pool with each deposit,
     /// but the directory may already have handed out any key in it, and the
     /// key stays in the store until a first message naming it arrives; a key
     /// offered again could reach a second peer, whose first message would
