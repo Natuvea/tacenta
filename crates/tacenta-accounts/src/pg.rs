@@ -71,6 +71,14 @@ fn signup_error(error: sqlx::Error) -> PgError {
 /// A PostgreSQL-backed account store.
 pub struct PgAccounts {
     pool: PgPool,
+    /// The sign-in throttle, as the in-memory store keeps it (decision 0042).
+    /// In this process's memory: it bounds guessing against one server, and
+    /// a restart clears it, as it does the in-memory store's.
+    limiter: std::sync::Mutex<crate::ratelimit::RateLimiter>,
+    /// The cap on users one tenant may create in an hour (decision 0168).
+    /// Counted from the `users` table, so every process sharing the database
+    /// sees the same count, and a restart does not reset it.
+    user_signup_cap: std::sync::atomic::AtomicU32,
 }
 
 impl PgAccounts {
@@ -80,12 +88,16 @@ impl PgAccounts {
             .max_connections(8)
             .connect(database_url)
             .await?;
-        Ok(PgAccounts { pool })
+        Ok(PgAccounts::from_pool(pool))
     }
 
     /// Wrap an existing pool.
     pub fn from_pool(pool: PgPool) -> PgAccounts {
-        PgAccounts { pool }
+        PgAccounts {
+            pool,
+            limiter: std::sync::Mutex::default(),
+            user_signup_cap: std::sync::atomic::AtomicU32::new(crate::USER_SIGNUPS_PER_TENANT_HOUR),
+        }
     }
 
     /// Apply the embedded migrations. Idempotent — safe to call on every start.
@@ -258,8 +270,18 @@ impl PgAccounts {
         }))
     }
 
+    /// Set the cap on users one tenant may create in an hour (decision 0168),
+    /// in place of [`USER_SIGNUPS_PER_TENANT_HOUR`](crate::USER_SIGNUPS_PER_TENANT_HOUR).
+    /// Zero refuses every user signup.
+    pub fn set_user_signups_per_hour(&self, cap: u32) {
+        self.user_signup_cap
+            .store(cap, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Sign up a user within a tenant. Username and email are unique within the
-    /// tenant (the `users_pkey` / `users_tenant_email_key` constraints).
+    /// tenant (the `users_pkey` / `users_tenant_email_key` constraints). A
+    /// tenant that created its hourly allowance of users is refused with
+    /// [`SignupError::RateLimited`] (decision 0168).
     pub async fn sign_up_user(
         &self,
         tenant: &TenantId,
@@ -271,20 +293,57 @@ impl PgAccounts {
         }
         let username = crate::normalize_username(username).map_err(PgError::Signup)?;
         crate::validate_password(password).map_err(PgError::Signup)?;
-        let password_hash = crate::hash_password(password);
 
+        let cap = self
+            .user_signup_cap
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // A first count without the lock refuses a tenant past its cap before
+        // argon2 runs, so refused signups stay cheap. The hash is then made
+        // with no lock or connection held: a burst of signups must not hold
+        // the pool while each one hashes.
+        if self.recent_user_signups(&self.pool, tenant).await? >= i64::from(cap) {
+            return Err(PgError::Signup(SignupError::RateLimited));
+        }
+        let password_hash = crate::hash_password(password);
+        // The count that decides, and the insert, run under a per-tenant lock
+        // held to the end of the transaction, so concurrent signups cannot
+        // all see room.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("tacenta user signups {}", tenant.as_str()))
+            .execute(&mut *tx)
+            .await?;
+        if self.recent_user_signups(&mut *tx, tenant).await? >= i64::from(cap) {
+            return Err(PgError::Signup(SignupError::RateLimited));
+        }
         sqlx::query("insert into users (tenant_id, username, password_hash) values ($1, $2, $3)")
             .bind(tenant.as_str())
             .bind(&username)
             .bind(&password_hash)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(signup_error)?;
+        tx.commit().await?;
 
         Ok(User {
             tenant: tenant.clone(),
             username,
         })
+    }
+
+    /// The users `tenant` created in the last hour (decision 0168), counted
+    /// by the database's clock.
+    async fn recent_user_signups<'e, E>(&self, db: E, tenant: &TenantId) -> Result<i64, PgError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        Ok(sqlx::query_scalar(
+            "select count(*) from users \
+             where tenant_id = $1 and created_at > now() - interval '1 hour'",
+        )
+        .bind(tenant.as_str())
+        .fetch_one(db)
+        .await?)
     }
 
     /// Authenticate a user within a tenant by username plus password.
@@ -294,6 +353,19 @@ impl PgAccounts {
         username: &str,
         password: &str,
     ) -> Result<User, PgError> {
+        Ok(self.verify_user(tenant, username, password).await?.0)
+    }
+
+    /// [`authenticate_user`](Self::authenticate_user), also giving the hash the
+    /// password was checked against, so a later write can insist it is still
+    /// the stored one (decision 0169: a password change between the check and
+    /// the write wins).
+    async fn verify_user(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+        password: &str,
+    ) -> Result<(User, String), PgError> {
         if !self.tenant_exists(tenant).await? {
             return Err(PgError::Auth(AuthError::UnknownTenant));
         }
@@ -309,10 +381,11 @@ impl PgAccounts {
             Some(row) => {
                 let password_hash: String = row.get("password_hash");
                 if crate::verify_password(password, &password_hash) {
-                    Ok(User {
+                    let user = User {
                         tenant: tenant.clone(),
                         username: row.get("username"),
-                    })
+                    };
+                    Ok((user, password_hash))
                 } else {
                     Err(PgError::Auth(AuthError::InvalidCredentials))
                 }
@@ -324,6 +397,74 @@ impl PgAccounts {
         }
     }
 
+    /// Change a user's password (decision 0169), as
+    /// [`Accounts::change_password`](crate::Accounts::change_password) does:
+    /// the current password under the sign-in throttle, the new one under the
+    /// signup check (refused as `Signup(WeakPassword)`), and every session the
+    /// user holds ended.
+    pub async fn change_password(
+        &self,
+        tenant: &TenantId,
+        identifier: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PgError> {
+        self.change_password_at(crate::current_unix(), tenant, identifier, current, new)
+            .await
+    }
+
+    /// [`change_password`](Self::change_password) with an explicit clock.
+    pub async fn change_password_at(
+        &self,
+        now: u64,
+        tenant: &TenantId,
+        identifier: &str,
+        current: &str,
+        new: &str,
+    ) -> Result<(), PgError> {
+        crate::validate_password(new).map_err(|_| PgError::Signup(SignupError::WeakPassword))?;
+        let limiter = || self.limiter.lock().expect("sign-in limiter poisoned");
+        let key = limiter()
+            .admit(tenant, identifier, now)
+            .map_err(PgError::Auth)?;
+        let (user, checked) = match self.verify_user(tenant, identifier, current).await {
+            Ok(verified) => {
+                limiter().settle(&key, true, now);
+                verified
+            }
+            Err(e) => {
+                if matches!(e, PgError::Auth(_)) {
+                    limiter().settle(&key, false, now);
+                }
+                return Err(e);
+            }
+        };
+        let password_hash = crate::hash_password(new);
+        let mut tx = self.pool.begin().await?;
+        // Only over the hash just checked: of two changes made with the same
+        // current password, the second finds it gone and is refused.
+        let changed = sqlx::query(
+            "update users set password_hash = $3 \
+             where tenant_id = $1 and username = $2 and password_hash = $4",
+        )
+        .bind(tenant.as_str())
+        .bind(&user.username)
+        .bind(&password_hash)
+        .bind(&checked)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(PgError::Auth(AuthError::InvalidCredentials));
+        }
+        sqlx::query("delete from sessions where tenant_id = $1 and username = $2")
+            .bind(tenant.as_str())
+            .bind(&user.username)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Authenticate a user and, on success, issue a session token.
     pub async fn sign_in(
         &self,
@@ -331,9 +472,56 @@ impl PgAccounts {
         identifier: &str,
         password: &str,
     ) -> Result<(User, SessionToken), PgError> {
-        let user = self.authenticate_user(tenant, identifier, password).await?;
+        self.sign_in_at(crate::current_unix(), tenant, identifier, password)
+            .await
+    }
+
+    /// [`sign_in`](PgAccounts::sign_in) at `now` (unix seconds) for the
+    /// throttle, so its policy is testable. Throttled exactly as the
+    /// in-memory store is: the same checks, before argon2 runs.
+    pub async fn sign_in_at(
+        &self,
+        now: u64,
+        tenant: &TenantId,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(User, SessionToken), PgError> {
+        let limiter = || self.limiter.lock().expect("sign-in limiter poisoned");
+        let key = limiter()
+            .admit(tenant, identifier, now)
+            .map_err(PgError::Auth)?;
+        let (user, checked) = match self.verify_user(tenant, identifier, password).await {
+            Ok(verified) => {
+                limiter().settle(&key, true, now);
+                verified
+            }
+            Err(PgError::Auth(e)) => {
+                limiter().settle(&key, false, now);
+                return Err(PgError::Auth(e));
+            }
+            // The database failed: not a guess, so not counted.
+            Err(e) => return Err(e),
+        };
         let token = crate::random_token("ses");
         let token_hash = crate::sha256(token.as_bytes());
+        // The session is written only while the password just checked is
+        // still the user's, under a share lock on their row (decision 0169). A
+        // password change either waits for this to commit, and then ends the
+        // session with the others, or commits first, and this sees the new
+        // hash and is refused.
+        let mut tx = self.pool.begin().await?;
+        let current: Option<i32> = sqlx::query_scalar(
+            "select 1 from users \
+             where tenant_id = $1 and username = $2 and password_hash = $3 for share",
+        )
+        .bind(user.tenant.as_str())
+        .bind(&user.username)
+        .bind(&checked)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() {
+            return Err(PgError::Auth(AuthError::InvalidCredentials));
+        }
         // expires_at is set from the database clock plus the shared session TTL,
         // so the durable store expires sessions exactly as the in-memory one
         // does (decision record 0043).
@@ -345,8 +533,9 @@ impl PgAccounts {
         .bind(user.tenant.as_str())
         .bind(&user.username)
         .bind(crate::SESSION_TTL_SECS as f64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok((user, SessionToken(token)))
     }
 

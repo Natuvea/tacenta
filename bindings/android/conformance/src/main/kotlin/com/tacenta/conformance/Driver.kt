@@ -158,7 +158,7 @@ private class Driver(private val scope: CoroutineScope) {
             JSONObject().put("address", addr(c.address()))
         }
         "find" -> JSONObject().put("address", client(cmd).find(cmd.getString("user"))?.let { addr(it) } ?: JSONObject.NULL)
-        "send" -> { client(cmd).send(parse(cmd.getString("to")), contentIn(cmd)); JSONObject() }
+        "send" -> JSONObject().put("sent", client(cmd).send(parse(cmd.getString("to")), contentIn(cmd)))
         "next" -> {
             val id = cmd.getString("id")
             client(cmd)
@@ -179,6 +179,8 @@ private class Driver(private val scope: CoroutineScope) {
                         .put("id", got.id).put("content", contentOut(got.content))
                         .put("text", (got.content as? Content.Text)?.text ?: JSONObject.NULL)
                     is Incoming.Unreadable -> JSONObject().put("kind", "unreadable").put("from", addr(got.from))
+                    is Incoming.Delivered -> JSONObject().put("kind", "delivered").put("to", addr(got.to))
+                        .put("id", got.id)
                     is Incoming.SessionsReset -> JSONObject().put("kind", "sessionsReset")
                 }
                 JSONObject().put("item", item)

@@ -27,8 +27,11 @@ native language:
   compiled to WebAssembly. See [sdk/typescript/README.md](sdk/typescript/README.md).
 - **Swift and Kotlin**: native bindings over the same Rust client via UniFFI.
   See [crates/tacenta-ffi/README.md](crates/tacenta-ffi/README.md).
-- **Rust**: the high-level client crate directly (`tacenta-client`): the tenant
-  handle, connect / send / receive.
+- **Rust**: the client crate directly (`tacenta-client`): `Tenant::connect`,
+  `sign_up` and `sign_in`, then `find`, `send`, `messages`, `change_password`
+  and `shutdown`, the same calls as every head. `crates/tacenta-client/examples/chat.rs` is a chat
+  that keeps its device between runs (`cargo run -p tacenta-client --example
+  chat -- bob alice`).
 
 Every head is tested against one surface manifest, so the heads stay at parity;
 [sdk/SURFACE.md](sdk/SURFACE.md) is the rendered grid. It is not yet packaged
@@ -49,10 +52,11 @@ kept honest across four documents:
 - [docs/claims.md](docs/claims.md): proven versus tested versus assumed,
   claim by claim. Its opening says which of them CI enforces on every push.
 - [docs/threat-model.md](docs/threat-model.md): what the system defends,
-  against whom, and its stated non-goals (metadata, signup throttling,
-  authorization logic that is proven of the specification and tested, not
-  refined, on the Rust apart from the directory trust core; sign-in is
-  rate-limited on the in-memory store path only).
+  against whom, and its stated non-goals and limits (metadata, user signup
+  capped per tenant per hour rather than stopped, authorization logic that is
+  proven of the specification and tested, not refined, on the Rust apart from
+  the directory trust core; the sign-in throttle counts in one server's
+  memory).
 - [docs/verification-tcb.md](docs/verification-tcb.md): the trusted
   computing base of the proofs: what a green proof assumes (Lean kernel,
   Charon/Aeneas, the spec being the intended one) and what it does not cover.
@@ -140,8 +144,11 @@ under its handle). Configuration comes from the environment, all optional:
 - `TACENTA_RELAY_PORT`: relay server port (default `4721`)
 - `TACENTA_ACCOUNTS_PORT`: account service port (default `4722`)
 - `TACENTA_PROVISIONING_PORT`: provisioning service port (default `4723`)
-- `TACENTA_DATA_DIR`: persist state here across restarts; loaded on start,
-  saved on Ctrl-C (default: none, state is in memory only). The server
+- `TACENTA_DATABASE_URL`: keep accounts in this PostgreSQL (the server must
+  be built with the `postgres` feature, as the deploy image is; default:
+  none, accounts are kept with the rest of the state)
+- `TACENTA_DATA_DIR`: persist state here across restarts (default: none,
+  state is in memory only; see below). The server
   creates a missing directory `0700` and writes its files `0600`; keep an
   existing directory owner-only too (`chmod 700`), because the server does
   not change one.
@@ -151,13 +158,23 @@ under its handle). Configuration comes from the environment, all optional:
   set both to serve TLS on every port (default: none, plaintext TCP)
 
 The account and provisioning services carry plaintext passwords and tokens,
-so serve them over TLS in any real deployment. Accounts (tenants, users, API
-keys, sessions) snapshot to `TACENTA_DATA_DIR` alongside the directory and
-relay, so they survive a restart; a durable store (versioned, incremental)
-is later work.
+so serve them over TLS in any real deployment.
 
-Persistence saves the whole state on graceful shutdown; a crash loses work
-since the last clean stop (crash-consistent persistence is future work).
+What survives a restart, with `TACENTA_DATA_DIR` set:
+
+- **The directory and the relay** (bindings, bundles, queued mail): every
+  change is appended to a journal in the data directory, and its reply waits
+  until the record is on disk. On start the server loads the last snapshot
+  and replays the journal after it, so nothing a client was told succeeded
+  is lost to a crash (`crates/tacenta-server/src/journal.rs`). Snapshots
+  (on shutdown, and every `TACENTA_SNAPSHOT_SECS`) only shorten the replay.
+- **Accounts** (tenants, users, API keys, sessions): in PostgreSQL when
+  `TACENTA_DATABASE_URL` is set, which is durable on its own. Without it
+  they are snapshotted beside the directory, but not journaled, so a crash
+  loses account changes since the last snapshot.
+
+Production runs PostgreSQL for accounts and a data directory for the rest;
+backing up both, and restoring them together, is in `deploy/README.md`.
 TLS encrypts the transport and authenticates the server; message content is
 end-to-end encrypted underneath regardless, so TLS is defence in depth.
 

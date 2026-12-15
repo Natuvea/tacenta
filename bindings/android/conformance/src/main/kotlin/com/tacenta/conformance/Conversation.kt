@@ -55,6 +55,9 @@ private suspend fun kindOf(call: suspend () -> Unit): String {
  *  to the next sign-in, with the same id, and is skipped as already stored. */
 private val stored: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+/** The ids of delivered notices the run was given (decision 0166). */
+private val notices: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
 /** The next item to arrive at [client] that is not already stored, within
  *  thirty seconds. */
 private suspend fun next(client: Client, what: String): Incoming {
@@ -63,8 +66,29 @@ private suspend fun next(client: Client, what: String): Incoming {
         val item = withTimeoutOrNull(30_000) { messages.next() ?: throw Mismatch("$what: the client was shut down") }
             ?: throw Mismatch("$what: nothing within 30 s")
         if (item is Incoming.Message && !stored.add(item.id)) continue
+        if (item is Incoming.Delivered) { notices.add(item.id); continue }
         return item
     }
+}
+
+/** One short ask at [client]. A delivered notice is recorded; anything
+ *  else here is a fault. */
+private suspend fun pollOnce(client: Client, what: String) {
+    val item = withTimeoutOrNull(500) { client.messages().next() } ?: return
+    if (item !is Incoming.Delivered) throw Mismatch("$what: $item while waiting for a receipt")
+    notices.add(item.id)
+}
+
+/** Decision 0166: the message [sent] (the id `send` returned) comes back to
+ *  the sender as a delivered notice, once the recipient has asked again. */
+private suspend fun expectDelivered(sender: Client, recipient: Client, sent: String, what: String) {
+    expect(sent.length == 32 && sent.all { it in '0'..'9' || it in 'a'..'f' }) { "$what: send returned $sent" }
+    repeat(60) {
+        if (sent in notices) return
+        pollOnce(recipient, what)
+        pollOnce(sender, what)
+    }
+    throw Mismatch("$what: no delivered notice for $sent")
 }
 
 private suspend fun nextMessage(client: Client, what: String): Incoming.Message {
@@ -114,7 +138,7 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
         expect(nobody == "notFound") { "a send to an unregistered address was refused as $nobody" }
         log("a send to an unregistered address was refused as $nobody")
 
-        alice.send(toBob, Content.Text("conformance: first contact"))
+        val firstId = alice.send(toBob, Content.Text("conformance: first contact"))
         val first = nextMessage(bob, "$b received")
         expectText(first, "conformance: first contact", "$b received")
         expect(first.from == alice.address()) { "from was ${show(first.from)}" }
@@ -122,6 +146,8 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
 
         bob.send(alice.address(), Content.Text("conformance: reply"))
         expectText(nextMessage(alice, "$a received"), "conformance: reply", "$a received")
+        expectDelivered(alice, bob, firstId, "$a told of delivery")
+        log("$a was told the first message was delivered ($firstId)")
         log("$a received the reply")
 
         // Content other than text arrives as sent, and content that breaks a
@@ -180,6 +206,19 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
         bob.send(alice.address(), Content.Text("conformance: healed"))
         expectText(nextMessage(alice, "$a after recovery"), "conformance: healed", "$a after recovery")
         log("the conversation continued both ways after recovery")
+
+        // A password change needs the current password, and the old one then
+        // stops signing in; the client carries on (decision 0169).
+        val wrongCurrent = kindOf { bob.changePassword("$password-wrong", "$password-new") }
+        expect(wrongCurrent == "signInRefused") { "a password change with a wrong current one was refused as $wrongCurrent" }
+        val weakNew = kindOf { bob.changePassword(password, "short") }
+        expect(weakNew == "weakPassword") { "a password change to a weak one was refused as $weakNew" }
+        bob.changePassword(password, "$password-new")
+        val oldPassword = kindOf { tenant.signIn(b, password) }
+        expect(oldPassword == "signInRefused") { "the old password after a change was refused as $oldPassword" }
+        bob.send(alice.address(), Content.Text("conformance: after a password change"))
+        expectText(nextMessage(alice, "$a after the password change"), "conformance: after a password change", "$a after the password change")
+        log("a password change with a wrong current one was refused as $wrongCurrent, to a weak one as $weakNew, and after the change the old one was refused as $oldPassword")
 
         // Stopping ends a waiting loop, and later calls are refused.
         coroutineScope {

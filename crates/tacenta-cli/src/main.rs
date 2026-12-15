@@ -716,7 +716,10 @@ fn init_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         eprintln!("    {}", path.display());
     }
     eprintln!();
-    eprintln!("  your API key is in the sample: keep the directory out of version control.");
+    eprintln!(
+        "  your API key is in {} (owner-only, git-ignored), not in the source.",
+        init::KEY_FILE
+    );
     eprintln!("  the README says how to build the SDK from a checkout and run the sample;");
     eprintln!("  there is no package to install yet, so that is the install line for now.");
     println!("\n  next:");

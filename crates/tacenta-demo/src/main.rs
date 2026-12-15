@@ -84,6 +84,7 @@ async fn run() -> std::io::Result<()> {
         registration_policy: None,
         close_tenant_lookup: false,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await?;
     let dir_addr = server.directory_addr()?;

@@ -42,6 +42,7 @@ async fn registrations_survive_a_restart() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
 
     let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -138,6 +139,7 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
 
     let server = Server::bind(&config).await.unwrap();
@@ -222,6 +224,7 @@ async fn a_truncated_snapshot_stops_the_server_starting() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
 
     // A clean snapshot first, so the file we damage is a real one.

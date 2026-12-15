@@ -52,7 +52,7 @@ export async function conversation(tenant, log = () => {}) {
     expect(nobody === "notFound", `a send to an unregistered address was refused as ${nobody}`);
     log(`a send to an unregistered address was refused as ${nobody}`);
 
-    await alice.send(toBob, "conformance: first contact");
+    const firstId = await alice.send(toBob, "conformance: first contact");
     const first = await nextMessage(bob, `${b} received`);
     expectText(first, "conformance: first contact", `${b} received`);
     expect(first.from === alice.address, `from was ${first.from}`);
@@ -61,6 +61,8 @@ export async function conversation(tenant, log = () => {}) {
     await bob.send(alice.address, "conformance: reply");
     expectText(await nextMessage(alice, `${a} received`), "conformance: reply", `${a} received`);
     log(`${a} received the reply`);
+    await expectDelivered(alice, bob, firstId, `${a} told of delivery`);
+    log(`${a} was told the first message was delivered (${firstId})`);
 
     // Content other than text arrives as sent, and content that breaks a
     // rule is refused before anything goes out (decision 0159).
@@ -116,6 +118,19 @@ export async function conversation(tenant, log = () => {}) {
     expectText(await nextMessage(alice, `${a} after recovery`), "conformance: healed", `${a} after recovery`);
     log(`the conversation continued both ways after recovery`);
 
+    // A password change needs the current password, and the old one then
+    // stops signing in; the client carries on (decision 0169).
+    const wrongCurrent = await kindOf(() => bob.changePassword(`${password}-wrong`, `${password}-new`));
+    expect(wrongCurrent === "signInRefused", `a password change with a wrong current one was refused as ${wrongCurrent}`);
+    const weakNew = await kindOf(() => bob.changePassword(password, "short"));
+    expect(weakNew === "weakPassword", `a password change to a weak one was refused as ${weakNew}`);
+    await bob.changePassword(password, `${password}-new`);
+    const oldPassword = await kindOf(() => tenant.signIn(b, password));
+    expect(oldPassword === "signInRefused", `the old password after a change was refused as ${oldPassword}`);
+    await bob.send(alice.address, "conformance: after a password change");
+    expectText(await nextMessage(alice, `${a} after the password change`), "conformance: after a password change", `${a} after the password change`);
+    log(`a password change with a wrong current one was refused as ${wrongCurrent}, to a weak one as ${weakNew}, and after the change the old one was refused as ${oldPassword}`);
+
     // Stopping ends a waiting loop, and later calls are refused.
     const loop = alice.messages().next();
     await alice.shutdown();
@@ -139,10 +154,28 @@ export async function conversation(tenant, log = () => {}) {
  */
 const stored = new Set();
 
+/** The ids of delivered notices the run was given (decision 0166). */
+const notices = new Set();
+
+/**
+ * One call in flight per client, kept when a short wait gives up on it: an
+ * abandoned call would still take the item it was waiting for.
+ */
+const inflight = new Map();
+function stepOf(client) {
+  let step = inflight.get(client);
+  if (!step) {
+    step = client.messages().next();
+    inflight.set(client, step);
+    step.then(() => inflight.delete(client), () => inflight.delete(client));
+  }
+  return step;
+}
+
 /** The next item to arrive at `client` that is not already stored, within thirty seconds. */
 async function next(client, what) {
   for (;;) {
-    const step = client.messages().next();
+    const step = stepOf(client);
     const timer = new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: nothing within 30 s`)), 30_000).unref());
     const got = await Promise.race([step, timer]);
     expect(!got.done, `${what}: the client was shut down`);
@@ -150,8 +183,35 @@ async function next(client, what) {
       if (stored.has(got.value.message.id)) continue;
       stored.add(got.value.message.id);
     }
+    if (got.value.kind === "delivered") {
+      notices.add(got.value.id);
+      continue;
+    }
     return got.value;
   }
+}
+
+/** One short ask at `client`. A delivered notice is recorded; anything else here is a fault. */
+async function pollOnce(client, what) {
+  const step = stepOf(client);
+  let timer;
+  const quiet = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 500); });
+  const got = await Promise.race([step, quiet]);
+  clearTimeout(timer);
+  if (got === null || got.done) return;
+  expect(got.value.kind === "delivered", `${what}: ${JSON.stringify(got.value)} while waiting for a receipt`);
+  notices.add(got.value.id);
+}
+
+/** Decision 0166: the message `sent` (the id `send` returned) comes back to the sender as a delivered notice, once the recipient has asked again. */
+async function expectDelivered(sender, recipient, sent, what) {
+  expect(/^[0-9a-f]{32}$/.test(sent), `${what}: send returned ${sent}`);
+  for (let i = 0; i < 60; i++) {
+    if (notices.has(sent)) return;
+    await pollOnce(recipient, what);
+    await pollOnce(sender, what);
+  }
+  throw new Error(`${what}: no delivered notice for ${sent}`);
 }
 
 async function nextMessage(client, what) {

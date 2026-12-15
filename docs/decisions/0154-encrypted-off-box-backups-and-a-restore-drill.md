@@ -28,7 +28,7 @@ have lost every queued message, every registration and every account.
 
 ## Decision
 
-1. **`deploy/backup/tacenta-backup.sh`**, run by `tacenta-backup.timer`
+1. **A backup script** (in the private deployment), run by `tacenta-backup.timer`
    every fifteen minutes, writes one archive holding the data directory and a
    `pg_dump` of the accounts database.
 2. **The copy restores.** Snapshot files are replaced by rename, so each is
@@ -47,7 +47,7 @@ have lost every queued message, every registration and every account.
    bucket exists. Then the box gets credentials that can write and nothing
    else, the bucket keeps versions under object lock for the retention
    period, and it sits with another provider or region than the box.
-5. **A restore drill that runs**, `deploy/backup/drill.sh`, and is the
+5. **A restore drill that runs**, a script in the private deployment, and is the
    evidence for this record. It runs on loopback with Docker:
    - server A on PostgreSQL A: users queue mail, a backup is taken, more is
      sent;

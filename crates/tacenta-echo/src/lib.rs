@@ -149,11 +149,17 @@ impl EchoBot {
     /// did go out is not reported.
     pub async fn serve_once(&mut self) -> Result<usize> {
         let messages = self.client.receive().await?;
+        // A bot has no use for delivered notices: take them, so they are
+        // not kept and saved (decision 0166).
+        let _ = self.client.delivered();
         let mut echoed = 0;
         let mut first_error = None;
         for message in messages {
             match self.client.send(&message.from, &message.plaintext).await {
-                Ok(()) => echoed += 1,
+                Ok(_) => echoed += 1,
+                // Too many replies still waiting for their receipts: this
+                // one is not sent, and the bot carries on (decision 0166).
+                Err(tacenta_client::Error::OutboxFull) => {}
                 Err(e) => {
                     let fatal = matches!(
                         e,

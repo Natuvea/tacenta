@@ -67,6 +67,14 @@
           "kotlin": "Client.send"
         },
         {
+          "name": "changePassword",
+          "about": "Change this user's password, given the current one. Every other session ends; this device carries on.",
+          "rust": "Client::change_password",
+          "typescript": "Client.changePassword",
+          "swift": "Client.changePassword",
+          "kotlin": "Client.changePassword"
+        },
+        {
           "name": "messages",
           "about": "What arrives, in order: messages, each with a stable id, and a notice when a message from someone could not be read.",
           "rust": "Client::messages",

@@ -32,7 +32,8 @@ let keep = KeepState(sink: fileStateSink(path: statePath),
 let client = try await tenant.signIn(username: "alice", password: password, keep: keep)
 
 if let bob = try await client.find(username: "bob") {
-    try await client.send(to: bob, content: .text(text: "hello"))
+    let sent = try await client.send(to: bob, content: .text(text: "hello"))
+    showSent(sent)
 }
 
 Task {
@@ -40,6 +41,7 @@ Task {
         switch item {
         case let .message(from, content, id): store(id, from, content)
         case let .unreadable(from): tellUser("a message from \(from.user) could not be read")
+        case let .delivered(_, id): showDelivered(id)
         case .sessionsReset: showQuietLine("Some earlier messages can't be shown on this phone.")
         }
     }
@@ -48,7 +50,7 @@ Task {
 
 That is the whole surface an app uses (decision 0157): `Tenant.connect`,
 `signUp`, `signIn`, and on the client `address()`, `find`, `send`,
-`messages()` and `shutdown()`. Delivery, resends, reconnecting, saving the
+`messages()`, `changePassword` and `shutdown()`. Delivery, resends, reconnecting, saving the
 state and recovering from an older copy of it happen inside. Every call is
 `async`, and the work runs on the SDK's own threads, so awaiting from the
 main actor is fine. A local development gateway is
@@ -81,11 +83,11 @@ save that fails refuses that call. Without a `KeepState`, the device lasts as
 long as the client. A sink of your own (the generated `StateSink` protocol)
 can write the state in the same transaction as your messages.
 
-The saved state is sealed: authenticated under the store's key and bound to
-its counter, so an older copy put back is caught and recovered from. It is
-not encrypted as a whole (the messages it carries are), so keep the file
-app-private with data protection (`.completeUntilFirstUserAuthentication`),
-and never in a backup that leaves the device.
+The saved state is sealed: encrypted and authenticated under the store's
+key and bound to its counter, so the file alone cannot be read and an older
+copy put back is caught and recovered from. Keep the file app-private all the
+same, with data protection (`.completeUntilFirstUserAuthentication`), and out
+of backups that leave the device: a restored copy is an older state.
 
 The package ships `KeychainSecureStore`, a `SecureStore` on the Keychain: a
 32-byte wrapping key and a counter that only goes up, as generic-password items
@@ -120,9 +122,9 @@ the app to show, and a payment request is data the app acts on itself. The
 accuracy, label, memo and reference may be left out.
 
 ```swift
-try await client.send(to: bob, content: .location(latitude: 51.5007, longitude: -0.1246,
+_ = try await client.send(to: bob, content: .location(latitude: 51.5007, longitude: -0.1246,
                                                   accuracyMeters: nil, label: "Westminster"))
-try await client.send(to: bob, content: .paymentRequest(amount: 1250, currency: "EUR",
+_ = try await client.send(to: bob, content: .paymentRequest(amount: 1250, currency: "EUR",
                                                         memo: "dinner", reference: nil))
 
 switch content {
@@ -142,6 +144,15 @@ but cannot be read here, for example after an older copy of the state was put
 back. The notice comes once per sender until one of their messages reads
 again; tell the user, and the conversation goes on with the next message
 either way.
+
+`.delivered(to:id:)` says a message this device sent has arrived on the
+recipient's device: `id` is what `send` returned. Until it comes, the
+message is on its way; the server keeps it until the recipient's device
+takes it, so there is no "failed" after `send` returns. Like a message, it
+comes again after a restart if the app stopped before asking for the next
+item, so mark the message delivered by `id`. While too many sent messages
+are still waiting for theirs, `send` is refused with `RateLimited` and
+nothing is sent; try again later (decision 0166).
 
 `.sessionsReset` comes first, before anything else, when signing in
 discarded this device's conversations: its saved state was found older than

@@ -19,7 +19,9 @@
 
 use crate::secure_store::{SecureStore, SecureStoreError};
 use rand::TryRngCore;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Write;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -114,6 +116,7 @@ fn backend(reason: &str) -> SecureStoreError {
     SecureStoreError::Backend(reason.to_owned())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn unavailable(reason: String) -> SecureStoreError {
     SecureStoreError::Unavailable(reason)
 }
@@ -148,12 +151,14 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct Ran {
     code: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run(program: &str, args: &[&str], input: &str) -> Result<Ran, SecureStoreError> {
     let mut child = Command::new(program)
         .args(args)

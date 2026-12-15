@@ -74,6 +74,7 @@ fn server_config(data_dir: &std::path::Path) -> Config {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     }
 }
 
@@ -1607,7 +1608,7 @@ async fn a_full_disk_refuses_and_loses_nothing_acknowledged() {
         )
         .await
         {
-            Ok(Ok(())) => acknowledged.push(text.into_bytes()),
+            Ok(Ok(_)) => acknowledged.push(text.into_bytes()),
             Ok(Err(_)) | Err(_) => break,
         }
     }

@@ -52,8 +52,8 @@ fn core_address(a: Address) -> CoreAddress {
     }
 }
 
-/// What arrives, in order. Within one delivery, notices come before the
-/// messages that arrived with them.
+/// What arrives, in order. Within one delivery, `Unreadable` notices come
+/// first, then the messages, then the `Delivered` notices.
 ///
 /// The message's fields sit on the case itself rather than in a `Message`
 /// record: UniFFI's Kotlin nests each case as a class inside `Incoming`, and
@@ -74,6 +74,12 @@ pub enum Incoming {
     /// restored. Given once per sender until one of their messages reads
     /// again.
     Unreadable { from: Address },
+    /// A message this device sent arrived on `to`'s device: `id` is what
+    /// `send` returned (decision 0166). Given again if the app restarts
+    /// before it asks for the next item, so mark it by id. Until this, a
+    /// sent message is on its way; the server keeps it until the
+    /// recipient's device takes it.
+    Delivered { to: Address, id: String },
     /// This device's sessions were discarded at sign-in: its saved state
     /// was found older than one already seen, by the secure store's counter
     /// or by a record this device signed that the server showed (decision
@@ -95,6 +101,10 @@ impl From<CoreIncoming> for Incoming {
             },
             CoreIncoming::Unreadable { from } => Incoming::Unreadable {
                 from: address_of(&from),
+            },
+            CoreIncoming::Delivered { to, id } => Incoming::Delivered {
+                to: address_of(&to),
+                id,
             },
             CoreIncoming::SessionsReset => Incoming::SessionsReset,
         }
@@ -404,9 +414,9 @@ impl CoreSecureStore for FfiKeyStore {
 /// once, at sign-in. `save` returns only once the bytes are durable; throw to
 /// refuse the operation the save was for. `load` returns what was saved
 /// last, or nil if nothing was; throw if it cannot tell, which stops the
-/// sign-in rather than start a new identity over the saved one. The seal
-/// authenticates the device's keys but does not encrypt them, so keep the
-/// bytes private. Called on the SDK's own threads: do not touch the UI or
+/// sign-in rather than start a new identity over the saved one. The bytes
+/// are encrypted and authenticated under the secure store's key (decision
+/// 0167); keep them private all the same. Called on the SDK's own threads: do not touch the UI or
 /// call back into a `Client`. `fileStateSink` is ready made.
 #[uniffi::export(with_foreign)]
 pub trait StateSink: Send + Sync {
@@ -577,7 +587,10 @@ impl Tenant {
                 .map_err(ClientError::from)
         })
         .await?;
-        Ok(Arc::new(Client { inner: client }))
+        Ok(Arc::new(Client {
+            inner: client,
+            inflight: Arc::new(Mutex::new(None)),
+        }))
     }
 }
 
@@ -585,6 +598,11 @@ impl Tenant {
 #[derive(uniffi::Object)]
 pub struct Client {
     inner: CoreClient,
+    /// The one `Messages.next` in flight, across every stream of this
+    /// client. A caller that is cancelled drops its clone; the item lands
+    /// here and the next call returns it, whichever stream makes that call,
+    /// so a stream replaced after a cancelled wait loses nothing.
+    inflight: Arc<Mutex<Option<Next>>>,
 }
 
 /// Released by the app: a receive still waiting ends, so a client the app
@@ -618,12 +636,33 @@ impl Client {
     /// Send `content` to `to`. Content that breaks a rule is refused with
     /// `InvalidArgument` and nothing is sent. Kept and resent until the
     /// recipient's device confirms it: once this returns, do not send it
-    /// again, even after a network failure.
-    pub async fn send(&self, to: Address, content: Content) -> Result<(), ClientError> {
+    /// again, even after a network failure. Returns the message's id, which
+    /// `Incoming.Delivered` names when it arrives (decision 0166). Refused
+    /// with `RateLimited` while too many sent messages await their receipts.
+    pub async fn send(&self, to: Address, content: Content) -> Result<String, ClientError> {
         let inner = self.inner.clone();
         on_runtime(async move {
             inner
                 .send(&core_address(to), CoreContent::from(content))
+                .await
+                .map_err(ClientError::from)
+        })
+        .await
+    }
+
+    /// Change this user's password (decision 0169). Ask the person for their
+    /// current password as well as the new one. Every other session ends.
+    /// A wrong `current` is `SignInRefused` (`RateLimited` after too many), a
+    /// weak `new` is `WeakPassword`. This device carries on as it was. If it
+    /// fails with a network error the server may have made the change: the
+    /// device then tries the new password if the old one is refused when it
+    /// signs itself in again, and trying the change again is
+    /// `SignInRefused` if it went through.
+    pub async fn change_password(&self, current: String, new: String) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner
+                .change_password(&current, &new)
                 .await
                 .map_err(ClientError::from)
         })
@@ -637,8 +676,7 @@ impl Client {
     pub fn messages(self: Arc<Self>) -> Arc<Messages> {
         Arc::new(Messages {
             inner: Arc::new(Mutex::new(self.inner.messages())),
-            _client: self,
-            inflight: Arc::new(Mutex::new(None)),
+            client: self,
         })
     }
 
@@ -660,10 +698,8 @@ type Next = Shared<Pin<Box<dyn Future<Output = Result<Option<Incoming>, ClientEr
 #[derive(uniffi::Object)]
 pub struct Messages {
     inner: Arc<Mutex<CoreMessages>>,
-    _client: Arc<Client>,
-    /// The one `next` in flight. A caller that is cancelled drops its clone;
-    /// the item lands here and the next call returns it, so nothing is lost.
-    inflight: Arc<Mutex<Option<Next>>>,
+    /// Holds the client, and with it the wait in flight (`Client::inflight`).
+    client: Arc<Client>,
 }
 
 #[uniffi::export]
@@ -671,8 +707,25 @@ impl Messages {
     /// The next thing to arrive, waiting for it; nil once the client is shut
     /// down.
     pub async fn next(&self) -> Result<Option<Incoming>, ClientError> {
+        loop {
+            if let Some(item) = self.take_next().await? {
+                return item;
+            }
+        }
+    }
+}
+
+impl Messages {
+    /// Wait for the wait in flight (starting one if none is), then take its
+    /// result: `Some` for the one caller that finds it still in the slot,
+    /// `None` for one that another caller beat to it, which waits again. So
+    /// each item goes to one caller, even with two streams waiting at once.
+    /// The end (shut down) is given to every caller.
+    async fn take_next(
+        &self,
+    ) -> Result<Option<Result<Option<Incoming>, ClientError>>, ClientError> {
         let pending = {
-            let mut slot = self.inflight.lock().await;
+            let mut slot = self.client.inflight.lock().await;
             match slot.as_ref() {
                 Some(pending) => pending.clone(),
                 None => {
@@ -694,13 +747,17 @@ impl Messages {
                 }
             }
         };
-        let item = pending.await;
-        // Delivered: the next call starts a fresh wait.
-        let mut slot = self.inflight.lock().await;
-        if slot.as_ref().is_some_and(|p| p.peek().is_some()) {
-            *slot = None;
+        let item = pending.clone().await;
+        if matches!(item, Ok(None)) {
+            return Ok(Some(item));
         }
-        item
+        // Delivered: the next call starts a fresh wait.
+        let mut slot = self.client.inflight.lock().await;
+        if slot.as_ref().is_some_and(|p| p.ptr_eq(&pending)) {
+            *slot = None;
+            return Ok(Some(item));
+        }
+        Ok(None)
     }
 }
 

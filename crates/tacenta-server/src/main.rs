@@ -119,6 +119,14 @@ fn config_from_env() -> Config {
     {
         config.registration_max_per_hour = Some(n);
     }
+    // New users one tenant may create per hour (decision 0168); unset uses the
+    // built-in default, and zero refuses every user signup.
+    if let Some(n) = std::env::var("TACENTA_USER_SIGNUPS_PER_TENANT_HOUR")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        config.user_signups_per_tenant_hour = Some(n);
+    }
     // The per-listener connection cap; unset uses the built-in default.
     // Set it below the node's file-descriptor budget on a public listener.
     if let Some(n) = std::env::var("TACENTA_MAX_CONNECTIONS")

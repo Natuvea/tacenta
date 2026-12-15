@@ -40,6 +40,7 @@ async fn start() -> std::net::SocketAddr {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();
@@ -188,6 +189,7 @@ async fn registering_again_clears_a_stale_pool() {
     let bob_r = DeviceAddr::new("+bob", 1);
     let identity = CryptoProvider::identity_key(&bob);
     let first = now(CryptoProvider::publish_bundle(&mut bob, &mut rng)).unwrap();
+    let first_bytes = first.clone();
 
     let mut dir = DirConnection::connect(dir_addr).await.unwrap();
     dir.register(&bob_r, identity.clone(), first, |ch| {
@@ -202,8 +204,12 @@ async fn registering_again_clears_a_stale_pool() {
     .unwrap();
 
     // A new bundle carries a new signed prekey, so the pooled bundle built
-    // against the old one must not be served afterwards.
+    // against the old one must not be served afterwards. A new bundle comes
+    // from a new prekey store; publishing again from the same store gives
+    // the same bytes, which keep the pool (decision 0165).
+    CryptoProvider::discard_prekeys(&mut bob);
     let second = now(CryptoProvider::publish_bundle(&mut bob, &mut rng)).unwrap();
+    assert_ne!(first_bytes, second, "a new store publishes a new bundle");
     assert_eq!(
         dir.register(&bob_r, identity, second.clone(), |ch| {
             bob.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())

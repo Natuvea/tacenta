@@ -99,11 +99,42 @@ impl AccountServer {
                     Err(_) => AccountResponse::ServerError,
                 }
             }
+            AccountRequest::ChangePassword {
+                api_key,
+                identifier,
+                password,
+                new_password,
+            } => {
+                let tenant = match self.store.tenant_by_api_key(&api_key).await {
+                    Ok(Some(tenant)) => tenant,
+                    Ok(None) => return AccountResponse::UnknownTenant,
+                    Err(_) => return AccountResponse::ServerError,
+                };
+                // Answered as sign-in is, so it tells a caller no more than
+                // sign-in does (decision 0169).
+                match self
+                    .store
+                    .change_password(&tenant, &identifier, &password, &new_password)
+                    .await
+                {
+                    Ok(()) => AccountResponse::PasswordChanged,
+                    Err(StoreError::Auth(AuthError::RateLimited)) => AccountResponse::RateLimited,
+                    Err(StoreError::Auth(_)) => AccountResponse::SignInRefused,
+                    Err(StoreError::Signup(e)) => refuse_signup(e),
+                    Err(_) => AccountResponse::ServerError,
+                }
+            }
         }
     }
 }
 
 fn refuse_signup(error: tacenta_accounts::SignupError) -> AccountResponse {
+    // The hourly cap on a tenant's new users is its own answer (decision
+    // 0168), so an app can say "try again later" rather than "pick another
+    // name".
+    if error == tacenta_accounts::SignupError::RateLimited {
+        return AccountResponse::RateLimited;
+    }
     match error.reason() {
         Some(reason) => AccountResponse::SignupRefused { reason },
         None => AccountResponse::UnknownTenant,
@@ -290,6 +321,24 @@ impl AccountConnection {
             api_key: api_key.to_owned(),
             identifier: identifier.to_owned(),
             password: password.to_owned(),
+        })
+        .await
+    }
+
+    /// Change a user's password (decision 0169): `password` is the current
+    /// one. Answers `PasswordChanged`, or as sign-in refuses.
+    pub async fn change_password(
+        &mut self,
+        api_key: &str,
+        identifier: &str,
+        password: &str,
+        new_password: &str,
+    ) -> std::io::Result<AccountResponse> {
+        self.exchange(&AccountRequest::ChangePassword {
+            api_key: api_key.to_owned(),
+            identifier: identifier.to_owned(),
+            password: password.to_owned(),
+            new_password: new_password.to_owned(),
         })
         .await
     }

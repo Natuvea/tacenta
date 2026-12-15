@@ -41,6 +41,7 @@ async fn a_periodic_snapshot_is_written_while_serving() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     };
 
     let server = Server::bind(&config).await.unwrap();

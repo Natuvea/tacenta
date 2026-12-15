@@ -70,6 +70,7 @@ impl Running {
             registration_policy: None,
             close_tenant_lookup: true,
             max_connections: None,
+            user_signups_per_tenant_hour: None,
         };
         let server = Server::bind(&config).await.unwrap();
         let directory = server.directory_addr().unwrap();
@@ -528,13 +529,25 @@ async fn an_older_sealed_restore_makes_every_earlier_bundle_unusable() {
 }
 
 /// Control: restoring the latest sealed state resumes as before: the prekeys, the
-/// multi-use bundle bytes and the sessions are as they were.
+/// multi-use bundle bytes and the sessions are as they were. The state was
+/// encrypted, so this is also the round trip of the encryption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_latest_sealed_restore_resumes_as_before() {
     let mut f = fixture().await;
     f.bob.send(&addr("+alice"), b"b-1").await.unwrap();
     assert_eq!(f.alice.receive().await.unwrap()[0].plaintext, b"b-1");
     let blob_latest = f.bob.export_state_sealed().await.unwrap();
+    // The sealed state is encrypted, not only authenticated: no 16 bytes of
+    // the plain state (the identity key, the sessions, the prekeys) are in it.
+    let plain = f.bob.export_state().await.unwrap();
+    assert!(plain.len() > 1000, "a plain state of {} bytes", plain.len());
+    let shared = plain[3..]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter(|c| blob_latest.windows(16).any(|w| w == c.as_slice()))
+        .count();
+    assert_eq!(shared, 0, "pieces of the plain state in the sealed one");
     drop(f.bob);
 
     let mut bob =
@@ -555,6 +568,42 @@ async fn the_latest_sealed_restore_resumes_as_before() {
     f.alice.send(&addr("+bob"), b"a-1").await.unwrap();
     let got = bob.drain().await.unwrap();
     assert_eq!(got[0].plaintext, b"a-1", "the session continued");
+    f.run.shutdown().await;
+}
+
+/// Decision 0165: a restore registers the same bundle, which keeps the pool,
+/// then deposits, which replaces it. After two restores the device has
+/// trimmed the first batch from its store (decision 0161), so the directory
+/// must serve only the latest batch and the multi-use bundle, and each of
+/// them opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_restore_deposit_replaces_the_pool() {
+    let f = fixture().await;
+    let mut blob = f.bob.export_state_sealed().await.unwrap();
+    drop(f.bob);
+    let mut bob = None;
+    for _ in 0..2 {
+        drop(bob.take());
+        let b =
+            DefaultClient::connect_with_state_sealed(&f.run.cfg("+bob"), &blob, f.store.clone())
+                .await
+                .unwrap();
+        assert_eq!(b.restore_outcome(), RestoreOutcome::Resumed);
+        blob = b.export_state_sealed().await.unwrap();
+        bob = Some(b);
+    }
+    let mut bob = bob.unwrap();
+    let served = take_all(f.run.directory, "+bob").await;
+    assert_eq!(served.len(), 33, "the latest batch and the multi-use one");
+    assert_eq!(
+        served.last(),
+        f.r.last(),
+        "the multi-use bundle is unchanged"
+    );
+    assert_eq!(
+        opened_by(&f.run, &mut bob, "+bob", &served, "+tester").await,
+        33
+    );
     f.run.shutdown().await;
 }
 

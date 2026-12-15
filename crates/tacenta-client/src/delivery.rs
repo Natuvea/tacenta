@@ -110,9 +110,22 @@ pub(crate) struct Pending {
 /// [`Delivery::unconfirmed`] but sent no more until a restore.
 pub(crate) const RESENDS_MAX: u32 = 10;
 
-/// The most messages kept waiting; beyond it the oldest that has used up
-/// its resends is dropped, then the oldest of all.
+/// The most messages kept waiting. When it is reached, the oldest that has
+/// used up its resends stops being kept (its id is remembered, so a late
+/// receipt still reports it); if every one is still being resent, a send is
+/// refused instead (decision 0166). One recipient may hold at most a quarter
+/// of it, so a contact who never comes online cannot stop sends to others.
 pub(crate) const OUTBOX_MAX: usize = 4096;
+
+/// The ids of messages no longer kept, remembered so that a receipt that
+/// arrives later still gives a delivered notice.
+pub(crate) const GIVEN_UP_MAX: usize = 1024;
+
+/// The delivered notices kept until the app has had them: one for every
+/// message kept or remembered, so a poll that confirms all of them loses
+/// none. Only a caller that never takes them reaches it, and then the
+/// oldest goes.
+pub(crate) const NOTICES_MAX: usize = OUTBOX_MAX + GIVEN_UP_MAX;
 
 /// The ciphertexts remembered as decrypted, to drop a resent copy.
 pub(crate) const SEEN_MAX: usize = 8192;
@@ -136,18 +149,77 @@ pub(crate) struct Delivery {
     /// Polls this process has made: the outbox's clock. There is no clock
     /// here that every head (Rust, Swift, Kotlin, the Node module) shares.
     pub polls: u64,
+    /// Messages the outbox stopped keeping, oldest first (decision 0166).
+    given_up: VecDeque<(DeviceAddr, MsgId)>,
+    /// Delivered notices not yet handed to the app, oldest first.
+    notices: Vec<(DeviceAddr, MsgId)>,
+    /// Delivered notices handed over at the last poll, kept until the next
+    /// one so a crash in between hands them over again, as messages are
+    /// (decision 0153).
+    notices_handed: Vec<(DeviceAddr, MsgId)>,
+    /// A smaller outbox for tests; [`OUTBOX_MAX`] otherwise. Not saved.
+    pub cap: Option<usize>,
 }
 
 impl Delivery {
-    /// Keep a sent framed message until it is confirmed.
+    fn cap(&self) -> usize {
+        self.cap.unwrap_or(OUTBOX_MAX)
+    }
+
+    /// The most messages one recipient may have waiting.
+    fn peer_cap(&self) -> usize {
+        (self.cap() / 4).max(1)
+    }
+
+    /// Where a message to `to` would make room, if it must: among `to`'s own
+    /// messages when it has its share, else among all when the outbox is
+    /// full; `None` when there is room already.
+    fn crowded(&self, to: &DeviceAddr) -> Option<bool> {
+        if self.outbox.iter().filter(|p| &p.to == to).count() >= self.peer_cap() {
+            Some(true)
+        } else if self.outbox.len() >= self.cap() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// The oldest message that has used up its resends, among `to`'s own
+    /// or among all.
+    fn exhausted(&self, to: &DeviceAddr, own: bool) -> Option<usize> {
+        self.outbox
+            .iter()
+            .position(|p| p.attempts >= RESENDS_MAX && (!own || &p.to == to))
+    }
+
+    /// Whether another message to `to` can be kept: there is room, or a
+    /// message that has used up its resends can make way. Checked before a
+    /// send advances anything, so a refused send costs nothing (decision
+    /// 0166).
+    pub fn has_room(&self, to: &DeviceAddr) -> bool {
+        match self.crowded(to) {
+            None => true,
+            Some(own) => self.exhausted(to, own).is_some(),
+        }
+    }
+
+    /// Whether a notice handed over is still to be released.
+    pub fn has_handed_notices(&self) -> bool {
+        !self.notices_handed.is_empty()
+    }
+
+    /// Keep a sent framed message until it is confirmed. Without room, the
+    /// oldest message that has used up its resends stops being kept;
+    /// [`has_room`](Self::has_room) said there is one.
     pub fn keep(&mut self, to: DeviceAddr, id: MsgId, ciphertext: Vec<u8>) {
-        if self.outbox.len() >= OUTBOX_MAX {
-            let drop_at = self
-                .outbox
-                .iter()
-                .position(|p| p.attempts >= RESENDS_MAX)
-                .unwrap_or(0);
-            self.outbox.remove(drop_at);
+        if let Some(own) = self.crowded(&to)
+            && let Some(at) = self.exhausted(&to, own)
+        {
+            let gone = self.outbox.remove(at);
+            if self.given_up.len() >= GIVEN_UP_MAX {
+                self.given_up.pop_front();
+            }
+            self.given_up.push_back((gone.to, gone.id));
         }
         self.outbox.push(Pending {
             to,
@@ -163,11 +235,49 @@ impl Delivery {
         self.outbox.retain(|p| !(&p.to == to && &p.id == id));
     }
 
-    /// A receipt from `from`: those of its ids sent to it are delivered.
-    /// Ids it was not sent are ignored, so a peer can confirm only its own.
-    pub fn confirm(&mut self, from: &DeviceAddr, ids: &[MsgId]) {
-        self.outbox
-            .retain(|p| !(&p.to == from && ids.contains(&p.id)));
+    /// A receipt from `from`: those of its ids sent to it are delivered, and
+    /// each gives one notice. Ids it was not sent are ignored, so a peer can
+    /// confirm only its own. Returns whether anything changed.
+    pub fn confirm(&mut self, from: &DeviceAddr, ids: &[MsgId]) -> bool {
+        let mut done = Vec::new();
+        self.outbox.retain(|p| {
+            let hit = &p.to == from && ids.contains(&p.id);
+            if hit {
+                done.push(p.id);
+            }
+            !hit
+        });
+        self.given_up.retain(|(to, id)| {
+            let hit = to == from && ids.contains(id);
+            if hit {
+                done.push(*id);
+            }
+            !hit
+        });
+        let changed = !done.is_empty();
+        for id in done {
+            if self.notices.len() >= NOTICES_MAX {
+                self.notices.remove(0);
+            }
+            self.notices.push((from.clone(), id));
+        }
+        changed
+    }
+
+    /// The delivered notices not yet handed over, oldest first. They are
+    /// kept (and saved) until [`release_notices`](Self::release_notices).
+    pub fn take_notices(&mut self) -> Vec<(DeviceAddr, MsgId)> {
+        let out = std::mem::take(&mut self.notices);
+        self.notices_handed.extend(out.iter().cloned());
+        out
+    }
+
+    /// The app has had the notices handed over before: forget them. Returns
+    /// whether there were any.
+    pub fn release_notices(&mut self) -> bool {
+        let had = !self.notices_handed.is_empty();
+        self.notices_handed.clear();
+        had
     }
 
     /// The messages to resend at this poll, each marked as sent again.
@@ -248,9 +358,15 @@ impl Delivery {
     /// inbox section: `u32` count of outbox entries, each `lp(user) ||
     /// device (u32) || id (16) || attempts (u32) || lp(ciphertext)`; then
     /// `u32` count of seen entries, each `lp(cid) || flag (u8)` and, when
-    /// the flag is 1, `lp(user) || device (u32) || id (16)`. Receipts owed
-    /// are not saved: the sender's resend makes them owed again.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    /// the flag is 1, `lp(user) || device (u32) || id (16)`. Then, only
+    /// when either is non-empty (so a state with neither reads in older
+    /// clients), `u32` count of ids no longer kept and `u32` count of
+    /// delivered notices (those handed over first), each `lp(user) ||
+    /// device (u32) || id (16)` (decision 0166). Receipts owed are not
+    /// saved: the sender's resend makes them owed again. Notices already
+    /// handed over are left out of an app's own export (`handed` false),
+    /// which says the app has had them, as for messages (decision 0153).
+    pub fn encode(&self, out: &mut Vec<u8>, handed: bool) {
         out.extend_from_slice(&(self.outbox.len() as u32).to_be_bytes());
         for p in &self.outbox {
             put_lp(out, p.to.user.as_bytes());
@@ -270,6 +386,18 @@ impl Delivery {
                     out.extend_from_slice(&from.device.to_be_bytes());
                     out.extend_from_slice(id);
                 }
+            }
+        }
+        let handed: &[(DeviceAddr, MsgId)] = if handed { &self.notices_handed } else { &[] };
+        let notices: Vec<&(DeviceAddr, MsgId)> = handed.iter().chain(self.notices.iter()).collect();
+        if !self.given_up.is_empty() || !notices.is_empty() {
+            out.extend_from_slice(&(self.given_up.len() as u32).to_be_bytes());
+            for (to, id) in &self.given_up {
+                put_addr_id(out, to, id);
+            }
+            out.extend_from_slice(&(notices.len() as u32).to_be_bytes());
+            for (to, id) in notices {
+                put_addr_id(out, to, id);
             }
         }
     }
@@ -316,8 +444,47 @@ impl Delivery {
             d.saw(cid, framed);
             r0 = r;
         }
-        r0.is_empty().then_some(d)
+        if r0.is_empty() {
+            return Some(d);
+        }
+        // Restored notices are all handed over again: the app may not have
+        // had them.
+        let (count, mut r) = take_u32(r0)?;
+        for _ in 0..count {
+            let (entry, rest) = take_addr_id(r)?;
+            if d.given_up.len() >= GIVEN_UP_MAX {
+                return None;
+            }
+            d.given_up.push_back(entry);
+            r = rest;
+        }
+        // Handed and new together may be up to twice the bound; past that
+        // the oldest go, as in `confirm`, rather than the whole state.
+        let (count, mut r) = take_u32(r)?;
+        for _ in 0..count {
+            let (entry, rest) = take_addr_id(r)?;
+            if d.notices.len() >= 2 * NOTICES_MAX {
+                d.notices.remove(0);
+            }
+            d.notices.push(entry);
+            r = rest;
+        }
+        r.is_empty().then_some(d)
     }
+}
+
+fn put_addr_id(out: &mut Vec<u8>, to: &DeviceAddr, id: &MsgId) {
+    put_lp(out, to.user.as_bytes());
+    out.extend_from_slice(&to.device.to_be_bytes());
+    out.extend_from_slice(id);
+}
+
+fn take_addr_id(b: &[u8]) -> Option<((DeviceAddr, MsgId), &[u8])> {
+    let (user, r) = take_lp(b)?;
+    let (device, r) = take_u32(r)?;
+    let (id, r) = r.split_first_chunk::<16>()?;
+    let to = DeviceAddr::new(std::str::from_utf8(user).ok()?.to_owned(), device);
+    Some(((to, *id), r))
 }
 
 fn put_lp(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -400,7 +567,7 @@ mod tests {
         assert_eq!(d.unconfirmed(), 1, "kept, though no longer resent");
 
         let mut saved = Vec::new();
-        d.encode(&mut saved);
+        d.encode(&mut saved, true);
         let mut restored = Delivery::decode(&saved).expect("decodes");
         assert_eq!(
             restored.due().len(),
@@ -433,7 +600,7 @@ mod tests {
         assert!(d.seen_before(&format!("c{}", SEEN_MAX + 9)));
         d.saw("framed".into(), Some((addr("+a"), [5; 16])));
         let mut saved = Vec::new();
-        d.encode(&mut saved);
+        d.encode(&mut saved, true);
         let mut restored = Delivery::decode(&saved).expect("decodes");
         assert!(restored.seen_before("framed"));
         assert_eq!(restored.take_receipts(), vec![(addr("+a"), vec![[5; 16]])]);
@@ -474,21 +641,133 @@ mod tests {
         }
     }
 
+    fn nth(i: usize) -> MsgId {
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        id
+    }
+
     #[test]
     fn the_outbox_is_bounded_dropping_what_stopped_resending_first() {
         let mut d = Delivery::default();
+        let peers = ["+a", "+b", "+c", "+d"];
         for i in 0..OUTBOX_MAX {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            d.keep(addr("+a"), id, vec![]);
+            d.keep(addr(peers[i % 4]), nth(i), vec![]);
         }
         d.outbox[5].attempts = RESENDS_MAX;
         let five = d.outbox[5].id;
+        let to_five = d.outbox[5].to.clone();
         let first = d.outbox[0].id;
-        d.keep(addr("+a"), [0xff; 16], vec![]);
+        assert!(d.has_room(&addr("+e")));
+        d.keep(addr("+e"), [0xff; 16], vec![]);
         assert_eq!(d.unconfirmed(), OUTBOX_MAX);
         assert!(!d.outbox.iter().any(|p| p.id == five));
-        d.keep(addr("+a"), [0xfe; 16], vec![]);
-        assert!(!d.outbox.iter().any(|p| p.id == first), "then the oldest");
+        // Decision 0166: nothing still being resent is dropped; a send is
+        // refused instead.
+        assert!(
+            !d.has_room(&addr("+e")),
+            "full of messages still being resent"
+        );
+        assert!(d.outbox.iter().any(|p| p.id == first));
+        // A late receipt for the one no longer kept still reports it.
+        assert!(d.confirm(&to_five, &[five]));
+        assert_eq!(d.take_notices(), vec![(to_five, five)]);
+    }
+
+    /// One recipient holds at most a quarter of the outbox: a contact who
+    /// never comes online stops sends to itself, not to anyone else.
+    #[test]
+    fn one_recipient_cannot_fill_the_outbox() {
+        let mut d = Delivery::default();
+        for i in 0..OUTBOX_MAX / 4 {
+            assert!(d.has_room(&addr("+silent")));
+            d.keep(addr("+silent"), nth(i), vec![]);
+        }
+        assert!(!d.has_room(&addr("+silent")), "its share is used");
+        assert!(d.has_room(&addr("+other")), "others are not blocked");
+        // One of its own that stopped resending makes way, and only for it.
+        d.outbox[3].attempts = RESENDS_MAX;
+        let three = d.outbox[3].id;
+        assert!(d.has_room(&addr("+silent")));
+        d.keep(addr("+silent"), [0xff; 16], vec![]);
+        assert!(!d.outbox.iter().any(|p| p.id == three));
+        assert_eq!(d.unconfirmed(), OUTBOX_MAX / 4);
+    }
+
+    /// Every message the outbox can hold, confirmed at once, gives its
+    /// notice: none is dropped for the bound.
+    #[test]
+    fn a_whole_outbox_confirmed_at_once_loses_no_notice() {
+        let mut d = Delivery::default();
+        let peers = ["+a", "+b", "+c", "+d"];
+        for i in 0..OUTBOX_MAX {
+            d.keep(addr(peers[i % 4]), nth(i), vec![]);
+        }
+        for p in peers {
+            let ids: Vec<MsgId> = (0..OUTBOX_MAX)
+                .filter(|i| peers[i % 4] == p)
+                .map(nth)
+                .collect();
+            for chunk in ids.chunks(RECEIPT_IDS_MAX) {
+                d.confirm(&addr(p), chunk);
+            }
+        }
+        assert_eq!(d.take_notices().len(), OUTBOX_MAX);
+        let mut saved = Vec::new();
+        d.encode(&mut saved, true);
+        assert_eq!(
+            Delivery::decode(&saved).unwrap().take_notices().len(),
+            OUTBOX_MAX
+        );
+    }
+
+    /// Decision 0166: each confirmed message gives one notice, handed over
+    /// and then kept until released, and a restore hands over again what
+    /// was not released.
+    #[test]
+    fn delivered_notices_are_kept_until_released_and_survive_a_restore() {
+        let mut d = Delivery::default();
+        d.keep(addr("+bob"), [1; 16], b"c1".to_vec());
+        d.keep(addr("+bob"), [2; 16], b"c2".to_vec());
+        assert!(
+            !d.confirm(&addr("+carol"), &[[1; 16]]),
+            "not carol's to confirm"
+        );
+        assert!(d.confirm(&addr("+bob"), &[[1; 16]]));
+        assert!(
+            !d.confirm(&addr("+bob"), &[[1; 16]]),
+            "one notice per message"
+        );
+        assert_eq!(d.take_notices(), vec![(addr("+bob"), [1; 16])]);
+        assert!(d.take_notices().is_empty());
+
+        let mut saved = Vec::new();
+        d.encode(&mut saved, true);
+        let mut back = Delivery::decode(&saved).expect("decodes");
+        assert_eq!(
+            back.take_notices(),
+            vec![(addr("+bob"), [1; 16])],
+            "handed over again"
+        );
+
+        // An app's own export says it has had what it was handed.
+        let mut exported = Vec::new();
+        d.encode(&mut exported, false);
+        assert!(
+            Delivery::decode(&exported)
+                .unwrap()
+                .take_notices()
+                .is_empty()
+        );
+
+        assert!(d.release_notices());
+        let mut saved = Vec::new();
+        d.encode(&mut saved, true);
+        let mut empty = Delivery::default();
+        empty.keep(addr("+bob"), [2; 16], b"c2".to_vec());
+        let mut plain = Vec::new();
+        empty.encode(&mut plain, true);
+        assert_eq!(saved, plain, "nothing to report adds no section");
+        assert!(Delivery::decode(&saved).unwrap().take_notices().is_empty());
     }
 }

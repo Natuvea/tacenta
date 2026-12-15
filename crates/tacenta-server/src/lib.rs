@@ -319,6 +319,11 @@ pub struct Config {
     /// once rather than queued. Set it from the node's file-descriptor budget
     /// on a public listener.
     pub max_connections: Option<usize>,
+    /// The most users one tenant may create in an hour (decision 0168).
+    /// `None` uses [`tacenta_accounts::USER_SIGNUPS_PER_TENANT_HOUR`]; zero
+    /// refuses every user signup. An app's API key ships in the app, so this,
+    /// not the key, is what bounds how many accounts a script can make.
+    pub user_signups_per_tenant_hour: Option<u32>,
 }
 
 impl Default for Config {
@@ -340,6 +345,7 @@ impl Default for Config {
             registration_policy: None,
             close_tenant_lookup: true,
             max_connections: None,
+            user_signups_per_tenant_hour: None,
         }
     }
 }
@@ -523,6 +529,9 @@ impl Server {
             };
             Arc::new(AccountStore::memory(accounts))
         };
+        if let Some(cap) = config.user_signups_per_tenant_hour {
+            accounts.set_user_signups_per_hour(cap);
+        }
         let dir_listener = TcpListener::bind((config.bind, config.directory_port)).await?;
         let relay_listener = TcpListener::bind((config.bind, config.relay_port)).await?;
         let accounts_listener = TcpListener::bind((config.bind, config.accounts_port)).await?;
@@ -907,6 +916,7 @@ mod tests {
             registration_policy: None,
             close_tenant_lookup: false,
             max_connections: None,
+            user_signups_per_tenant_hour: None,
         }
     }
 

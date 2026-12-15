@@ -12,7 +12,7 @@ members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay"
 publish = false
 # The version the next release tag carries; tooling/check-versions.sh keeps
 # every package at it and refuses a tag that disagrees (decision 0090).
-version = "1.14.0"
+version = "1.15.0"
 edition = "2024"
 # The SDK is Apache-2.0, matching open-tacenta. Every crate inherits it via
 # license.workspace = true.

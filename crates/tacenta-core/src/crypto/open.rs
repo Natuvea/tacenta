@@ -154,7 +154,7 @@ const REPLENISH_BELOW: usize = 8;
 /// How many one-time prekeys of each kind from earlier deposits a store keeps
 /// (decision 0161): the newest, by identifier.
 ///
-/// Registering a bundle empties the directory's pool, so every deposit
+/// The directory replaces its pool with each deposit, so every deposit
 /// retires the pool before it, and the directory may have handed out any of
 /// it. A retired key is kept only so that a first message made from one of
 /// those bundles, still queued at the relay, opens. One full pool covers

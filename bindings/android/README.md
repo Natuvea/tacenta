@@ -51,7 +51,7 @@ the project's private CI compiles it against the `.aar`'s Kotlin on every push.
 Once built, an app declares the `.aar` and uses the same surface the other
 heads expose (decision 0157): a `Tenant` per tenant (`connect`, `signUp`,
 `signIn`), and the `Client` it hands out (`address`, `find`, `send`,
-`messages`, `shutdown`). Delivery, resends, reconnecting, saving the state
+`messages`, `changePassword`, `shutdown`). Delivery, resends, reconnecting, saving the state
 and recovering from an older copy of it happen inside. No host or port
 appears in an app: the tenant discovers the services from the server's
 document (decision 0090).
@@ -65,7 +65,8 @@ val keep = KeepState(fileStateSink(File(context.filesDir, "alice.state").path),
 val client = tenant.signIn("alice", password, keep)
 
 client.find("bob")?.let { bob ->
-    client.send(bob, Content.Text("hello"))
+    val sent = client.send(bob, Content.Text("hello"))
+    showSent(sent)
 }
 
 scope.launch {
@@ -73,6 +74,7 @@ scope.launch {
         when (item) {
             is Incoming.Message -> store(item.id, item.from, item.content)
             is Incoming.Unreadable -> tellUser("a message from ${item.from.user} could not be read")
+            is Incoming.Delivered -> showDelivered(item.id)
             is Incoming.SessionsReset -> showQuietLine("Some earlier messages can't be shown on this phone.")
         }
     }
@@ -103,10 +105,11 @@ save that fails refuses that call. Without a `KeepState`, the device lasts as
 long as the client. A sink of your own (the generated `StateSink` interface)
 can write the state in the same transaction as your messages.
 
-The saved state is sealed: authenticated under the store's key and bound to
-its counter, so an older copy put back is caught and recovered from. It is
-not encrypted as a whole (the messages it carries are), so keep it in
-`filesDir`, excluded from backup; never external storage.
+The saved state is sealed: encrypted and authenticated under the store's
+key and bound to its counter, so the file alone cannot be read and an older
+copy put back is caught and recovered from. Keep it in `filesDir` all the
+same, excluded from backup (a restored copy is an older state); never
+external storage.
 
 The library ships `com.tacenta.sdk.KeystoreSecureStore(context, name)`, a
 `SecureStore` on the Android Keystore with no other dependency: an AES-256-GCM
@@ -168,6 +171,15 @@ message from someone reached this device but cannot be read here, for
 example after an older copy of the state was put back. The notice comes
 once per sender until one of their messages reads again; tell the user, and
 the conversation goes on with the next message either way.
+
+`Incoming.Delivered`, with `to` and `id`, says a message this device sent
+has arrived on the recipient's device: `id` is what `send` returned. Until
+it comes, the message is on its way; the server keeps it until the
+recipient's device takes it, so there is no "failed" after `send` returns.
+Like a message, it comes again after a restart if the app stopped before
+asking for the next item, so mark the message delivered by `id`. While too
+many sent messages are still waiting for theirs, `send` is refused with
+`RateLimited` and nothing is sent; try again later (decision 0166).
 
 `Incoming.SessionsReset` comes first, before anything else, when signing in
 discarded this device's conversations: its saved state was found older than

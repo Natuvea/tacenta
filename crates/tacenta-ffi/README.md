@@ -4,7 +4,8 @@ Foreign-language bindings for the Tacenta client, via
 [UniFFI](https://mozilla.github.io/uniffi-rs/). Exposes the
 [`tacenta-client`](../tacenta-client) facade to Swift and Kotlin from one Rust
 surface: the eight calls of decision 0157 (`Tenant.connect`, `signUp`,
-`signIn`; `address`, `find`, `send`, `messages`, `shutdown` on the client),
+`signIn`; `address`, `find`, `send`, `messages`, `shutdown` on the client)
+and `changePassword` (decision 0169),
 the `KeepState` that `signIn` takes, and the `SecureStore` and `StateSink`
 protocols an app may implement.
 
@@ -25,7 +26,7 @@ let keep = KeepState(sink: fileStateSink(path: statePath),
 let client = try await tenant.signIn(username: "alice", password: "…", keep: keep)
 
 if let bob = try await client.find(username: "bob") {
-    try await client.send(to: bob, content: .text(text: "hello"))
+    _ = try await client.send(to: bob, content: .text(text: "hello"))
 }
 for try await item in client.messages() {
     if case let .message(from, content, _) = item {
@@ -71,5 +72,7 @@ is a large binary artifact (~140 MB) — it is git-ignored and, for a
 release, zipped and hosted like the CLI binaries, with `Package.swift`'s
 `binaryTarget` switched from `path:` to `url:` + `checksum:`.
 
-The Android `.aar` and its example are the Kotlin-side equivalent, still
-downstream.
+The Android `.aar` is the Kotlin-side equivalent: `bindings/android/build-aar.sh`
+builds it, and the `android-package` CI job checks it on every push (see
+`bindings/android/README.md`). Neither is on a package registry yet
+(`docs/publishing.md`).

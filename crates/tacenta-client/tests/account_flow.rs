@@ -26,6 +26,7 @@ async fn two_users_message_by_handle() {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();

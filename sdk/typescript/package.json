@@ -1,6 +1,6 @@
 {
   "name": "@tacenta/sdk",
-  "version": "1.14.0",
+  "version": "1.15.0",
   "description": "End-to-end encrypted messaging for your app: the Tacenta client for Node.",
   "license": "Apache-2.0",
   "private": true,

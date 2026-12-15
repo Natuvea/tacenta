@@ -48,25 +48,102 @@ private actor Stored {
 }
 private let stored = Stored()
 
+/// The ids of delivered notices each run was given (decision 0166).
+private actor Notices {
+    var ids = Set<String>()
+    func add(_ id: String) { ids.insert(id) }
+    func has(_ id: String) -> Bool { ids.contains(id) }
+}
+private let notices = Notices()
+
+/// One `next` in flight per client, kept when a short wait gives up on it,
+/// as the TypeScript head keeps its promise: a wait abandoned but still
+/// running would take the item it was waiting for, so the next ask reuses
+/// it rather than starting another.
+private actor Inflight {
+    var steps: [ObjectIdentifier: Task<Incoming?, Error>] = [:]
+    func step(_ client: Client) -> Task<Incoming?, Error> {
+        let key = ObjectIdentifier(client)
+        if let step = steps[key] { return step }
+        let messages = client.messages()
+        let step = Task { try await messages.next() }
+        steps[key] = step
+        return step
+    }
+    func taken(_ client: Client) { steps[ObjectIdentifier(client)] = nil }
+}
+private let inflight = Inflight()
+
+/// Set once, from whichever side finishes first.
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+}
+
+/// The next item at `client`, or nil after `nanoseconds`. A task group
+/// would wait for its cancelled child, and a waiting `next` does not end on
+/// cancellation, so the two sides race through a continuation instead; the
+/// step that loses stays in flight for the next ask.
+private func step(_ client: Client, within nanoseconds: UInt64) async throws -> Incoming?? {
+    let step = await inflight.step(client)
+    let got: Incoming?? = try await withCheckedThrowingContinuation { continuation in
+        let once = Once()
+        Task {
+            do {
+                let item = try await step.value
+                if once.claim() { continuation.resume(returning: .some(item)) }
+            } catch {
+                if once.claim() { continuation.resume(throwing: error) }
+            }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            if once.claim() { continuation.resume(returning: .none) }
+        }
+    }
+    if got != nil { await inflight.taken(client) }
+    return got
+}
+
 /// The next item to arrive at `client` that is not already stored, within
 /// thirty seconds.
 private func next(_ client: Client, _ what: String) async throws -> Incoming {
-    let messages = client.messages()
     for _ in 0 ..< 1000 {
-        let item = try await withThrowingTaskGroup(of: Incoming?.self) { group in
-            group.addTask { try await messages.next() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 30_000_000_000)
-                throw Mismatch(description: "\(what): nothing within 30 s")
-            }
-            defer { group.cancelAll() }
-            return try await group.next()!
+        guard let got = try await step(client, within: 30_000_000_000) else {
+            throw Mismatch(description: "\(what): nothing within 30 s")
         }
-        guard let item else { throw Mismatch(description: "\(what): the client was shut down") }
+        guard let item = got else { throw Mismatch(description: "\(what): the client was shut down") }
         if case let .message(_, _, id) = item, !(await stored.add(id)) { continue }
+        if case let .delivered(_, id) = item { await notices.add(id); continue }
         return item
     }
     throw Mismatch(description: "\(what): only copies arrived")
+}
+
+/// One short ask at `client`: the item, or nothing after half a second. A
+/// delivered notice is recorded; anything else here is a fault.
+private func pollOnce(_ client: Client, _ what: String) async throws {
+    switch try await step(client, within: 500_000_000) {
+    case .none, .some(.none):
+        return
+    case let .some(.some(.delivered(_, id))):
+        await notices.add(id)
+    case let .some(.some(other)):
+        throw Mismatch(description: "\(what): \(other) while waiting for a receipt")
+    }
+}
+
+/// Decision 0166: the message `sent` (the id `send` returned) comes back to
+/// the sender as a delivered notice, once the recipient has asked again.
+private func expectDelivered(_ sender: Client, _ recipient: Client, _ sent: String, _ what: String) async throws {
+    try expect(sent.count == 32 && sent.allSatisfy { $0.isHexDigit && !$0.isUppercase }, "\(what): send returned \(sent)")
+    for _ in 0 ..< 60 {
+        if await notices.has(sent) { return }
+        try await pollOnce(recipient, what)
+        try await pollOnce(sender, what)
+    }
+    throw Mismatch(description: "\(what): no delivered notice for \(sent)")
 }
 
 private func nextMessage(_ client: Client, _ what: String) async throws -> Got {
@@ -132,19 +209,21 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
 
     let tenantName = toBob.user.split(separator: "/")[0]
     let nobody = await kindOf {
-        try await alice.send(to: Address(user: "\(tenantName)/nobody-\(suffix())", device: 1), content: .text(text: "to no one"))
+        _ = try await alice.send(to: Address(user: "\(tenantName)/nobody-\(suffix())", device: 1), content: .text(text: "to no one"))
     }
     try expect(nobody == "notFound", "a send to an unregistered address was refused as \(nobody)")
     log("a send to an unregistered address was refused as \(nobody)")
 
-    try await alice.send(to: toBob, content: .text(text: "conformance: first contact"))
+    let firstId = try await alice.send(to: toBob, content: .text(text: "conformance: first contact"))
     let first = try await nextMessage(bob, "\(b) received")
     try expectText(first, "conformance: first contact", "\(b) received")
     try expect(first.from == alice.address(), "from was \(show(first.from))")
     log("\(b) received the first message from \(show(first.from))")
 
-    try await bob.send(to: alice.address(), content: .text(text: "conformance: reply"))
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: reply"))
     try expectText(try await nextMessage(alice, "\(a) received"), "conformance: reply", "\(a) received")
+    try await expectDelivered(alice, bob, firstId, "\(a) told of delivery")
+    log("\(a) was told the first message was delivered (\(firstId))")
     log("\(a) received the reply")
 
     // Content other than text arrives as sent, and content that breaks a
@@ -152,12 +231,12 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     let place = Content.location(latitude: 51.5007292, longitude: -0.1246254, accuracyMeters: 12, label: "conformance")
     let request = Content.paymentRequest(amount: 1250, currency: "EUR", memo: "conformance", reference: nil)
     let outOfRange = await kindOf {
-        try await bob.send(to: alice.address(), content: .location(latitude: 91, longitude: -0.1246254, accuracyMeters: 12, label: "conformance"))
+        _ = try await bob.send(to: alice.address(), content: .location(latitude: 91, longitude: -0.1246254, accuracyMeters: 12, label: "conformance"))
     }
     try expect(outOfRange == "invalidArgument", "a location out of range was refused as \(outOfRange)")
     log("a location out of range was refused as \(outOfRange)")
-    try await bob.send(to: alice.address(), content: place)
-    try await bob.send(to: alice.address(), content: request)
+    _ = try await bob.send(to: alice.address(), content: place)
+    _ = try await bob.send(to: alice.address(), content: request)
     for want in [place, request] {
         let got = try await nextMessage(alice, "\(a) received").content
         try expect(got == want, "\(a) received \(got), expected \(want)")
@@ -168,17 +247,17 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     // meanwhile, and the waiting receive gets the reply it provokes.
     let current = alice
     let waiting = Task { try await nextMessage(current, "the waiting receive of \(a)") }
-    try await alice.send(to: toBob, content: .text(text: "conformance: while receiving"))
+    _ = try await alice.send(to: toBob, content: .text(text: "conformance: while receiving"))
     try expectText(try await nextMessage(bob, "\(b) received while \(a) was receiving"), "conformance: while receiving",
                    "\(b) received while \(a) was receiving")
-    try await bob.send(to: alice.address(), content: .text(text: "conformance: to the waiting receive"))
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: to the waiting receive"))
     try expectText(try await waiting.value, "conformance: to the waiting receive", "the waiting receive of \(a)")
     log("\(a) sent while its own receive was waiting, and that receive got the reply")
 
     // Kept state: a new sign-in resumes the same device and its sessions.
     await alice.shutdown()
     alice = try await tenant.signIn(username: a, password: password, keep: keep)
-    try await bob.send(to: alice.address(), content: .text(text: "conformance: after resume"))
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: after resume"))
     try expectText(try await nextMessage(alice, "resumed \(a) received"), "conformance: after resume", "resumed \(a) received")
     let kept = try Data(contentsOf: URL(fileURLWithPath: statePath)).count
     log("\(a) resumed from \(kept) bytes of state and received again")
@@ -187,12 +266,12 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     // the client recovers by itself, and what it can no longer read is
     // reported once.
     let older = try Data(contentsOf: URL(fileURLWithPath: statePath))
-    try await alice.send(to: toBob, content: .text(text: "conformance: kept"))
+    _ = try await alice.send(to: toBob, content: .text(text: "conformance: kept"))
     try expectText(try await nextMessage(bob, "\(b) received from \(a)"), "conformance: kept", "\(b) received from \(a)")
     await alice.shutdown()
     try older.write(to: URL(fileURLWithPath: statePath))
     alice = try await tenant.signIn(username: a, password: password, keep: keep)
-    try await bob.send(to: alice.address(), content: .text(text: "conformance: to the older copy"))
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: to the older copy"))
     let reset = try await next(alice, "\(a) after the older copy")
     guard case .sessionsReset = reset else {
         throw Mismatch(description: "\(a) after the older copy took \(reset) first")
@@ -203,11 +282,24 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
         throw Mismatch(description: "\(a) after the older copy took \(notice)")
     }
     log("an older copy was recovered from, and the message lost with it was reported as unreadable from \(show(from))")
-    try await alice.send(to: toBob, content: .text(text: "conformance: after recovery"))
+    _ = try await alice.send(to: toBob, content: .text(text: "conformance: after recovery"))
     try expectText(try await nextMessage(bob, "\(b) after recovery"), "conformance: after recovery", "\(b) after recovery")
-    try await bob.send(to: alice.address(), content: .text(text: "conformance: healed"))
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: healed"))
     try expectText(try await nextMessage(alice, "\(a) after recovery"), "conformance: healed", "\(a) after recovery")
     log("the conversation continued both ways after recovery")
+
+    // A password change needs the current password, and the old one then
+    // stops signing in; the client carries on (decision 0169).
+    let wrongCurrent = await kindOf { try await bob.changePassword(current: "\(password)-wrong", new: "\(password)-new") }
+    try expect(wrongCurrent == "signInRefused", "a password change with a wrong current one was refused as \(wrongCurrent)")
+    let weakNew = await kindOf { try await bob.changePassword(current: password, new: "short") }
+    try expect(weakNew == "weakPassword", "a password change to a weak one was refused as \(weakNew)")
+    try await bob.changePassword(current: password, new: "\(password)-new")
+    let oldPassword = await kindOf { _ = try await tenant.signIn(username: b, password: password) }
+    try expect(oldPassword == "signInRefused", "the old password after a change was refused as \(oldPassword)")
+    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: after a password change"))
+    try expectText(try await nextMessage(alice, "\(a) after the password change"), "conformance: after a password change", "\(a) after the password change")
+    log("a password change with a wrong current one was refused as \(wrongCurrent), to a weak one as \(weakNew), and after the change the old one was refused as \(oldPassword)")
 
     // Stopping ends a waiting loop, and later calls are refused.
     let messages = alice.messages()
@@ -216,7 +308,7 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     let ended = try await loop.value
     try expect(ended == nil, "the loop of \(a) went on after shutdown")
     let stopped = alice
-    let after = await kindOf { try await stopped.send(to: toBob, content: .text(text: "never")) }
+    let after = await kindOf { _ = try await stopped.send(to: toBob, content: .text(text: "never")) }
     try expect(after == "invalidArgument", "a send after shutdown was refused as \(after)")
     log("after shutdown the loop ended and a send was refused as \(after)")
     await bob.shutdown()

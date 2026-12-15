@@ -330,6 +330,19 @@ impl TenantHandle {
         .await
     }
 
+    /// Change a user's password (decision 0169).
+    pub async fn change_password(&self, username: &str, current: &str, new: &str) -> Result<()> {
+        DefaultClient::change_password_trusting(
+            self.endpoints.accounts,
+            &self.dialer(),
+            &self.api_key,
+            username,
+            current,
+            new,
+        )
+        .await
+    }
+
     /// Sign a user in on device `1` with a fresh device identity, returning a
     /// connected client. Persist [`Client::export_state`](crate::Client::export_state)
     /// and sign in again with [`sign_in_with_state`](Self::sign_in_with_state)
@@ -378,6 +391,49 @@ impl TenantHandle {
         let config = self.account_config(username, password, device);
         DefaultClient::sign_in_with_state_sealed_trusting(&config, &self.dialer(), state, store)
             .await
+    }
+
+    /// Sign in on device `1` keeping state: from `loaded`, what the app's
+    /// sink held, with `store` attached. With nothing loaded, the new
+    /// identity is saved through `save` as a pending identity *before* it is
+    /// bound at the server, so a sign-in that fails after binding (its first
+    /// full save, say) can be retried under the same key. A pending identity
+    /// loaded is signed in again under that key. The caller saves the full
+    /// state next, which replaces the pending one.
+    pub async fn sign_in_kept<F, Fut>(
+        &self,
+        username: &str,
+        password: &str,
+        loaded: Option<Vec<u8>>,
+        store: Arc<dyn SecureStore + Send + Sync>,
+        save: F,
+    ) -> Result<DefaultClient>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let identity = match loaded {
+            Some(state) if !crate::is_pending_identity(&state) => {
+                return self
+                    .sign_in_with_state_sealed(username, password, 1, &state, store)
+                    .await;
+            }
+            Some(state) => crate::open_pending_identity(&*store, &state, username, 1)?,
+            None => {
+                let identity = zeroize::Zeroizing::new(DefaultClient::fresh_identity(username, 1)?);
+                save(crate::seal_pending_identity(
+                    &*store, username, 1, &identity,
+                )?)
+                .await?;
+                identity
+            }
+        };
+        let config = self.account_config(username, password, 1);
+        let mut engine =
+            DefaultClient::sign_in_with_identity_trusting(&config, &self.dialer(), &identity)
+                .await?;
+        engine.attach_secure_store(store)?;
+        Ok(engine)
     }
 
     fn account_config(&self, username: &str, password: &str, device: u8) -> AccountConfig {

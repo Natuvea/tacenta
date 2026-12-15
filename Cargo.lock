@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-accounts"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "argon2",
  "rand 0.9.5",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-cli"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "axum",
  "rand 0.9.5",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-client"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2674,7 +2674,7 @@ dependencies = [
  "tacenta-accounts",
  "tacenta-boundary",
  "tacenta-core 0.0.0",
- "tacenta-core 1.14.0",
+ "tacenta-core 1.15.0",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-gateway",
@@ -2682,7 +2682,7 @@ dependencies = [
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
  "tokio",
  "zeroize",
 ]
@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-core"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "futures-util",
  "hmac",
@@ -2734,29 +2734,29 @@ dependencies = [
  "tacenta-relay",
  "tacenta-state",
  "tacenta-transport",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "tacenta-demo"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
- "tacenta-core 1.14.0",
+ "tacenta-core 1.15.0",
  "tacenta-directory",
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
  "tokio",
 ]
 
 [[package]]
 name = "tacenta-directory"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "tacenta-directory-core",
  "tacenta-relay",
@@ -2764,11 +2764,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory-core"
-version = "1.14.0"
+version = "1.15.0"
 
 [[package]]
 name = "tacenta-discovery"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-echo"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "tacenta-accounts",
  "tacenta-client",
@@ -2792,7 +2792,7 @@ source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e13
 
 [[package]]
 name = "tacenta-ffi"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-gateway"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2872,26 +2872,26 @@ dependencies = [
 
 [[package]]
 name = "tacenta-relay"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "tacenta-state",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
 ]
 
 [[package]]
 name = "tacenta-server"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
  "rcgen",
  "tacenta-accounts",
- "tacenta-core 1.14.0",
+ "tacenta-core 1.15.0",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
  "tacenta-transport",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
  "tokio",
 ]
 
@@ -2915,11 +2915,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-state"
-version = "1.14.0"
+version = "1.15.0"
 
 [[package]]
 name = "tacenta-transport"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2931,7 +2931,7 @@ dependencies = [
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
- "tacenta-wire 1.14.0",
+ "tacenta-wire 1.15.0",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -2952,14 +2952,14 @@ dependencies = [
 
 [[package]]
 name = "tacenta-uniffi-bindgen"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "tacenta-wasm"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -2983,7 +2983,7 @@ source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e13
 
 [[package]]
 name = "tacenta-wire"
-version = "1.14.0"
+version = "1.15.0"
 dependencies = [
  "serde_json",
 ]

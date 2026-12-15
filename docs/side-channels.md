@@ -47,11 +47,11 @@ error), never whether the account exists.
 Two caveats this page did not carry until 2026-09-07, both already
 stated in [threat-model.md](threat-model.md):
 
-- **The rate limiter is on the in-memory store path only.** The Postgres path
-  has no throttle yet -- a cross-replica one needs a shared counter -- so
-  there the dummy verify's timing equalisation is the whole of the sign-in
-  side-channel defence, and the cost of guessing a known account's password
-  is bounded by argon2 and the gateway, not by a per-identifier ceiling.
+- **The rate limiter counts in one server's memory.** Both store paths apply
+  it, the Postgres one included. With more than one
+  server replica each keeps its own counts, so the ceiling multiplies by the
+  number of replicas; a shared ceiling needs a shared counter. Production
+  runs one replica.
 - **Sign-in is a tenant-existence oracle, and that is accepted.** Both store
   paths refuse an unknown tenant before argon2 runs, with a distinct response
   (`UnknownTenant`), so the reply and its timing say whether a tenant

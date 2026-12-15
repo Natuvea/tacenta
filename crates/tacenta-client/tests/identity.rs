@@ -25,6 +25,7 @@ async fn start_server() -> (std::net::SocketAddr, std::net::SocketAddr) {
         registration_policy: None,
         close_tenant_lookup: true,
         max_connections: None,
+        user_signups_per_tenant_hour: None,
     })
     .await
     .unwrap();
