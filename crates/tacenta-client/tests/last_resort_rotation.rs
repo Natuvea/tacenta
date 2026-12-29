@@ -48,6 +48,7 @@ async fn start() -> Running {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();
@@ -339,7 +340,10 @@ async fn an_account_sign_in_stocks_the_one_time_pool() {
         },
         None,
     ));
-    let a = t.sign_in("alice", "hunter2!!", None).await.unwrap();
+    let a = t
+        .sign_in_without_phone("alice", "hunter2!!", None)
+        .await
+        .unwrap();
     let depth = s.state.lock().unwrap().pool_depth(a.address());
     assert!(
         depth > 0,
@@ -392,14 +396,20 @@ async fn a_sign_in_from_saved_state_keeps_the_one_time_pool() {
         })
     };
 
-    let a = t.sign_in("alice", "hunter2!!", keep()).await.unwrap();
+    let a = t
+        .sign_in_without_phone("alice", "hunter2!!", keep())
+        .await
+        .unwrap();
     let me = a.address().clone();
     let stocked = s.state.lock().unwrap().pool_depth(&me);
     assert!(stocked > 1, "enrollment stocked {stocked}");
     assert!(s.state.lock().unwrap().take_bundle(&me).is_some());
     a.shutdown().await;
 
-    let again = t.sign_in("alice", "hunter2!!", keep()).await.unwrap();
+    let again = t
+        .sign_in_without_phone("alice", "hunter2!!", keep())
+        .await
+        .unwrap();
     assert_eq!(again.address(), &me);
     assert_eq!(
         s.state.lock().unwrap().pool_depth(&me),

@@ -6,13 +6,19 @@ publish.workspace = true
 license.workspace = true
 
 # The `tacenta` command-line tool. Its first job is the quickstart: `tacenta
-# try <api-key>` signs up a throwaway user with your key, sends an end-to-end
-# encrypted message to the hosted echo bot, and prints the reply — the fastest
-# path from signing up to a first message, with the crypto on your machine.
+# try` signs this computer in as your phone's computer (decision 0162) and
+# sends a first end-to-end encrypted message, with the crypto on your machine.
+# Test builds (`--features test-accounts`) keep the older round trip between
+# two throwaway accounts, which the conformance run drives.
 
 [[bin]]
 name = "tacenta"
 path = "src/main.rs"
+
+[features]
+# The old round trip between two accounts with no phone, for the conformance
+# run's test build only (src/test_accounts.rs). Never in a published binary.
+test-accounts = []
 
 [dependencies]
 tacenta-client = { workspace = true }
@@ -21,6 +27,13 @@ rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 toml = "0.5"
 rpassword = "7"
+# The folder a computer keeps its sign-in in is named by a hash of the server
+# and the name (src/keep.rs). Already in the workspace.
+sha2 = "0.10"
+zeroize = "1"
+# The code a phone scans to add this terminal as its computer (decision
+# 0162, G6), drawn in the terminal. No default features: no image or SVG.
+qrcode = { version = "0.14", default-features = false }
 # The gateway's key-management API is plain HTTPS/JSON, unlike the four TCP
 # services `try` talks to. This is the workspace's first real HTTP client;
 # rustls-tls matches tacenta-transport's own TLS stack rather than pulling in
@@ -28,6 +41,12 @@ rpassword = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]
+# For `phone`'s tests: a real server, and phones whose account key is held in
+# memory. Tests only: tooling/check-no-test-signer.sh keeps that key out of
+# the shipped binary.
+tacenta-client = { workspace = true, features = ["test-signer"] }
+tacenta-server = { workspace = true }
+tacenta-transport = { workspace = true }
 # For `gateway`'s own tests: a real gateway on a loopback port, so the tests
 # exercise an actual HTTP round trip through `reqwest` rather than an
 # in-process oneshot call.

@@ -35,7 +35,8 @@ fn serve_alice() -> Scripted {
     let relay = server(Relay::new(), NameAuth);
     let alice = DeviceAddr::new("+alice", 1);
     let served = tokio::spawn(async move {
-        serve_authenticated(&mut server_end, &relay, &alice, &mut push_rx).await
+        let idle = ServeLimits::default().idle;
+        serve_authenticated(&mut server_end, &relay, &alice, &mut push_rx, idle).await
     });
     Scripted {
         client,
@@ -206,4 +207,28 @@ async fn a_frame_reader_dropped_mid_frame_carries_on_with_the_same_frame() {
         }
         assert_eq!(got.expect("the frame was completed"), body);
     }
+}
+
+/// The bound on a reply is on each part the client takes: one that reads
+/// slowly gets a frame that takes many times the bound to pass.
+#[tokio::test]
+async fn a_slow_reader_gets_the_whole_reply() {
+    let within = Duration::from_secs(1);
+    let (mut server_end, mut client) = tokio::io::duplex(1024);
+    let reply = vec![7u8; 16 * 1024];
+    let expected = reply.clone();
+    let written =
+        tokio::spawn(async move { write_frame_within(&mut server_end, &reply, within).await });
+    let started = std::time::Instant::now();
+    let mut got = Vec::new();
+    while got.len() < 4 + expected.len() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut part = [0u8; 1024];
+        let n = client.read(&mut part).await.unwrap();
+        assert!(n > 0, "cut off after {} bytes", got.len());
+        got.extend_from_slice(&part[..n]);
+    }
+    assert!(started.elapsed() > within, "the reader was not slow");
+    written.await.unwrap().unwrap();
+    assert_eq!(&got[4..], expected);
 }

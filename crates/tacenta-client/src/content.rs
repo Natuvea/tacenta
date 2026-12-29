@@ -1,7 +1,7 @@
-//! What a message carries (decision 0159): text, a location, a payment
-//! request, an app's own named data, or, on receipt, content this version
-//! cannot read. Encoded inside the encryption as the body of the message
-//! frame (decision 0156), so the server sees no kind.
+//! What a message carries: text, a location, a payment request, an app's own
+//! named data, or, on receipt, content this version cannot read. Encoded
+//! inside the encryption as the body of the message frame, so the server sees
+//! no kind.
 
 /// What a message carries.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +81,7 @@ pub(crate) const LABEL_MAX: usize = 256;
 pub(crate) const MEMO_MAX: usize = 1024;
 pub(crate) const REFERENCE_MAX: usize = 256;
 pub(crate) const NAME_MAX: usize = 64;
-/// 2^53 - 1: the largest integer every head holds exactly.
+/// 2^53 - 1: the largest integer every language holds exactly.
 pub(crate) const AMOUNT_MAX: u64 = (1 << 53) - 1;
 
 const E7: f64 = 1e7;

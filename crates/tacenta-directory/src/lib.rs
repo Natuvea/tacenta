@@ -122,6 +122,16 @@ pub struct Directory {
     /// `generations`, untouched by `register`, cleared by `rotate`, and it
     /// never decreases otherwise.
     records: HashMap<DeviceAddr, (u64, Vec<u8>)>,
+    /// Each account's device list record (decision 0162): the current signed
+    /// list and its key log, opaque here. Keyed by the user handle. The
+    /// transport has the server check a publication before it is stored;
+    /// contacts check every list themselves, so nothing rests on this store's
+    /// honesty.
+    lists: HashMap<String, Vec<u8>>,
+    /// The highest device number ever bound under each user handle (decision
+    /// 0162, G1), so a number the server hands out is never handed out again,
+    /// even after the device it named is unbound. Only ever increases.
+    highest_device: HashMap<String, u32>,
     /// Told of every change as it is made, under the same `&mut self`, so the
     /// server can write it to its journal before it replies (crash
     /// durability). None in tests and when nothing is persisted.
@@ -249,6 +259,8 @@ impl Directory {
             }
             // Fresh registration: index the new device, then store the entry.
             Registration::Registered => {
+                let highest = self.highest_device.entry(device.user.clone()).or_default();
+                *highest = (*highest).max(device.device);
                 let list = self.devices.entry(device.user.clone()).or_default();
                 if !list.contains(&device.device) {
                     list.push(device.device);
@@ -438,6 +450,54 @@ impl Directory {
         Recorded::Fresh
     }
 
+    /// The device number to give `user`'s next device (decision 0162, G1):
+    /// one above the highest ever bound under the handle, so no number is
+    /// reused. `None` once 255 is used, the most a device address carries.
+    pub fn next_device(&self, user: &str) -> Option<u32> {
+        let next = self.highest_device.get(user).copied().unwrap_or(0) + 1;
+        (next <= 255).then_some(next)
+    }
+
+    /// Restore a handle's highest device number on load, never lowering it.
+    pub(crate) fn restore_highest_device(&mut self, user: &str, highest: u32) {
+        let h = self.highest_device.entry(user.to_owned()).or_default();
+        *h = (*h).max(highest);
+    }
+
+    /// The device list record stored for `user` (decision 0162), if any.
+    pub fn list(&self, user: &str) -> Option<&[u8]> {
+        self.lists.get(user).map(Vec::as_slice)
+    }
+
+    /// Whether `user` has a device list. Such a handle's keys change only
+    /// through its list, so the transport refuses `Rotate`, `SetRecovery` and
+    /// `Recover` for it (gap G5).
+    pub fn has_list(&self, user: &str) -> bool {
+        self.lists.contains_key(user)
+    }
+
+    /// Store `record` as `user`'s device list record, replacing any. The
+    /// caller has had the server accept it (this crate holds no
+    /// cryptography). Only a user with a registered device has a list, which
+    /// bounds the map to handles that exist; `false` stores nothing.
+    pub fn set_list(&mut self, user: &str, record: Vec<u8>) -> bool {
+        if !self.devices.get(user).is_some_and(|d| !d.is_empty()) {
+            return false;
+        }
+        self.sink.record(self.sink.wants().then(|| Change::List {
+            user: user.to_owned(),
+            record: record.clone(),
+        }));
+        self.lists.insert(user.to_owned(), record);
+        true
+    }
+
+    /// Restore a list record on load, unchecked, like
+    /// [`restore_record`](Directory::restore_record).
+    pub(crate) fn restore_list(&mut self, user: &str, record: Vec<u8>) {
+        self.lists.insert(user.to_owned(), record);
+    }
+
     /// Restore a held record on load (decision 0163), like
     /// [`restore_generation`](Directory::restore_generation).
     pub(crate) fn restore_record(&mut self, device: &DeviceAddr, generation: u64, record: Vec<u8>) {
@@ -582,6 +642,9 @@ impl Directory {
             }
             Change::Take { device } => {
                 self.take_bundle(&device);
+            }
+            Change::List { user, record } => {
+                self.set_list(&user, record);
             }
         }
         self.sink = sink;

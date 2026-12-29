@@ -38,4 +38,5 @@ deploy/dl/tacenta-*
 /deploy/ops/index.html
 /sdk/typescript/reference
 /sdk/typescript/LICENSE
+/sdk/typescript/NOTICE
 /sdk/typescript/THIRD_PARTY_NOTICES

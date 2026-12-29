@@ -6,6 +6,383 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
+## v2.0.0 (2026-12-29)
+
+### What breaks, and what to do
+
+- **Every user account on the hosted server is deleted at the switch-over to
+  this release, with its waiting messages.** People sign up again, on a phone.
+  Organisations, their logins and their API keys are kept. Do: tell your users,
+  and update every app that day. An app on 1.15 or earlier finds its account
+  gone, and people with the new app can't check or write to anyone on it.
+- **An account belongs to a phone** (decision 0162). `signUp` is in Swift,
+  Kotlin and Rust, for phones; TypeScript no longer has it. A computer signs in
+  with `signInComputer` and shows a code, and the phone adds it. The phone needs
+  iOS 15 or Android 11, or later, with a face or fingerprint set up. Do: make
+  sign-up a step of your phone app, and give it a new `KeepState`, not the one
+  an older version of the app saved.
+- **An organisation signs up at most 200 users an hour**, as before, and now
+  everyone signs up again. Past that, `signUp` answers `rateLimited`. Do: have
+  people try again later. On your own server,
+  `TACENTA_USER_SIGNUPS_PER_TENANT_HOUR` raises it.
+- **People write only to people they checked**, on the phone, by scanning a code
+  or on a call. `send` to anyone else is `notChecked`. Do: add a screen for it.
+- **`send` takes a person, not a device**, `messages()` gives a new item, `Sent`,
+  and `from` and `to` are text. Do: pass `bob` or `acme/bob`, answer with
+  `send(message.from, ...)`, and handle `Sent`.
+- **`noPlatformKey` is now `deviceNotSecureEnough` and `deviceLockChanged`**, and
+  several other errors have another kind. Do: look for the kinds you handle in
+  "Changes" below, which gives the old and the new. `sdk/SURFACE.md` says what
+  each kind means now.
+- **The plain keychain store is gone** from TypeScript and Rust. Do: use
+  `touchIdStore` on a Mac and `tpmStore` on Linux and Windows.
+- **Saved state does not go back.** A state this release saved does not read in
+  an older one, and an older server does not start on a database this one has
+  migrated.
+- **If you run your own server, its users must sign up again too.** The update
+  keeps their old accounts, but those have no phone, so nobody with the new app
+  can check or write to them, and their names stay taken. Do: tell your users
+  first, and update every app that day. Then, with the server stopped: back up
+  the database and the data directory together; delete every row of `sessions`
+  and `users`, which keeps tenants and API keys; empty the data directory; and
+  start this release. This also deletes the messages still waiting. If accounts
+  are not in PostgreSQL, the data directory holds the tenants too, and emptying
+  it deletes them.
+- **If you run your own server, creating a tenant needs PostgreSQL.** The
+  account service refuses it now, and the gateway's `POST /v1/tenants` does it
+  (decision 0175). Do: build the server and the gateway with the `postgres`
+  feature, and name the same database in the server's `TACENTA_DATABASE_URL`
+  and the gateway's `DATABASE_URL`. A gateway with no `DATABASE_URL` refuses,
+  with `503` and `no_shared_accounts`. If you kept accounts without PostgreSQL
+  until now, they are not moved into it: the server starts with none of its old
+  tenants, users or API keys, so create the tenants again and give each app its
+  new key.
+
+### Changes
+
+- A phone's `signIn` answers `signInRefused` for a saved state from before its
+  sign-up was finished (`resumeSignUp` finishes it) or from 1.15 or earlier. If
+  an app stopped during a recovery, call `signIn`: it works if the recovery
+  reached the server. If it is refused, the 13 words are typed again.
+- The CLI installers check the download against the published `SHA256SUMS`
+  and install nothing if it does not match.
+- The server copes better with very many open connections.
+- Tenants are created through the gateway (`POST /v1/tenants`). The account
+  service takes that request only when the server is started with
+  `TACENTA_TENANT_SIGNUP=open`, for local development (decision 0175). A
+  gateway without PostgreSQL refuses tenants and API keys (`503`,
+  `no_shared_accounts`). Before, it answered with a key that the server did not
+  know. It can't tell whether the server uses the same database: name the same
+  one in both.
+- Android: the package now carries the rules an app's shrinker (R8) needs, and
+  brings the coroutines library its `Flow` comes from, so an app adds neither.
+- What a person sends from their phone now shows on their computer, and the
+  other way round (decision 0162). Before, each device showed only what was
+  sent from it. `messages()` gives it as a new item, `Sent { to, content,
+  id }` (`{ kind: "sent", ... }` in TypeScript), with the id `send` returned
+  on the other device. An app that matches every item needs one more case.
+- **`send` takes a person, not a device** (every head): `bob`, or `acme/bob`.
+  A device's address (`acme/bob/1`) is refused as `InvalidArgument`. `from`
+  and `to` in every item are the person's name as text, `acme/bob`, so
+  `send(message.from, ...)` answers. `Delivered` still comes once for each of
+  the friend's devices, now with the same `to` and `id`. Apps written
+  against v1.15 need changing.
+- The error kind `noPlatformKey` is now two (every language; there is no
+  alias). `deviceNotSecureEnough`: this device can't keep the key safe the way
+  it is now, and its `reason` says what to turn on or install.
+  `deviceLockChanged`: the faces or fingers changed, or the screen lock was
+  turned off, and the key no longer works; the 13 words bring a phone's
+  account back, and a computer is added again from the phone. The phones' old
+  reason `lock-changed` is gone. A Mac's Touch ID store says it too, where
+  before it said `touchIdFailed`; that is not yet tried by changing a finger
+  on a real Mac.
+- On an iPhone, a face or finger check locked after wrong tries, or an app
+  that may no longer use Face ID, is no longer reported as a changed lock.
+- Every error kind is described again, in the same plain words in
+  `sdk/SURFACE.md` and in each language.
+- An error's message says in words what is wrong, before the server's own
+  answer, and names people, not their devices.
+- An old phone still running after its account moved gets `signInRefused`, with
+  "the account may be on a new phone now", from every call the server then
+  refuses: sending, checking a friend by call, adding, keeping, removing or
+  moving to a device, new words, a new password and turning push on. Before, some said
+  that the friend or the account does not exist (`notFound`), and others said
+  `internal` or `invalidArgument`. A computer the phone just removed gets `needsPhone` from them.
+  If the server cannot be asked which it is, the call says `network` or
+  `rateLimited`, to try again.
+- `resumeSignUp` on a phone that is not the account's is `invalidArgument` and
+  names the calls to use. Before, it was `internal`.
+- TypeScript: `Tenant.connect` without an API key, or with a server that is
+  not text, is `invalidArgument`. Before, it was `internal` or a `TypeError`.
+- TypeScript, on Windows: when the helper program that keeps the counter does
+  not start or fails, the error is `state`. Before, it was `storeUnavailable`,
+  as if the keyring were locked.
+- TypeScript: the stores and `fileStateSink` throw `TacentaError` like
+  everything else. Before, they threw classes of their own.
+- A PIN or a service name that a store can't take is `invalidArgument` (every
+  language). Before, it was `state`, or on Android an
+  `IllegalArgumentException`.
+- The TPM and Touch ID stores say `storeUnavailable` with the reason
+  starting `keyringLocked` when the keyring that holds the counter is locked or not
+  running. On Linux, `secret-tool` not installed is `deviceNotSecureEnough`
+  with the reason `addonMissing`, as for `tpm2-tools`; before, it was `state`.
+- On an iPhone, looking for the account key while the phone is locked is
+  `StoreUnavailable`. Before, it was `State`.
+- The Tacenta apps: a phone whose account the server refuses to open says that
+  the account may be on a new phone, and offers to start again there. Names
+  have at least three letters.
+- `send` refuses the person's own name as `InvalidArgument`. Before, it came
+  back on their other device as a message somebody wrote to them.
+- `Unreadable` from the person's own account means that something they sent
+  from their other device may be missing here. The reference apps say so in one
+  line. They no longer open a chat with oneself, for that or for a message.
+- A send whose save fails no longer costs the device its sessions at the next
+  start (`sessionsReset`). Nor does a secure store that counted and then said it
+  failed. If the phone or computer has no room even to take the message out
+  again, it is sent at the next start.
+- A send refused because the secure store locked just then is not sent at the
+  next start (Rust, Swift, Kotlin and the CLI). Before, it could arrive after
+  the person had sent it again. Many sends refused in a row no longer weaken
+  the check that finds an old copy of the state (every language).
+- TypeScript: nor does a `send` that is refused or has no network. A secure
+  store that fails during a `send` is reported as `storeUnavailable`.
+- TypeScript: a program with nothing else to do ends by itself after
+  `shutdown()`, within about ten seconds also when the network has gone
+  silent in the middle of a call, and after a call on a
+  computer's link failed, such as when the phone stopped it. Before, a
+  connection left open kept it running.
+- TypeScript: a `messages()` loop ends quietly after `shutdown()`, whatever it
+  was doing. Before, it could throw.
+- A message to a friend with two devices goes to both or to neither when the
+  app stops, or the secure store refuses, in the middle of a send.
+- A directory question is no longer asked on a connection that was idle for
+  more than 30 seconds, which the server may have closed. Before, removing a
+  computer could fail the first time after a few quiet minutes.
+- The Swift and Rust programs that `tacenta init` writes, and the Swift
+  quickstart, say why and end when they can no longer read messages. Before,
+  they waited for a reply for ever.
+- A directory that does not answer holds messages back for ten seconds at
+  most each time it is asked.
+- A computer that the phone removed, or whose account moved, signs itself out
+  while it reads messages, within about a minute. Before, it did so only when
+  the app asked for the profile.
+- A computer and its phone open a new session with each other when the old one is
+  broken, at most once an hour. Before, a computer started from an old state
+  could miss what its phone sent, without a word.
+- `tacenta-server`: a message from an account's own other device does not wake
+  its phone.
+- A saved state with copies in it does not read in older clients.
+- `Client.pause()` and `Client.resume()` (Rust, Swift and Kotlin; decision
+  0162): a phone app calls them as it goes to the background and comes back,
+  in place of `shutdown` and a new `signIn`. Paused, the connection closes,
+  so the server counts the phone as gone and wakes it by push; the client
+  stays, and with it a check, a backup, a new words card, or a computer or
+  new phone being added.
+- `Devices.changePassword` signs the computer out, with the same one face or
+  finger, and answers whether there was one. Before, a computer already added stayed
+  signed in, though the reference apps said that it signed out. The server and
+  the phone must both have this version when there is a computer.
+- A new phone saves the account and its friends before the move to it is
+  published. Before, an app that stopped at that moment left both phones
+  signed out, and the words then brought the account back with no friends.
+  The reference apps take such a move up again when they next open, and
+  before they start another.
+- `PhoneMove.finish()` connects again after the network was away as the move
+  was published, and is refused as `InvalidArgument` when the server refuses
+  the move (the old phone made new words since): start again.
+- `PhoneMove.stop()` (Rust, Swift and Kotlin) ends a move the person leaves:
+  a publication that hangs on a dead network does not go through later.
+- `PendingLink.confirm` right after the app comes back no longer fails on the
+  connection that `pause` closed: it connects again first.
+- `signIn` with a kept phone that was never bound is refused on the phone.
+  Before, it reached the server as a wrong password, and a few of them made
+  the account wait.
+- `moveToThisPhone` does not replace a kept account the server signs in, or
+  any kept account while the server cannot be reached.
+- A phone's `signIn` takes the name as the server does, whatever its capitals.
+- The Android reference app keeps its text boxes, the secret words among them,
+  out of password apps.
+- The reference apps pause in the background. Before, they shut the client
+  down, so when the screen went dark after a friend's code was scanned, "We're
+  together" answered "Something went wrong." for ever; the other four steps
+  ended the same way. A code or a link that can't be used any more now takes
+  the person back to scanning, and the apps read messages again by themselves
+  after the network was away.
+- `Client.pause()` and `shutdown()` do not wait for a dead network: tries to
+  connect stop at once, and a request under way fails after 5 seconds. A
+  connection that cannot be made within 10 seconds counts as failed, and
+  between tries to connect the client's other calls go on.
+- A request made while the client is paused fails after 5 seconds without an
+  answer. Before, a message typed as the screen went dark could wait for ever
+  on a dead network and hold up every other call, after `resume()` too.
+- The documentation of `pause()` says which messages are kept while paused:
+  those for which `send` returned. The first message to a friend after the
+  app starts, or to a device they just added, may need the server: that send
+  may fail as `Network`, and then nothing is kept.
+- With no network, a send no longer says "sent" when only the friend's phone
+  would get the message. Before, a computer the friend had just added could
+  be left out without a word, and so could any computer when the network
+  went during the first message. The send now fails as `Network`, or as
+  `RateLimited` after too many lookups in an hour, and nothing is sent.
+- `setPush` connects by itself, so the reference apps no longer say that
+  alerts don't work when only the network was away. `devices().profile()`
+  answers `moved` again if the first answer was lost.
+- The Android reference app keeps one activity: tapping a new-message
+  notification, turning the phone or a new theme no longer loses the step on
+  screen. A second tap on "Add this computer" or "Move my account" no longer
+  says that a link that worked had failed; nor on iOS.
+- In both reference apps, screens with the secret words are blank in the list
+  of open apps.
+- The iOS reference app keeps a message that a push brings while the phone is
+  locked even if the app was already open, tells of a message when the push
+  started the app, and disconnects afterwards.
+- The reference phone apps keep a message before they send it. It is in the
+  chat at once, marked "Sending…", and then it is sent or says "Not sent. Tap
+  to try again." Before, a message was lost without a word if the app was
+  closed just after the tap or had no connection. If the app was closed
+  before the SDK answered, the message says that nobody knows if it was sent,
+  and the app asks before it sends it again, since the SDK may still send
+  the first one. The reason a message was not sent is under the message, and
+  goes once it is sent. Messages go in the order they were typed, and one
+  that a full phone can't keep is not sent, and says so. Chats kept by
+  earlier builds still load.
+- When an account leaves a phone, the reference apps forget all they held in
+  memory for it. Before, a message that came to the iOS app while the phone
+  was locked could show up in the chats of the next account on that phone. A
+  late answer for the old account could also sign the new one out. On
+  Android, a chats file that was cut short is deleted too.
+- On a full phone, the Android reference app no longer closes when a chat is
+  opened or an alert about a friend comes.
+- On a full phone, both reference apps say under a friend's message that it
+  isn't saved, and take nothing more until there is room, a computer's or a
+  new phone's answer included. A line above every screen says so. Before, the
+  friend saw "delivered", and the message was lost if the app was closed
+  before a later save worked. Now it comes again when the app next starts.
+- The reference apps disconnect in time after a push on a slow network. On
+  Android, the app did not when its time ran out, so the server went on
+  counting the phone as connected, and did not wake it for the next messages.
+  If the sign-in is still under way when the time runs out, the app
+  disconnects once that ends.
+- In the reference apps, a notice about a friend ("Sam added a computer") no
+  longer comes twice if two looks for news run at once or, on Android, the
+  app goes to the background at that moment.
+- A send that fails is not sent later. A message the server refused (its
+  friend's queue was full, say) stayed in the saved state, so an app closed
+  soon after sent it at its next start. A message for a friend with a new
+  phone, whose save failed, was sent after the next check.
+- A computer waiting to be added asks the directory less often after the
+  first minute, and goes on waiting if the directory says it asked too often.
+  Before, ten minutes of waiting could use up the account's lookups for the
+  hour, the phone's too, and the computer stopped with `rateLimited`.
+- Scanning the code of a computer or a new phone a second time goes on with
+  the link under way, with the tries and the time it had. Before, the phone
+  waited for an answer that never came, for up to ten minutes. A code that
+  differs in anything, such as one for a new phone where the first was for a
+  computer, starts a new link. If the first scan failed because the network
+  went, scanning again works too.
+- A computer can be added after a new secret words card was made part way.
+  Before, the right numbers were refused each time, until the computer showed
+  a new code.
+- The example chats end by themselves when the network goes silent in the
+  middle of a send, and say what was not sent: the TypeScript README's first
+  chat, both `chat` examples, and `index.mjs` from `tacenta init typescript`.
+  Before, they could wait for ever.
+- A reference app built with no API key first asks for the organisation's
+  code, scanned or pasted. The code is the API key alone, so it cannot choose
+  the server. The app keeps it private and out of backups, says when a code no
+  longer works, and names the organisation in Settings. Until there is an
+  account, the person can use another code. An app built with a key is as
+  before.
+- The `tacenta` CLI keeps a computer signed in (decision 0162, increment
+  8): its state is sealed under a key in the computer's security chip. On
+  Linux and Windows that is the TPM, opened with a PIN the chip limits
+  guesses on; on a Mac, the Secure Enclave, opened with a finger
+  (`TouchIdStore`, new in `tacenta-client`). Next time it is the name,
+  password and PIN or finger, and no code. A computer whose chip can't hold
+  the key keeps nothing, as before. `--fresh` forgets what was kept. The
+  TypeScript `chat` example keeps state under the TPM the same way, and
+  no longer under the plain keychain.
+- A friend checked after a computer was added reaches it at once. A check
+  by scanning sends no message, so an idle phone kept the news to itself
+  until something else arrived. "Keep signed in" reaches the computer at
+  once in the same way.
+- News for a computer that the server refused (its queue was full, say) is
+  tried again by an idle phone, with longer and longer waits. Before, it
+  waited until something else woke the phone.
+- A computer is told when the numbers did not match: once the phone stops
+  the link, `finish()` is refused as `invalidArgument` (a new phone's
+  `finish()` too). Before, it answered "not yet" for ever, and the CLI, the
+  examples and the apps `tacenta init` writes waited with numbers nobody
+  would take. The same refusal comes once the time for the link is over, by
+  the new device's own clock, if the stop never arrives; and numbers typed
+  on the phone after its ten minutes stop the link.
+- Ctrl-d at the CLI's questions leaves it.
+- The CLI on a computer with a TPM but no keyring (Linux over ssh) signs in
+  for that run only, as on a Mac whose sensor can't be used. It used to ask
+  for a new PIN and then stop, saying a saved sign-in couldn't be opened,
+  when nothing was saved.
+- Node on a Mac: `touchIdStore(dir, service)` keeps a computer's state
+  under Touch ID, the same store, file for file, as the Rust head's and the
+  CLI's, reached through macOS's own `osascript`. The TypeScript `chat`
+  example uses it on a Mac; before, Node on a Mac kept nothing.
+- Swift on a Mac: `touchIdStore(dir:service:)` keeps a computer's state
+  under Touch ID, the same store the CLI uses. The Swift quickstart uses it
+  in place of the Keychain store, which is a phone's store. Kotlin gets the
+  call too; on a phone it is refused as `deviceNotSecureEnough`.
+- The Rust `chat` example signs in as a computer the phone adds, as the
+  TypeScript one does, and keeps its state under the chip (Touch ID on a
+  Mac, the TPM elsewhere). Both examples now read what arrives while they
+  wait for the friend to write to: on a newly added computer the phone's
+  checked friends arrive that way, and the first run used to stop with
+  "check them on your phone first". Each is tested with a phone adding it.
+- Removed: the plain keychain store, `OsKeychainStore` (Rust) and
+  `osKeychainStore` (TypeScript). It kept the key where any program running
+  as the user could read it, and was usable only for a computer, where
+  decision 0162 offers no weaker store. Use `TpmStore` / `tpmStore`, or
+  `TouchIdStore` on a Mac.
+- A phone takes up a device list it signed and published but did not keep,
+  because the answer was lost, the save failed or the app closed. It looks
+  when it reads messages and when the Devices screen opens. Before, a
+  computer added that way could be neither seen nor removed on the phone
+  until it lapsed after 14 days, and every later change was refused.
+- A new phone's `finish()` gives the client again when asked again after the
+  move is done, and saves again if the save failed. Before, a save that
+  failed once at the end made a finished move look like one never begun.
+- The account key's documentation says to give each move or recovery a new
+  key name. The phone's chip makes no second key under one name, so a second
+  try under the same name was refused.
+- `tacenta-accounts`: a session now lasts 24 hours rounded up to the hour
+  (under 25 hours), and the stores keep times coarsely (decision 0172): the
+  PostgreSQL store keeps a user's creation to the hour, no session creation
+  time, and the last hour's exact sign-up times for the hourly cap, with
+  no name column (in the live database they can still be joined to the
+  user they belong to) and left out of backups.
+  Migration 0006 rounds what is stored; a server of an earlier release does
+  not start on a database it has migrated.
+- `tacenta-server`: the push store keeps the day a token was last given.
+- The deployment's backups now hold the push tokens'
+  snapshot too. A failed prune of sign-up times is logged, by the accounts
+  store and by the server's sweep.
+- The echo bot (`tacenta-echo`) is retired (decision 0174): no phone account
+  could reach it. The image no longer carries it and the compose file has no
+  `echo` service; a box that runs it removes the container.
+- `tacenta-server`: a test checks that the journal and the snapshots do
+  not keep who looked up whom (decision 0173); nothing in the server
+  changes.
+- `tacenta-client`: a message at the send size limit is delivered as a
+  first message too. The limit now leaves room for the first message's
+  handshake, so a message the client accepts is no longer refused by the
+  relay after it was encrypted, which spent one of the recipient's one-time
+  keys. The limit is 1 MiB less 4096 bytes (it was 1 MiB less 1024).
+
+## v1.15.1 (2026-12-15)
+
+- `tacenta-client`: unused one-time prekeys are retired through tacenta-core's
+  own call (`retire_one_time_prekeys`, key-deletion.md). A refused retirement
+  is no longer ignored: the batch fails, the stored keys are left as they
+  were, and the deposit reports that the pool does not hold the batch.
+- Pins tacenta-core at 2e8a1c0f, which adds that call and updates serde_json.
+
 ## v1.15.0 (2026-12-14)
 
 - `tacenta-client`: a send whose save failed is no longer delivered later; a

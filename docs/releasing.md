@@ -5,14 +5,16 @@ in the tree first, merged to `main` and green; the tag second.
 
 1. **Bump the version** everywhere it is declared, to the version the tag
    will carry:
-   - `Cargo.toml`, under `[workspace.package]` (every crate takes it);
+   - `Cargo.toml`, under `[workspace.package]` (every crate takes it; for a new
+     major version also the crates under `[workspace.dependencies]`);
    - `sdk/typescript/package.json` and `package-lock.json` (both `version`
      fields at the top of the lockfile);
    - `bindings/android/lib/build.gradle.kts` (`version = "..."`).
    The Swift package takes the git tag; it has no version of its own.
 2. **Write the changelog section**: `## vX.Y.Z (YYYY-MM-DD)` at the top of
    `CHANGELOG.md`, dated the day the tag is pushed, one bullet per change a
-   user of a head or the CLI would notice.
+   user of a head or the CLI would notice. Until then the section is headed
+   `## Next release: X.Y.Z (not yet tagged)`, which the check on a tag refuses.
 3. **Check**: `bash tooling/check-versions.sh --tag vX.Y.Z` passes on the
    tree. The pre-push hook and the hygiene job run the same script without
    `--tag`, so a tree whose packages disagree cannot be pushed or merged.
@@ -56,7 +58,7 @@ in the tree first, merged to `main` and green; the tag second.
 
 The tag cannot be moved or re-tagged; a mistake is a new version.
 
-The SDK packages (the xcframework zip and the `.aar`) are built on every
-push and kept as CI artifacts, not published; `docs/artifacts.md` has what
-they are, how they are checked and signed, and what their publication
-waits on.
+The tag does not upload the SDK packages. After it, from the tagged commit, a
+person starts `tooling/publish-package.sh` once for each package
+(`docs/artifacts.md`, "Uploading"). An uploaded version can never be replaced
+either.

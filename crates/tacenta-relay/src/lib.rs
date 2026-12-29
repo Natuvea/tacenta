@@ -19,13 +19,14 @@
 mod protocol;
 
 pub use protocol::{
-    Request, Response, decode_auth, decode_request, decode_response, encode_auth, encode_request,
-    encode_response,
+    Platform, PushToken, Request, Response, decode_auth, decode_request, decode_response,
+    encode_auth, encode_request, encode_response,
 };
 
 use std::collections::HashMap;
 use tacenta_state::Session;
-use tacenta_wire::Envelope;
+/// The envelope a message travels in, for callers that seal one.
+pub use tacenta_wire::Envelope;
 
 /// A queued message together with the device that sent it. The relay
 /// stamps the *authenticated* sender onto every message it routes, so the
@@ -49,6 +50,83 @@ impl StoredMessage {
         self.envelope.payload.len() + self.from.user.len()
     }
 }
+
+/// A waiting message and its sender, sealed by the server to the recipient
+/// device's records key (metadata protection, M1): the relay holds no
+/// sender for it. Opaque here; the relay does no cryptography (decision
+/// 0012).
+#[derive(Clone, Debug)]
+pub struct SealedItem {
+    pub item: Vec<u8>,
+    /// The server's dedupe tag, kept in memory only (never in a snapshot or
+    /// the journal): a resend while the server runs carries the same tag.
+    /// `None` after a restart, and then equal to nothing.
+    pub tag: Option<[u8; 32]>,
+}
+
+/// Two items are the same resend only by their tags.
+impl PartialEq for SealedItem {
+    fn eq(&self, other: &SealedItem) -> bool {
+        matches!((self.tag, other.tag), (Some(a), Some(b)) if a == b)
+    }
+}
+
+impl Eq for SealedItem {}
+
+/// What a queue holds: a message with its sender, or a sealed item. A
+/// device with a records key holds only sealed items (its plain backlog is
+/// sealed when it registers the key, [`Relay::reseal`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    Plain(StoredMessage),
+    Sealed(SealedItem),
+}
+
+/// A plain entry equals the message it holds.
+impl PartialEq<StoredMessage> for Held {
+    fn eq(&self, other: &StoredMessage) -> bool {
+        matches!(self, Held::Plain(m) if m == other)
+    }
+}
+
+impl Held {
+    fn byte_len(&self) -> usize {
+        match self {
+            Held::Plain(m) => m.byte_len(),
+            Held::Sealed(s) => s.item.len(),
+        }
+    }
+}
+
+/// The most a poll hands over at once, in bytes of stored messages and their
+/// framing: well under the transport's 16 MiB frame, so a long queue is
+/// handed over in pages rather than in one frame no client can read. A poll
+/// always hands over at least one message, which fits on its own.
+pub const POLL_PAGE_BYTES: usize = 8 << 20;
+
+/// What one held message adds to a poll's response, at most: its bytes and
+/// its framing (address, lengths), rounded up.
+fn poll_cost(held: &Held) -> usize {
+    held.byte_len() + 64
+}
+
+/// The longest start of `held` that fits in one poll (at least one).
+pub(crate) fn poll_page(held: &[Held]) -> &[Held] {
+    let mut used = 0usize;
+    let mut n = 0;
+    for h in held {
+        used += poll_cost(h);
+        if n > 0 && used > POLL_PAGE_BYTES {
+            break;
+        }
+        n += 1;
+    }
+    &held[..n]
+}
+
+/// The largest sealed item: the largest envelope, its sender field and
+/// length, padding and the seal's own bytes fit well inside this.
+pub const MAX_SEALED_BYTES: usize = MAX_ENVELOPE_BYTES + 1024;
 
 /// A device's routing address: which user, which of their devices. This
 /// is the relay's own routing key — deliberately not libsignal's
@@ -196,7 +274,7 @@ struct Queue {
     /// Absolute count of messages compacted away. A client's cursor is
     /// `base + inner.cursor()`; `inner` only ever holds the tail from `base` on.
     base: u64,
-    inner: Session<StoredMessage>,
+    inner: Session<Held>,
     /// Sum of [`StoredMessage::byte_len`] over the pending (unacknowledged) tail,
     /// for the [`MAX_QUEUE_BYTES`] budget. Maintained incrementally on enqueue
     /// and recomputed on ack (which shrinks the tail), so the budget check on the
@@ -219,11 +297,15 @@ impl Default for Queue {
 }
 
 impl Queue {
-    fn enqueue(&mut self, message: StoredMessage) -> Enqueued {
+    fn enqueue(&mut self, message: Held) -> Enqueued {
         let size = message.byte_len();
+        let cap = match message {
+            Held::Plain(_) => MAX_ENVELOPE_BYTES,
+            Held::Sealed(_) => MAX_SEALED_BYTES,
+        };
         // Per-envelope cap first: a message that can never fit is refused
         // permanently, not as backpressure.
-        if size > MAX_ENVELOPE_BYTES {
+        if size > cap {
             return Enqueued::TooLarge;
         }
         // Then the count and byte budgets — whichever binds first is backpressure.
@@ -237,7 +319,7 @@ impl Queue {
         Enqueued::Ok
     }
 
-    fn pending(&self) -> &[StoredMessage] {
+    fn pending(&self) -> &[Held] {
         self.inner.pending()
     }
 
@@ -260,12 +342,7 @@ impl Queue {
             self.compact();
             // The acked prefix has left the pending tail; recount from what
             // remains. O(remaining pending), off the enqueue hot path.
-            self.pending_bytes = self
-                .inner
-                .pending()
-                .iter()
-                .map(StoredMessage::byte_len)
-                .sum();
+            self.pending_bytes = self.inner.pending().iter().map(Held::byte_len).sum();
         }
         accepted
     }
@@ -287,7 +364,7 @@ impl Queue {
     }
 
     /// The resident (post-compaction) messages, for snapshotting.
-    fn resident(&self) -> &[StoredMessage] {
+    fn resident(&self) -> &[Held] {
         self.inner.log()
     }
 
@@ -314,7 +391,7 @@ impl Queue {
     /// tail, and how many of that tail are acknowledged. Replays through the
     /// proven `append`/`ack`, so the reconstructed session satisfies the same
     /// invariant. `None` if the acknowledged count exceeds the tail.
-    fn from_parts(base: u64, resident: Vec<StoredMessage>, inner_cursor: usize) -> Option<Queue> {
+    fn from_parts(base: u64, resident: Vec<Held>, inner_cursor: usize) -> Option<Queue> {
         if inner_cursor > resident.len() {
             return None;
         }
@@ -325,7 +402,7 @@ impl Queue {
         if inner_cursor > 0 && !inner.ack(inner_cursor) {
             return None;
         }
-        let pending_bytes = inner.pending().iter().map(StoredMessage::byte_len).sum();
+        let pending_bytes = inner.pending().iter().map(Held::byte_len).sum();
         Some(Queue {
             base,
             inner,
@@ -360,11 +437,15 @@ pub struct Relay {
     /// relay adopts the running node's configured ceiling, not the one in effect
     /// when the snapshot was taken.
     max_total_bytes: u64,
+    /// Each device's records key, once it has registered one: what is
+    /// stored for it from then on is sealed. Persisted; never removed.
+    records_keys: HashMap<DeviceAddr, [u8; 32]>,
 }
 
 impl Default for Relay {
     fn default() -> Relay {
         Relay {
+            records_keys: HashMap::new(),
             queues: HashMap::new(),
             user_bytes: HashMap::new(),
             total_bytes: 0,
@@ -400,10 +481,104 @@ impl Relay {
     /// bounds the queues, but its *contents* are never examined — only the sender
     /// is recorded, so the recipient can attribute (and decrypt) it.
     pub fn enqueue(&mut self, to: &DeviceAddr, from: &DeviceAddr, envelope: Envelope) -> Enqueued {
-        let message = StoredMessage {
+        let message = Held::Plain(StoredMessage {
             from: from.clone(),
             envelope,
+        });
+        self.enqueue_held(to, message)
+    }
+
+    /// Enqueue a sealed item for `to`: as [`Relay::enqueue`], with the
+    /// item's tag standing in for sender and envelope in the resend check.
+    pub fn enqueue_sealed(
+        &mut self,
+        to: &DeviceAddr,
+        item: Vec<u8>,
+        tag: Option<[u8; 32]>,
+    ) -> Enqueued {
+        self.enqueue_held(to, Held::Sealed(SealedItem { item, tag }))
+    }
+
+    /// Whether a send from `from` with `envelope`, or the item with `tag`,
+    /// is already waiting for `to`: a resend, accepted and not stored again.
+    /// Checked by the caller before it journals anything.
+    pub fn is_waiting(&self, to: &DeviceAddr, held: &Held) -> bool {
+        self.queues
+            .get(to)
+            .is_some_and(|queue| queue.pending().contains(held))
+    }
+
+    /// `device`'s records key, if it has registered one.
+    pub fn records_key(&self, device: &DeviceAddr) -> Option<&[u8; 32]> {
+        self.records_keys.get(device)
+    }
+
+    /// Register `device`'s records key (the caller has checked it is one).
+    /// A later key replaces it; none is ever removed. Refused (`false`, and
+    /// nothing changed) while a plain message waits for the device: seal its
+    /// backlog first ([`Relay::reseal`]). So a keyed device never holds one.
+    pub fn set_records_key(&mut self, device: &DeviceAddr, key: [u8; 32]) -> bool {
+        let plain = self
+            .queues
+            .get(device)
+            .is_some_and(|q| q.resident().iter().any(|h| matches!(h, Held::Plain(_))));
+        if plain {
+            return false;
+        }
+        self.records_keys.insert(device.clone(), key);
+        true
+    }
+
+    /// Seal every plain message held for `device` with `seal` (sender and
+    /// envelope in, sealed item out), so its queue holds only sealed items.
+    /// All or nothing: `false`, and nothing changed, if `seal` fails for one.
+    pub fn reseal(
+        &mut self,
+        device: &DeviceAddr,
+        mut seal: impl FnMut(&StoredMessage) -> Option<Vec<u8>>,
+    ) -> bool {
+        let Some(queue) = self.queues.get(device) else {
+            return true;
         };
+        if !queue.resident().iter().any(|h| matches!(h, Held::Plain(_))) {
+            return true;
+        }
+        let mut resident = Vec::with_capacity(queue.resident().len());
+        for held in queue.resident() {
+            resident.push(match held {
+                Held::Plain(m) => match seal(m) {
+                    Some(item) => Held::Sealed(SealedItem { item, tag: None }),
+                    None => return false,
+                },
+                sealed => sealed.clone(),
+            });
+        }
+        // Sealed items are larger than the messages they hold (a sender and
+        // padding inside, the seal around). The node's ceiling still holds:
+        // a reseal that would pass it is refused, and the device stays plain
+        // until it has drained (its client asks again on its next
+        // connection). Past the device's and user's own budgets it is taken:
+        // those refuse further sends, as for any full queue, until the
+        // device drains, which paged polls let it do.
+        let old: u64 = queue.resident().iter().map(|h| h.byte_len() as u64).sum();
+        let new: u64 = resident.iter().map(|h| h.byte_len() as u64).sum();
+        if self.total_bytes.saturating_sub(old).saturating_add(new) > self.max_total_bytes {
+            return false;
+        }
+        let Some(rebuilt) = Queue::from_parts(queue.base(), resident, queue.inner_cursor()) else {
+            return false;
+        };
+        self.queues.insert(device.clone(), rebuilt);
+        self.rebuild_user_bytes();
+        true
+    }
+
+    fn enqueue_held(&mut self, to: &DeviceAddr, message: Held) -> Enqueued {
+        // A message with its sender is never stored for a device with a
+        // records key: the caller seals it. Refused, never kept in clear.
+        if matches!(message, Held::Plain(_)) && self.records_keys.contains_key(to) {
+            return Enqueued::TooLarge;
+        }
         // **A resend is not a second message.** A client that loses the
         // connection before the reply sends the same ciphertext again, and
         // every encryption produces a new ciphertext, so the same sender and
@@ -422,7 +597,11 @@ impl Relay {
         let size = message.byte_len();
         // Per-envelope cap first (permanent, and it must win over the transient
         // budgets so a too-large message is never mistaken for backpressure).
-        if size > MAX_ENVELOPE_BYTES {
+        let cap = match message {
+            Held::Plain(_) => MAX_ENVELOPE_BYTES,
+            Held::Sealed(_) => MAX_SEALED_BYTES,
+        };
+        if size > cap {
             return Enqueued::TooLarge;
         }
         // Global node ceiling, across every user — the coarsest safety limit, so
@@ -446,7 +625,7 @@ impl Relay {
 
     /// The messages waiting for a device that it has not yet acknowledged,
     /// oldest first, each with its sender. Empty for an unknown device.
-    pub fn pending(&self, device: &DeviceAddr) -> &[StoredMessage] {
+    pub fn pending(&self, device: &DeviceAddr) -> &[Held] {
         self.queues.get(device).map(Queue::pending).unwrap_or(&[])
     }
 
@@ -518,7 +697,7 @@ mod tests {
 
         // Queues are independent per device, and record the sender.
         assert_eq!(relay.pending(&bob1).len(), 2);
-        assert_eq!(relay.pending(&bob1)[0].from, alice);
+        assert!(matches!(&relay.pending(&bob1)[0], Held::Plain(m) if m.from == alice));
         assert_eq!(relay.pending(&bob2).len(), 1);
         assert_eq!(relay.pending(&DeviceAddr::new("+nobody", 9)).len(), 0);
 
@@ -675,6 +854,81 @@ mod audit_tests {
         unique(len)
     }
 
+    /// The caps are met exactly, not one byte short: the largest message and
+    /// the largest sealed item are kept, one byte more is not.
+    #[test]
+    fn the_size_caps_hold_to_the_byte() {
+        let plain = |n: usize| {
+            let head = StoredMessage {
+                from: DeviceAddr::new("a", 1),
+                envelope: payload(0),
+            }
+            .byte_len();
+            Held::Plain(StoredMessage {
+                from: DeviceAddr::new("a", 1),
+                envelope: payload(n - head),
+            })
+        };
+        let sealed = |n: usize| {
+            Held::Sealed(SealedItem {
+                item: vec![1; n],
+                tag: None,
+            })
+        };
+        assert_eq!(MAX_SEALED_BYTES, MAX_ENVELOPE_BYTES + 1024);
+        for (held, over) in [
+            (plain(MAX_ENVELOPE_BYTES), plain(MAX_ENVELOPE_BYTES + 1)),
+            (sealed(MAX_SEALED_BYTES), sealed(MAX_SEALED_BYTES + 1)),
+        ] {
+            let mut q = Queue::default();
+            assert_eq!(q.enqueue(held.clone()), Enqueued::Ok);
+            assert_eq!(q.enqueue(over.clone()), Enqueued::TooLarge);
+            let (mut relay, to) = (Relay::new(), DeviceAddr::new("b", 1));
+            assert_eq!(relay.enqueue_held(&to, held), Enqueued::Ok);
+            assert_eq!(relay.enqueue_held(&to, over), Enqueued::TooLarge);
+        }
+    }
+
+    /// What the server asks before it journals a send: only the same message
+    /// or tag, for the same device, and only while it waits.
+    #[test]
+    fn a_send_is_a_resend_only_while_the_same_one_waits() {
+        let sealed = |tag: Option<u8>| {
+            Held::Sealed(SealedItem {
+                item: vec![1],
+                tag: tag.map(|t| [t; 32]),
+            })
+        };
+        let (bob, carol) = (DeviceAddr::new("b", 1), DeviceAddr::new("c", 1));
+        let mut relay = Relay::new();
+        assert!(!relay.is_waiting(&bob, &sealed(Some(1))));
+        relay.enqueue_held(&bob, sealed(Some(1)));
+        assert!(relay.is_waiting(&bob, &sealed(Some(1))));
+        assert!(!relay.is_waiting(&bob, &sealed(Some(2))));
+        assert!(!relay.is_waiting(&bob, &sealed(None)));
+        assert!(!relay.is_waiting(&carol, &sealed(Some(1))));
+        assert!(relay.ack(&bob, 1));
+        assert!(!relay.is_waiting(&bob, &sealed(Some(1))));
+    }
+
+    /// A poll's page is filled to the byte and no further, always holds at
+    /// least one message, and is cut before the one that would pass it.
+    #[test]
+    fn a_poll_page_is_bounded_to_the_byte() {
+        let item = |n: usize| {
+            Held::Sealed(SealedItem {
+                item: vec![1; n],
+                tag: None,
+            })
+        };
+        let half = POLL_PAGE_BYTES / 2 - 64;
+        assert_eq!(poll_page(&[item(half), item(half)]).len(), 2);
+        assert_eq!(poll_page(&[item(half), item(half + 1)]).len(), 1);
+        assert_eq!(poll_page(&[item(half), item(half), item(1)]).len(), 2);
+        assert_eq!(poll_page(&[item(POLL_PAGE_BYTES + 1), item(1)]).len(), 1);
+        assert_eq!(poll_page(&[]).len(), 0);
+    }
+
     /// **The per-envelope cap is permanent, not backpressure.** A single
     /// message over `MAX_ENVELOPE_BYTES` can never fit, so it is refused as
     /// `TooLarge` — distinct from `QueueFull`, which a sender retries. A message
@@ -818,7 +1072,7 @@ mod audit_tests {
             }
             // Per-queue invariant.
             for (addr, q) in &relay.queues {
-                let sum: usize = q.pending().iter().map(StoredMessage::byte_len).sum();
+                let sum: usize = q.pending().iter().map(Held::byte_len).sum();
                 assert_eq!(q.pending_bytes, sum, "pending_bytes drifted at {addr:?}");
             }
             // Per-user invariant: the index equals the sum over the user's queues.

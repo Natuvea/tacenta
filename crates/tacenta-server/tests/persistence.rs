@@ -43,6 +43,7 @@ async fn registrations_survive_a_restart() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     };
 
     let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -140,6 +141,7 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     };
 
     let server = Server::bind(&config).await.unwrap();
@@ -183,6 +185,7 @@ async fn a_snapshot_leaves_no_partial_file_behind() {
         [
             "accounts.snapshot",
             "directory.snapshot",
+            "push.snapshot",
             "relay.snapshot",
             "state.snapshot",
             "state.snapshot.held"
@@ -225,6 +228,7 @@ async fn a_truncated_snapshot_stops_the_server_starting() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     };
 
     // A clean snapshot first, so the file we damage is a real one.
@@ -250,6 +254,22 @@ async fn a_truncated_snapshot_stops_the_server_starting() {
             panic!("a truncated {name} must not be accepted");
         };
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{name}");
+        std::fs::write(&snapshot, &good).unwrap();
+    }
+    Server::bind(&config).await.expect("whole again, it starts");
+
+    // A file that is there and can't be read is not taken as missing: the
+    // server would start without what it holds. A folder stands in for one.
+    for name in ["relay.snapshot", "push.snapshot"] {
+        let path = data_dir.join(name);
+        let saved = std::fs::read(&path).ok();
+        std::fs::remove_file(&path).ok();
+        std::fs::create_dir(&path).unwrap();
+        assert!(Server::bind(&config).await.is_err(), "{name}");
+        std::fs::remove_dir(&path).unwrap();
+        if let Some(saved) = saved {
+            std::fs::write(&path, saved).unwrap();
+        }
     }
 
     std::fs::remove_dir_all(&data_dir).ok();

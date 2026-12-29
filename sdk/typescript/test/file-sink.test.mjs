@@ -7,7 +7,7 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, statSync, lstatSync, symlinkSync, chmodSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, statSync, lstatSync, symlinkSync, chmodSync, mkdirSync, rmSync, unlinkSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -106,7 +106,9 @@ test("a link at the name a save picks is not followed", { skip: !unix }, async (
       restore();
       assert.ok(calls >= 2, "the planted name was not tried first");
       assert.ok(lstatSync(planted).isSymbolicLink(), "the planted link was replaced");
-      rmSync(planted);
+      // unlinkSync, not rmSync: Node 23's rmSync returns without removing a
+      // link whose target is missing, which the second round plants.
+      unlinkSync(planted);
       assert.ok(!lstatSync(file).isSymbolicLink());
       assert.equal(readFileSync(file, "utf8"), "state");
       assert.equal(mode(file), 0o600);
@@ -136,6 +138,6 @@ test("a failed save removes its temporary file", { skip: !unix }, async () => {
 
 test("a save does not create a missing directory", async () => {
   const dir = path.join(root, "missing");
-  await assert.rejects(fileStateSink(path.join(dir, "x.state")).save(new Uint8Array([1])), { code: "ENOENT" });
+  await assert.rejects(fileStateSink(path.join(dir, "x.state")).save(new Uint8Array([1])), { name: "TacentaError", kind: "state", message: /ENOENT/ });
   assert.ok(!existsSync(dir));
 });

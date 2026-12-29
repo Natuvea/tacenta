@@ -12,6 +12,10 @@ tacenta-state = { workspace = true }
 # ships, and the only one. It is not optional and cannot be switched off.
 open-tacenta = { workspace = true }
 rand_core_06 = { workspace = true }
+# The records seal (metadata protection, M1): X25519, HKDF and the AEAD,
+# from the core at the pin, as the client already uses them (decision 0167).
+tacenta-boundary = { workspace = true }
+tacenta-kdf = { workspace = true }
 # For the durable-store wrapper's own persisted buffers (identity and prekey
 # bytes), matching how open-tacenta already wraps its own secret-bearing
 # exports.

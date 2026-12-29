@@ -40,7 +40,7 @@ use std::sync::Arc;
 use tacenta_discovery::{ServiceDocument, Tls, host_of};
 use tacenta_transport::ClientTls;
 
-use crate::dial::{Connector, Dialer};
+use crate::dial::{Connector, Dialer, Net, Route};
 use crate::{AccountConfig, DefaultClient, Error, Result, SecureStore};
 
 /// The four services, resolved to socket addresses.
@@ -66,6 +66,12 @@ pub struct TenantHandle {
     /// rather than at the services.
     origin_tls: ClientTls,
     carriage: Carriage,
+    /// The document's server name, TLS or not: what device lists are bound
+    /// to (decision 0162), the same however this device reaches the server.
+    named: String,
+    /// The switch of the one client this handle is for, once it is for one
+    /// ([`belong_to`](Self::belong_to)).
+    net: Option<Net>,
 }
 
 /// Whether the document offered a WebSocket carriage, and whether this
@@ -111,6 +117,15 @@ impl std::fmt::Debug for TenantHandle {
 impl TenantHandle {
     /// The hosted service.
     pub const DEFAULT_SERVER: &'static str = "tacenta.com";
+
+    /// Where a phone sets its password (increment 15).
+    pub(crate) fn password_at<'a>(&'a self, username: &'a str) -> crate::password::PasswordAt<'a> {
+        crate::password::PasswordAt {
+            provisioning: self.endpoints.provisioning,
+            api_key: &self.api_key,
+            username,
+        }
+    }
 
     /// Connect to hosted Tacenta: fetch its service document over HTTPS and
     /// trust its certificate through the public web PKI.
@@ -207,6 +222,8 @@ impl TenantHandle {
                 provisioning,
             },
             trust,
+            named: doc.server_name.clone(),
+            net: None,
             origin_tls: tls.clone(),
             carriage: match &doc.ws {
                 Some(base) => Carriage::Offered(base.trim_end_matches('/').to_owned()),
@@ -266,7 +283,9 @@ impl TenantHandle {
     /// Build a handle from known endpoints: no discovery. `trust` is `None`
     /// for a plaintext server, or the name the server's certificate presents
     /// with the trust to check it against (a pinned certificate, or
-    /// [`ClientTls::web_pki`]).
+    /// [`ClientTls::web_pki`]). With no document, a plaintext server's
+    /// device lists name its directory's address as their deployment, so
+    /// devices on it must reach it by the same address.
     pub fn from_endpoints(
         api_key: &str,
         endpoints: Endpoints,
@@ -274,10 +293,15 @@ impl TenantHandle {
     ) -> TenantHandle {
         TenantHandle {
             api_key: api_key.to_owned(),
+            named: trust.map_or_else(
+                || endpoints.directory.to_string(),
+                |(name, _)| name.to_owned(),
+            ),
             endpoints,
             trust: trust.map(|(name, tls)| (name.to_owned(), tls.clone())),
             origin_tls: ClientTls::web_pki(),
             carriage: Carriage::Tcp,
+            net: None,
         }
     }
 
@@ -297,25 +321,64 @@ impl TenantHandle {
         &self.endpoints
     }
 
+    /// The deployment id device lists on this server carry (decision
+    /// 0162): from the server name in the service document. Under TLS that
+    /// is the name the certificate presents. A plaintext development server
+    /// names itself too, so two devices reaching it by different addresses
+    /// (a proxy, another interface) agree on it. A handle from
+    /// [`from_endpoints`](Self::from_endpoints) has no document: it uses the
+    /// certificate's name, or a plaintext server's directory address.
+    #[doc(hidden)]
+    pub fn deployment_id(&self) -> [u8; tacenta_devicelist::DEPLOYMENT_LEN] {
+        tacenta_devicelist::deployment_id(&self.named)
+    }
+
     /// Whether connections are over TLS.
     pub fn is_tls(&self) -> bool {
         self.trust.is_some()
     }
 
+    /// Dial for one client only from here on: when it is paused, so is what
+    /// this handle does for it (signing in again, above all).
+    pub(crate) fn belong_to(&mut self, net: Net) {
+        self.net = Some(net);
+    }
+
+    /// For a head that keeps its own client (the WebAssembly one): what
+    /// signs in with this handle is one client, which [`leave`](Self::leave)
+    /// takes off the network.
+    #[doc(hidden)]
+    pub fn for_one_client(mut self) -> TenantHandle {
+        self.belong_to(self.dialer().net);
+        self
+    }
+
+    /// Shut the client of [`for_one_client`](Self::for_one_client) down with
+    /// `close`, as the native client shuts down: in a few seconds, also when
+    /// a request under way gets no answer.
+    #[doc(hidden)]
+    pub async fn leave(&self, close: impl std::future::Future<Output = ()>) {
+        crate::dial::leave(&self.dialer().net, close).await;
+    }
+
     fn dialer(&self) -> Dialer {
-        match &self.carriage {
-            Carriage::Active(base) => Dialer::WebSocket {
+        let mut dialer = Dialer::from(match &self.carriage {
+            Carriage::Active(base) => Route::WebSocket {
                 base: base.clone(),
                 // The carriage terminates at the discovery origin, so a
                 // wss:// socket is checked under the trust the document came
                 // in under, not the services' own.
                 tls: self.origin_tls.clone(),
             },
-            Carriage::Custom(connector) => Dialer::Custom(connector.clone()),
-            _ => Dialer::Tcp {
+            Carriage::Custom(connector) => Route::Custom(connector.clone()),
+            _ => Route::Tcp {
                 trust: self.trust.clone(),
             },
+        });
+        if let Some(net) = &self.net {
+            dialer.net = net.clone();
         }
+        dialer
     }
 
     /// Create a user in this tenant.
@@ -412,28 +475,137 @@ impl TenantHandle {
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        self.sign_in_kept_device(username, password, 1, loaded, store, save)
+            .await
+    }
+
+    /// [`sign_in_kept`](Self::sign_in_kept) on `device`; `0` has the server
+    /// assign a number on the first sign-in (decision 0162, G1), and a
+    /// saved state goes on under the number it is bound to.
+    #[doc(hidden)]
+    pub async fn sign_in_kept_device<F, Fut>(
+        &self,
+        username: &str,
+        password: &str,
+        device: u8,
+        loaded: Option<Vec<u8>>,
+        store: Arc<dyn SecureStore + Send + Sync>,
+        save: F,
+    ) -> Result<DefaultClient>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        // A computer that signed out left only a marker: start afresh.
+        let loaded = loaded.filter(|state| !crate::is_signed_out_state(state));
+        // Without a password only a phone that was bound can come back. Said
+        // here: the server would count a wrong password against the account.
+        if password.is_empty()
+            && loaded
+                .as_ref()
+                .is_none_or(|s| crate::is_pending_identity(s))
+        {
+            return Err(Error::Account(
+                tacenta_accounts::AccountResponse::SignInRefused,
+            ));
+        }
         let identity = match loaded {
-            Some(state) if !crate::is_pending_identity(&state) => {
-                return self
-                    .sign_in_with_state_sealed(username, password, 1, &state, store)
-                    .await;
+            // With no password: the phone the account's list names, coming
+            // back as itself (decision 0162, increment 12).
+            Some(state) if !crate::is_pending_identity(&state) && password.is_empty() => {
+                let config = self.account_config(username, password, device);
+                // Boxed, as below: one way of three is taken, and the others
+                // would lie on the stack beside it.
+                return Box::pin(DefaultClient::sign_in_sealed_by(
+                    &config,
+                    &self.dialer(),
+                    &state,
+                    store,
+                    true,
+                ))
+                .await;
             }
-            Some(state) => crate::open_pending_identity(&*store, &state, username, 1)?,
+            Some(state) if !crate::is_pending_identity(&state) => {
+                return Box::pin(
+                    self.sign_in_with_state_sealed(username, password, device, &state, store),
+                )
+                .await;
+            }
+            Some(state) => {
+                crate::open_pending_identity(&*store, &state, username, u32::from(device))?
+            }
             None => {
-                let identity = zeroize::Zeroizing::new(DefaultClient::fresh_identity(username, 1)?);
+                let identity =
+                    zeroize::Zeroizing::new(DefaultClient::fresh_identity(username, device)?);
                 save(crate::seal_pending_identity(
-                    &*store, username, 1, &identity,
+                    &*store,
+                    username,
+                    u32::from(device),
+                    &identity,
                 )?)
                 .await?;
                 identity
             }
         };
-        let config = self.account_config(username, password, 1);
+        let config = self.account_config(username, password, device);
         let mut engine =
             DefaultClient::sign_in_with_identity_trusting(&config, &self.dialer(), &identity)
                 .await?;
         engine.attach_secure_store(store)?;
         Ok(engine)
+    }
+
+    /// A new phone moving an account in by its secret words (decision 0162,
+    /// increment 12): bound, with no password, by the recovery key the
+    /// words make, under a number the server assigns, and
+    /// unlisted until the move is published. A kept state that is not a
+    /// pending identity is from before: the move starts afresh. With
+    /// nothing loaded, the new identity is saved through `save` as a
+    /// pending identity before it is bound, as
+    /// [`sign_in_kept`](Self::sign_in_kept) does.
+    #[doc(hidden)]
+    pub async fn sign_in_by_words_kept<F, Fut>(
+        &self,
+        username: &str,
+        recovery: Arc<tacenta_devicelist::RecoveryKey>,
+        loaded: Option<Vec<u8>>,
+        store: Arc<dyn SecureStore + Send + Sync>,
+        save: F,
+    ) -> Result<DefaultClient>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let identity = match loaded.filter(|state| crate::is_pending_identity(state)) {
+            Some(state) => crate::open_pending_identity(&*store, &state, username, 0)?,
+            None => {
+                let identity = zeroize::Zeroizing::new(DefaultClient::fresh_identity(username, 0)?);
+                save(crate::seal_pending_identity(
+                    &*store, username, 0, &identity,
+                )?)
+                .await?;
+                identity
+            }
+        };
+        let config = self.account_config(username, "", 0);
+        let mut engine =
+            DefaultClient::sign_in_by_words_trusting(&config, &self.dialer(), &identity, recovery)
+                .await?;
+        engine.attach_secure_store(store)?;
+        Ok(engine)
+    }
+
+    /// [`sign_in_by_words_kept`](Self::sign_in_by_words_kept) keeping
+    /// nothing: a new identity each time, for tests.
+    #[doc(hidden)]
+    pub async fn sign_in_by_words(
+        &self,
+        username: &str,
+        recovery: Arc<tacenta_devicelist::RecoveryKey>,
+    ) -> Result<DefaultClient> {
+        let identity = DefaultClient::fresh_identity(username, 0)?;
+        let config = self.account_config(username, "", 0);
+        DefaultClient::sign_in_by_words_trusting(&config, &self.dialer(), &identity, recovery).await
     }
 
     fn account_config(&self, username: &str, password: &str, device: u8) -> AccountConfig {
@@ -730,7 +902,7 @@ mod tests {
         let t = t.websocket().unwrap();
         assert!(t.is_websocket());
         assert!(
-            matches!(t.dialer(), Dialer::WebSocket { base, .. } if base == "ws://127.0.0.1:4780/v1/ws")
+            matches!(t.dialer().route, Route::WebSocket { base, .. } if base == "ws://127.0.0.1:4780/v1/ws")
         );
         let plain = TenantHandle::from_document(
             "tct_x",
@@ -740,5 +912,29 @@ mod tests {
         .await
         .unwrap();
         assert!(plain.websocket().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_deployment_id_is_the_servers_name_however_it_is_reached() {
+        // Two devices reach one plaintext server by different addresses (a
+        // proxy, another interface): their lists name the same deployment.
+        let id = |host: &'static str, name: &'static str| async move {
+            let doc = ServiceDocument::on(host, name, [1, 2, 3, 4], Tls::None);
+            TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki())
+                .await
+                .unwrap()
+                .deployment_id()
+        };
+        assert_eq!(id("127.0.0.1", "dev").await, id("127.0.0.2", "dev").await);
+        assert_ne!(id("127.0.0.1", "dev").await, id("127.0.0.1", "other").await);
+        // Under TLS, the name the certificate presents.
+        let doc = ServiceDocument::on("127.0.0.1", "tacenta.com", [1, 2, 3, 4], Tls::WebPki);
+        let t = TenantHandle::from_document("tct_x", &doc, &ClientTls::web_pki())
+            .await
+            .unwrap();
+        assert_eq!(
+            t.deployment_id(),
+            tacenta_devicelist::deployment_id("tacenta.com")
+        );
     }
 }

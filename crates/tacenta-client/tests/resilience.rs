@@ -75,6 +75,7 @@ fn server_config(data_dir: &std::path::Path) -> Config {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     }
 }
 
@@ -1368,9 +1369,11 @@ async fn with_a_state_sink_a_crash_loses_nothing() {
     // poll no longer carries it.
     let before = sink.count();
     assert!(bob.drain().await.unwrap().is_empty());
-    // Saved before the acknowledgement, and again before the receipt for
-    // "one" (owed again when its copy came back) went out (decision 0156).
-    assert_eq!(sink.count(), before + 2, "saved before the acknowledgement");
+    assert_eq!(sink.count(), before + 1, "saved before the acknowledgement");
+    // Its copy came back with that poll, so its receipt is owed again: saved
+    // before it goes out with the next (decision 0156).
+    assert!(bob.drain().await.unwrap().is_empty());
+    assert_eq!(sink.count(), before + 2, "saved before the receipt");
     drop(bob);
     let mut bob = DefaultClient::connect_with_state(&client_config(&running, "+bob"), &sink.last())
         .await

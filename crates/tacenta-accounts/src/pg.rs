@@ -68,6 +68,15 @@ fn signup_error(error: sqlx::Error) -> PgError {
     PgError::Database(error)
 }
 
+/// Delete the sign-up times past the hour (decision 0172): the cap never
+/// counts them, and they are not kept.
+async fn prune_user_signups(pool: &PgPool) -> Result<u64, PgError> {
+    let res = sqlx::query("delete from user_signups where at <= now() - interval '1 hour'")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 /// A PostgreSQL-backed account store.
 pub struct PgAccounts {
     pool: PgPool,
@@ -76,9 +85,13 @@ pub struct PgAccounts {
     /// a restart clears it, as it does the in-memory store's.
     limiter: std::sync::Mutex<crate::ratelimit::RateLimiter>,
     /// The cap on users one tenant may create in an hour (decision 0168).
-    /// Counted from the `users` table, so every process sharing the database
-    /// sees the same count, and a restart does not reset it.
+    /// Counted from the `user_signups` table (decision 0172), so every
+    /// process sharing the database sees the same count, and a restart does
+    /// not reset it.
     user_signup_cap: std::sync::atomic::AtomicU32,
+    /// Whether a background prune of `user_signups` is running, so a burst
+    /// of sign-ups starts one at a time.
+    pruning: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PgAccounts {
@@ -97,6 +110,7 @@ impl PgAccounts {
             pool,
             limiter: std::sync::Mutex::default(),
             user_signup_cap: std::sync::atomic::AtomicU32::new(crate::USER_SIGNUPS_PER_TENANT_HOUR),
+            pruning: std::sync::Arc::default(),
         }
     }
 
@@ -107,7 +121,7 @@ impl PgAccounts {
 
     /// Remove all data. For tests and dev reset only.
     pub async fn truncate(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("truncate tenants, api_keys, users, sessions cascade")
+        sqlx::query("truncate tenants, api_keys, users, sessions, user_signups cascade")
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -316,14 +330,46 @@ impl PgAccounts {
         if self.recent_user_signups(&mut *tx, tenant).await? >= i64::from(cap) {
             return Err(PgError::Signup(SignupError::RateLimited));
         }
-        sqlx::query("insert into users (tenant_id, username, password_hash) values ($1, $2, $3)")
+        // The hour the user was made, not the second (decision 0172).
+        sqlx::query(
+            "insert into users (tenant_id, username, password_hash, created_at) \
+             values ($1, $2, $3, to_timestamp(floor(extract(epoch from now()) / 3600) * 3600))",
+        )
+        .bind(tenant.as_str())
+        .bind(&username)
+        .bind(&password_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(signup_error)?;
+        // The exact time, for the cap (decision 0172).
+        sqlx::query("insert into user_signups (tenant_id, at) values ($1, now())")
             .bind(tenant.as_str())
-            .bind(&username)
-            .bind(&password_hash)
             .execute(&mut *tx)
-            .await
-            .map_err(signup_error)?;
+            .await?;
         tx.commit().await?;
+        // Rows past the hour, of any tenant, go now, in the background: no
+        // sign-up waits on it, and one runs at a time. The count never reads
+        // them, so a failed prune changes nothing for the cap; the sweep
+        // prunes too. A failure is logged: exact times outliving the hour
+        // break decision 0172's promise.
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.pruning.swap(true, SeqCst) {
+            /// Clears the flag however the prune ends, a panic or a
+            /// runtime dropping it at shutdown included.
+            struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, SeqCst);
+                }
+            }
+            let (pool, done) = (self.pool.clone(), Done(self.pruning.clone()));
+            tokio::spawn(async move {
+                let _done = done;
+                if let Err(e) = prune_user_signups(&pool).await {
+                    eprintln!("tacenta-accounts: pruning sign-up times failed: {e}");
+                }
+            });
+        }
 
         Ok(User {
             tenant: tenant.clone(),
@@ -332,14 +378,17 @@ impl PgAccounts {
     }
 
     /// The users `tenant` created in the last hour (decision 0168), counted
-    /// by the database's clock.
+    /// by the database's clock. Users are kept to the hour (decision 0172),
+    /// so the count reads `user_signups`, which holds the exact time and the
+    /// tenant (no name) for an hour only: the same sliding hour the
+    /// in-memory store counts.
     async fn recent_user_signups<'e, E>(&self, db: E, tenant: &TenantId) -> Result<i64, PgError>
     where
         E: sqlx::PgExecutor<'e>,
     {
         Ok(sqlx::query_scalar(
-            "select count(*) from users \
-             where tenant_id = $1 and created_at > now() - interval '1 hour'",
+            "select count(*) from user_signups \
+             where tenant_id = $1 and at > now() - interval '1 hour'",
         )
         .bind(tenant.as_str())
         .fetch_one(db)
@@ -465,6 +514,73 @@ impl PgAccounts {
         Ok(())
     }
 
+    /// Check a user's password under the sign-in throttle and change
+    /// nothing, as
+    /// [`Accounts::check_password_at`](crate::Accounts::check_password_at)
+    /// does (increment 15).
+    pub async fn check_password(
+        &self,
+        tenant: &TenantId,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(), PgError> {
+        let now = crate::current_unix();
+        let limiter = || self.limiter.lock().expect("sign-in limiter poisoned");
+        let key = limiter()
+            .admit(tenant, identifier, now)
+            .map_err(PgError::Auth)?;
+        match self.verify_user(tenant, identifier, password).await {
+            Ok(_) => {
+                limiter().settle(&key, true, now);
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(e, PgError::Auth(_)) {
+                    limiter().settle(&key, false, now);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Set a user's password without the current one, as
+    /// [`Accounts::reset_password`](crate::Accounts::reset_password) does
+    /// (increment 15): the new one under the signup check (refused as
+    /// `Signup(WeakPassword)`), and every session the user holds ended, in
+    /// one transaction.
+    pub async fn reset_password(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+        new: &str,
+    ) -> Result<(), PgError> {
+        crate::validate_password(new).map_err(|_| PgError::Signup(SignupError::WeakPassword))?;
+        if !self.tenant_exists(tenant).await? {
+            return Err(PgError::Auth(AuthError::UnknownTenant));
+        }
+        let username = crate::normalize(username);
+        let password_hash = crate::hash_password(new);
+        let mut tx = self.pool.begin().await?;
+        let changed = sqlx::query(
+            "update users set password_hash = $3 where tenant_id = $1 and username = $2",
+        )
+        .bind(tenant.as_str())
+        .bind(&username)
+        .bind(&password_hash)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(PgError::Auth(AuthError::InvalidCredentials));
+        }
+        sqlx::query("delete from sessions where tenant_id = $1 and username = $2")
+            .bind(tenant.as_str())
+            .bind(&username)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Authenticate a user and, on success, issue a session token.
     pub async fn sign_in(
         &self,
@@ -523,11 +639,12 @@ impl PgAccounts {
             return Err(PgError::Auth(AuthError::InvalidCredentials));
         }
         // expires_at is set from the database clock plus the shared session TTL,
-        // so the durable store expires sessions exactly as the in-memory one
-        // does (decision record 0043).
+        // rounded up to the hour, so the durable store expires sessions as the
+        // in-memory one does (decision records 0043 and 0172).
         sqlx::query(
             "insert into sessions (token_hash, tenant_id, username, expires_at) \
-             values ($1, $2, $3, now() + make_interval(secs => $4))",
+             values ($1, $2, $3, to_timestamp(ceil(extract(epoch from \
+             now() + make_interval(secs => $4)) / 3600) * 3600))",
         )
         .bind(&token_hash[..])
         .bind(user.tenant.as_str())
@@ -587,10 +704,14 @@ impl PgAccounts {
     /// Memory hygiene — `validate_session` already refuses expired rows. Returns
     /// how many were removed.
     pub async fn sweep_expired_sessions(&self) -> Result<u64, PgError> {
+        // Both run whatever the other did; the prune's error is returned
+        // first, then the sessions'.
+        let pruned = prune_user_signups(&self.pool).await;
         let res = sqlx::query("delete from sessions where expires_at <= now()")
             .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected())
+            .await;
+        pruned?;
+        Ok(res?.rows_affected())
     }
 
     /// The directory handle for a `(tenant, username)`,

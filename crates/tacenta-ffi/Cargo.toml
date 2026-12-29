@@ -19,7 +19,7 @@ crate-type = ["cdylib", "staticlib", "lib"]
 [features]
 # What the cross-language harness drives beyond the app surface; never
 # enabled in a release build.
-harness = []
+harness = ["tacenta-client/test-signer"]
 
 [dependencies]
 tacenta-client = { workspace = true }
@@ -40,3 +40,11 @@ tacenta-discovery = { workspace = true }
 tacenta-gateway = { workspace = true }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "phone"
+required-features = ["harness"]
+
+[[test]]
+name = "binding"
+required-features = ["harness"]

@@ -92,6 +92,10 @@ fn friendly_reason(reason: &str) -> String {
         "invalid_credentials" => "wrong email or password".to_owned(),
         "rate_limited" => "too many attempts — wait a moment and try again".to_owned(),
         "server_error" => "the server had a problem. try again shortly".to_owned(),
+        "no_shared_accounts" => {
+            "this server's gateway can't manage API keys: it needs the server's PostgreSQL"
+                .to_owned()
+        }
         other => other.replace('_', " "),
     }
 }

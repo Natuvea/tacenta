@@ -3,18 +3,40 @@
  * open a socket when told to. Internal to the package; not exported.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { channel as diagnostics } from "node:diagnostics_channel";
+import type { Socket } from "node:net";
 import init, { Channel } from "../wasm/tacenta.js";
+
+/** How long a server may take to answer a close before its socket is dropped. */
+const CLOSE_LIMIT_MS = 2_000;
+
+/**
+ * The network connection under each WebSocket. Closing a WebSocket waits for
+ * the server's answer with no limit, and Node gives no call to drop it, so a
+ * server that went silent would keep a program running. Node does name the
+ * connection each request goes out on, in the context that made the request.
+ */
+const connection = new AsyncLocalStorage<{ tcp?: Socket }>();
+diagnostics("undici:client:sendHeaders").subscribe((message) => {
+  const ours = connection.getStore();
+  if (ours) ours.tcp = (message as { socket?: Socket }).socket;
+});
+
+/** What the Rust side writes to a socket through. */
+export interface OpenSocket {
+  send(bytes: Uint8Array): void;
+  close(): void;
+}
 
 /**
  * What the Rust side asks of JavaScript: open a socket at `url`, push what
  * it receives into `channel`, and hand back `send` and `close`. Bytes sent
- * before the socket opens are queued.
+ * before the socket opens are queued. While it is open it is in `opened`.
  */
-export function openSocket(
-  url: string,
-  channel: Channel,
-): { send(bytes: Uint8Array): void; close(): void } {
-  const ws = new WebSocket(url);
+export function openSocket(url: string, channel: Channel, opened = new Set<OpenSocket>()): OpenSocket {
+  const under: { tcp?: Socket } = {};
+  const ws = connection.run(under, () => new WebSocket(url));
   ws.binaryType = "arraybuffer";
   let open = false;
   const queue: Uint8Array[] = [];
@@ -28,17 +50,26 @@ export function openSocket(
   };
   // The close code reaches the SDK: the gateway's rate-limit refusal is a
   // close code, since a refused upgrade's HTTP status is not readable here.
-  ws.onclose = (event: CloseEvent) => channel.close(event.code);
+  ws.onclose = (event: CloseEvent) => {
+    opened.delete(socket);
+    channel.close(event.code);
+  };
   ws.onerror = () => channel.close(undefined);
-  return {
+  const socket: OpenSocket = {
     send(bytes: Uint8Array) {
       if (open) ws.send(bytes);
       else queue.push(bytes.slice());
     },
     close() {
       ws.close();
+      // Without `unref` this timer would itself keep the program running.
+      setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) under.tcp?.destroy();
+      }, CLOSE_LIMIT_MS).unref();
     },
   };
+  opened.add(socket);
+  return socket;
 }
 
 let initialised: Promise<void> | undefined;
@@ -57,7 +88,7 @@ export function ready(): Promise<void> {
 
 /**
  * The document's URL for `server`: HTTPS, or plain HTTP for a development
- * server on this machine (`localhost:4780`), as on every head.
+ * server on this machine (`localhost:4780`), as in every language.
  */
 export function documentUrl(server: string): string {
   const host = server.startsWith("[") ? server.slice(1, server.indexOf("]")) : server.split(":")[0];

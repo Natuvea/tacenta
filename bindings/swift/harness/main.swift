@@ -1,7 +1,8 @@
 // The Swift head's driver for the cross-language delivery harness
 // (harness/PROTOCOL.md): one JSON command per line on standard input, one
-// JSON reply per line on standard output, in order. `awaitingReceipt` needs
-// the xcframework built with the harness feature and the TACENTA_HARNESS flag:
+// JSON reply per line on standard output, in order. `awaitingReceipt` and the
+// phone ops need the xcframework built with the harness feature and the
+// TACENTA_HARNESS flag:
 //
 //   bash bindings/swift/build-xcframework.sh harness
 //   swift build --product harness-driver -Xswiftc -DTACENTA_HARNESS
@@ -129,14 +130,13 @@ final class FileStore: SecureStore, @unchecked Sendable {
     }
 }
 
-func show(_ a: Address) -> String { "\(a.user)/\(a.device)" }
-
-func parse(_ s: String) throws -> Address {
-    guard let slash = s.lastIndex(of: "/"), let device = UInt32(s[s.index(after: slash)...]) else {
-        throw bad("an address is user/device")
-    }
-    return Address(user: String(s[..<slash]), device: device)
+/// The text of a text message, for a scenario to compare.
+func textOf(_ content: Content) -> Any {
+    if case let .text(text) = content { return text }
+    return NSNull()
 }
+
+func show(_ a: Address) -> String { "\(a.user)/\(a.device)" }
 
 /// The call's result, or nil if `timeoutMs` passes first. The call is left
 /// running either way (a task group would wait for it).
@@ -163,6 +163,15 @@ var tenant: Tenant?
 var clients: [String: Client] = [:]
 var streams: [String: Messages] = [:]
 var pending: [String: Task<Incoming?, Error>] = [:]
+/// A phone's backup waiting for its words, and checks begun, per client id.
+var backups: [String: Backup] = [:]
+var checks: [String: PendingCheck] = [:]
+var calls: [String: CallCheck] = [:]
+/// A computer waiting for its phone, and a computer being added, per client id.
+var computers: [String: ComputerLink] = [:]
+var links: [String: PendingLink] = [:]
+var moves: [String: PhoneMove] = [:]
+var cards: [String: NewWords] = [:]
 
 func str(_ cmd: [String: Any], _ name: String) throws -> String {
     guard let v = cmd[name] as? String else { throw bad("missing field \(name)") }
@@ -183,8 +192,269 @@ func str(_ cmd: [String: Any], _ name: String) throws -> String {
 @MainActor func forget(_ id: String) async {
     pending.removeValue(forKey: id)
     streams.removeValue(forKey: id)
+    backups.removeValue(forKey: id)
+    checks = checks.filter { !$0.key.hasPrefix("\(id)\n") }
+    calls = calls.filter { !$0.key.hasPrefix("\(id)\n") }
+    computers.removeValue(forKey: id)
+    links.removeValue(forKey: id)
+    moves.removeValue(forKey: id)
+    cards.removeValue(forKey: id)
     if let c = clients.removeValue(forKey: id) { await c.shutdown() }
 }
+
+/// The optional `keep` of `signIn` and `signUpPhone`.
+func keepFrom(_ cmd: [String: Any]) throws -> KeepState? {
+    guard let k = cmd["keep"] as? [String: Any] else { return nil }
+    return KeepState(sink: fileStateSink(path: try str(k, "path")), store: try FileStore(path: try str(k, "store")))
+}
+
+@MainActor func adopt(_ id: String, _ c: Client) -> [String: Any] {
+    clients[id] = c
+    streams[id] = c.messages()
+    return ["address": show(c.address())]
+}
+
+#if TACENTA_HARNESS
+/// `newLinkCode`, `linkNumbers` and `finishLink` on a computer waiting for
+/// its phone.
+@MainActor func computerLinkOp(_ cmd: [String: Any], _ id: String) async throws -> [String: Any] {
+    guard let link = computers[id] else { throw malformed("signInComputer first") }
+    switch try str(cmd, "op") {
+    case "newLinkCode":
+        return ["code": try await link.newCode()]
+    case "linkNumbers":
+        return ["numbers": try await link.numbers() as Any? ?? NSNull()]
+    default:
+        guard let c = try await link.finish() else { return ["address": NSNull()] }
+        computers.removeValue(forKey: id)
+        return adopt(id, c)
+    }
+}
+
+/// The phone ops (decision 0162), over an account key held in memory, which
+/// only a harness build has.
+@MainActor func phone(_ cmd: [String: Any]) async throws -> [String: Any] {
+    let id = try str(cmd, "id")
+    switch try str(cmd, "op") {
+    case "signIn":
+        await forget(id)
+        return adopt(id, try await connected().signInWithoutPhone(
+            username: try str(cmd, "user"), password: try str(cmd, "password"), keep: try keepFrom(cmd)))
+    case "find":
+        let found = try await client(cmd).find(username: try str(cmd, "user"))
+        return ["person": found ?? NSNull()]
+    case "signUpPhone":
+        await forget(id)
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        return adopt(id, try await connected().signUp(
+            username: try str(cmd, "user"), password: try str(cmd, "password"),
+            keep: try keepFrom(cmd), accountKey: key))
+    case "resumePhone":
+        await forget(id)
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        return adopt(id, try await connected().resumeSignUp(
+            username: try str(cmd, "user"), password: try str(cmd, "password"),
+            keep: try keepFrom(cmd), accountKey: key))
+    case "backupState":
+        let state: String
+        switch try await client(cmd).devices().profile().backup {
+        case .due: state = "due"
+        case .ready: state = "ready"
+        case .backedUp: state = "backedUp"
+        }
+        return ["state": state]
+    case "backUp":
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        let backup = try await client(cmd).devices().backUp(accountKey: key)
+        backups[id] = backup
+        return ["words": backup.words()]
+    case "confirmBackup":
+        guard let backup = backups[id] else { throw malformed("no backup \(id)") }
+        guard let typed = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        try await backup.confirm(typed: typed)
+        backups.removeValue(forKey: id)
+        return [:]
+    case "changePassword":
+        try await client(cmd).changePassword(current: try str(cmd, "current"), new: try str(cmd, "new"))
+        return [:]
+    case "setPush":
+        if let platform = cmd["platform"] as? String {
+            let p: PushPlatform
+            switch platform {
+            case "apple": p = .apple
+            case "google": p = .google
+            default: throw malformed("platform is apple or google")
+            }
+            try await client(cmd).setPush(push: PushToken(platform: p, token: try str(cmd, "token")))
+        } else {
+            try await client(cmd).setPush(push: nil)
+        }
+        return [:]
+    case "changePasswordByPhone":
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        _ = try await client(cmd).devices().changePassword(
+            accountKey: key, with: .current(password: try str(cmd, "current")), new: try str(cmd, "new"))
+        return [:]
+    case "resetPassword":
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        guard let words = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        _ = try await client(cmd).devices().changePassword(accountKey: key, with: .words(words: words), new: try str(cmd, "new"))
+        return [:]
+    case "verifyCode":
+        let user = try str(cmd, "user")
+        let check = try await client(cmd).contacts().check(username: user)
+        checks["\(id)\n\(user)"] = check
+        return ["code": check.code()]
+    case "checked":
+        let all = try await client(cmd).contacts().list()
+        return ["checked": all.map { c -> [String: Any] in
+            let by: Any = c.by.map { $0 == .call ? "call" : "scan" } ?? NSNull()
+            let met: Any = c.met.map { $0 == .video ? "video" : "inPerson" } ?? NSNull()
+            return ["user": c.user, "by": by, "met": met, "on": c.on as Any? ?? NSNull(), "held": c.held]
+        }]
+    case "signInComputer":
+        await forget(id)
+        switch try await connected().signInComputer(
+            username: try str(cmd, "user"), password: try str(cmd, "password"), keep: try keepFrom(cmd))
+        {
+        case let .ready(c):
+            return adopt(id, c)
+        case let .link(link):
+            computers[id] = link
+            return ["code": link.code()]
+        }
+    case "moveToThisPhone":
+        await forget(id)
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        guard let typed = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        let m = try await connected().moveToThisPhone(
+            username: try str(cmd, "user"), words: typed, keep: try keepFrom(cmd), accountKey: key)
+        moves[id] = m
+        return ["code": m.code()]
+    case "moveToPhone":
+        links[id] = try await client(cmd).devices().moveTo(code: try str(cmd, "code"))
+        return [:]
+    case "movedAway":
+        return ["moved": try await client(cmd).devices().profile().moved]
+    case "newWords":
+        guard let old = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        let card = try await client(cmd).devices().newWords(old: old)
+        cards[id] = card
+        return ["words": card.words()]
+    case "confirmNewWords":
+        guard let card = cards[id] else { throw malformed("no new card \(id)") }
+        guard let typed = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        try await card.confirm(typed: typed, accountKey: key)
+        cards.removeValue(forKey: id)
+        return [:]
+    case "signInPhone":
+        await forget(id)
+        guard let keep = try keepFrom(cmd) else { throw malformed("signInPhone takes keep") }
+        return adopt(id, try await connected().signIn(username: try str(cmd, "user"), keep: keep))
+    case "recoverOnThisPhone":
+        await forget(id)
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        guard let typed = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
+        return adopt(id, try await connected().recoverOnThisPhone(
+            username: try str(cmd, "user"), words: typed, keep: try keepFrom(cmd), accountKey: key))
+    case "newLinkCode", "linkNumbers", "finishLink":
+        guard let m = moves[id] else { return try await computerLinkOp(cmd, id) }
+        switch try str(cmd, "op") {
+        case "newLinkCode":
+            return ["code": try await m.newCode()]
+        case "linkNumbers":
+            return ["numbers": try await m.numbers() as Any? ?? NSNull()]
+        default:
+            guard let c = try await m.finish() else { return ["address": NSNull()] }
+            moves.removeValue(forKey: id)
+            return adopt(id, c)
+        }
+    case "addComputer":
+        links[id] = try await client(cmd).devices().add(code: try str(cmd, "code"))
+        return [:]
+    case "computerState":
+        let state: Any
+        switch try await client(cmd).devices().profile().computerState {
+        case .some(.endingSoon): state = "endingSoon"
+        case .some(.signedOut): state = "signedOut"
+        case .some(.signedIn): state = "signedIn"
+        case .some(.removed): state = "removed"
+        case .some(.signedOutHere): state = "signedOutHere"
+        case .none: state = NSNull()
+        }
+        return ["state": state]
+    case "renewalDue":
+        return ["due": try await client(cmd).devices().profile().renewalDue]
+    case "keepSignedIn", "removeComputer":
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        if try str(cmd, "op") == "keepSignedIn" {
+            try await client(cmd).devices().keepSignedIn(accountKey: key)
+        } else {
+            try await client(cmd).devices().remove(accountKey: key)
+        }
+        return [:]
+    case "signOutComputer":
+        try await client(cmd).devices().signOut()
+        return [:]
+    case "advanceClock":
+        guard let minutes = cmd["minutes"] as? Int, minutes >= 0 else { throw malformed("minutes is a whole number") }
+        try await client(cmd).advanceClock(minutes: UInt64(minutes))
+        return [:]
+    case "linkedComputer":
+        let found = try await client(cmd).devices().profile().computer
+        return ["address": found.map(show) ?? NSNull()]
+    case "linkReady", "confirmLink":
+        guard let link = links[id] else { throw malformed("addComputer first") }
+        if try str(cmd, "op") == "linkReady" {
+            return ["ready": try await link.ready()]
+        }
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        switch try await link.confirm(typed: try str(cmd, "numbers"), accountKey: key) {
+        case .linked: return ["outcome": "linked"]
+        case .tryAgain: return ["outcome": "tryAgain"]
+        case .stopped: return ["outcome": "stopped"]
+        }
+    case "checkByCall":
+        let user = try str(cmd, "user")
+        calls["\(id)\n\(user)"] = try await client(cmd).contacts().checkByCall(username: user)
+        return [:]
+    case "callNumbers", "confirmCall":
+        guard let call = calls["\(id)\n\(try str(cmd, "user"))"] else { throw malformed("checkByCall first") }
+        if try str(cmd, "op") == "callNumbers" {
+            return ["numbers": try await call.numbers() as Any? ?? NSNull()]
+        }
+        switch try await call.confirm(typed: try str(cmd, "numbers")) {
+        case .checked: return ["outcome": "checked"]
+        case .tryAgain: return ["outcome": "tryAgain"]
+        case .noMatch: return ["outcome": "noMatch"]
+        }
+    case "alerts":
+        let alerts = try await client(cmd).alerts()
+        return ["alerts": alerts.map { ["id": $0.id, "kind": $0.kind, "user": $0.user] }]
+    case "publishNextList":
+        let key = try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar")))
+        try await client(cmd).publishNextList(accountKey: key)
+        return [:]
+    case "acknowledgeAlert":
+        try await client(cmd).acknowledgeAlert(id: try str(cmd, "alert"))
+        return [:]
+    default:
+        let key = "\(id)\n\(try str(cmd, "user"))"
+        guard let check = checks[key] else { throw malformed("verifyCode first") }
+        try await check.scan(text: try str(cmd, "code"))
+        let met: Met
+        switch try str(cmd, "met") {
+        case "inPerson": met = .inPerson
+        case "video": met = .video
+        default: throw malformed("met: inPerson or video")
+        }
+        try await check.confirm(met: met)
+        checks.removeValue(forKey: key)
+        return [:]
+    }
+}
+#endif
 
 @MainActor func run(_ cmd: [String: Any]) async throws -> [String: Any] {
     switch try str(cmd, "op") {
@@ -192,24 +462,27 @@ func str(_ cmd: [String: Any], _ name: String) throws -> String {
         tenant = try await Tenant.connect(apiKey: try str(cmd, "apiKey"), server: try str(cmd, "server"))
         return [:]
     case "signUp":
-        try await connected().signUp(username: try str(cmd, "user"), password: try str(cmd, "password"))
+        // No `id`: it makes the user and signs nothing in.
+        #if TACENTA_HARNESS
+        try await connected().signUpWithoutPhone(username: try str(cmd, "user"), password: try str(cmd, "password"))
         return [:]
-    case "signIn":
-        let id = try str(cmd, "id")
-        await forget(id)
-        var keep: KeepState?
-        if let k = cmd["keep"] as? [String: Any] {
-            keep = KeepState(sink: fileStateSink(path: try str(k, "path")), store: try FileStore(path: try str(k, "store")))
-        }
-        let c = try await connected().signIn(username: try str(cmd, "user"), password: try str(cmd, "password"), keep: keep)
-        clients[id] = c
-        streams[id] = c.messages()
-        return ["address": show(c.address())]
-    case "find":
-        let found = try await client(cmd).find(username: try str(cmd, "user"))
-        return ["address": found.map(show) ?? NSNull()]
+        #else
+        throw malformed("the accounts without a phone need a harness build (-Xswiftc -DTACENTA_HARNESS)")
+        #endif
+    case "signIn", "find", "signUpPhone", "resumePhone", "backupState", "backUp", "confirmBackup", "setPush", "changePassword",
+         "changePasswordByPhone", "resetPassword", "verifyCode", "check", "alerts", "acknowledgeAlert", "publishNextList",
+         "checkByCall", "callNumbers", "confirmCall", "checked", "signInComputer", "newLinkCode", "linkNumbers",
+         "finishLink", "addComputer", "linkedComputer", "linkReady", "confirmLink", "computerState", "advanceClock",
+         "renewalDue", "keepSignedIn", "removeComputer", "signOutComputer", "moveToThisPhone", "moveToPhone",
+         "movedAway", "signInPhone", "recoverOnThisPhone", "newWords", "confirmNewWords":
+        #if TACENTA_HARNESS
+        return try await phone(cmd)
+        #else
+        throw malformed("the phone ops and the accounts without a phone need a harness build (-Xswiftc -DTACENTA_HARNESS)")
+        #endif
     case "send":
-        let sent = try await client(cmd).send(to: try parse(try str(cmd, "to")), content: try contentIn(cmd))
+        // Passed on unchecked, so a refusal is the SDK's own.
+        let sent = try await client(cmd).send(to: try str(cmd, "to"), content: try contentIn(cmd))
         return ["sent": sent]
     case "next":
         let id = try str(cmd, "id")
@@ -226,14 +499,15 @@ func str(_ cmd: [String: Any], _ name: String) throws -> String {
         case nil:
             return ["item": NSNull()]
         case let .message(from, content, messageId):
-            var text: Any = NSNull()
-            if case let .text(t) = content { text = t }
-            return ["item": ["kind": "message", "from": show(from), "id": messageId,
-                             "content": contentOut(content), "text": text]]
+            return ["item": ["kind": "message", "from": from, "id": messageId,
+                             "content": contentOut(content), "text": textOf(content)]]
+        case let .sent(to, content, sentId):
+            return ["item": ["kind": "sent", "to": to, "id": sentId,
+                             "content": contentOut(content), "text": textOf(content)]]
         case let .unreadable(from):
-            return ["item": ["kind": "unreadable", "from": show(from)]]
+            return ["item": ["kind": "unreadable", "from": from]]
         case let .delivered(to, sentId):
-            return ["item": ["kind": "delivered", "to": show(to), "id": sentId]]
+            return ["item": ["kind": "delivered", "to": to, "id": sentId]]
         case .sessionsReset:
             return ["item": ["kind": "sessionsReset"]]
         }

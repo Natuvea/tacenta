@@ -101,8 +101,8 @@ pub struct ApiKeyInfo {
 /// A session token, issued on a successful sign-in. The holder presents it to
 /// authorise an account action (such as provisioning a device) without
 /// re-sending the password. The store keeps only its hash, so this plaintext
-/// is the only copy. A session expires a fixed time after sign-in
-/// (`SESSION_TTL_SECS`); after that the token authorises nothing and the holder
+/// is the only copy. A session expires at least `SESSION_TTL_SECS` after
+/// sign-in, rounded up to the hour (decision 0172); after that the token authorises nothing and the holder
 /// signs in again for a fresh one.
 #[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct SessionToken(String);
@@ -523,7 +523,7 @@ impl Accounts {
                     (
                         user.tenant.clone(),
                         user.username.clone(),
-                        now.saturating_add(SESSION_TTL_SECS),
+                        session_expiry(now),
                     ),
                 );
                 Ok((user, token))
@@ -579,6 +579,49 @@ impl Accounts {
             .expect("the user just authenticated");
         record.password_hash = hash_password(new);
         self.revoke_user_sessions(&user.tenant, &user.username);
+        Ok(())
+    }
+
+    /// Check a user's password under the sign-in throttle and change
+    /// nothing (increment 15): the account service answers a right password
+    /// for a user with a device list by sending it to the phone, and a wrong
+    /// one as sign-in does, so the answer tells a caller who lacks the
+    /// password nothing about the list.
+    pub fn check_password_at(
+        &mut self,
+        now: u64,
+        tenant: &TenantId,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(), AuthError> {
+        let key = self.limiter.admit(tenant, identifier, now)?;
+        let checked = self.authenticate_user(tenant, identifier, password);
+        self.limiter.settle(&key, checked.is_ok(), now);
+        checked.map(|_| ())
+    }
+
+    /// Set a user's password without the current one, for a phone whose
+    /// account key and recovery key both signed for it (decision 0162,
+    /// increment 15; the server checks those). `new` must pass the signup
+    /// check; every session the user holds ends. An unknown tenant or user
+    /// is `Auth`.
+    pub fn reset_password(
+        &mut self,
+        tenant: &TenantId,
+        username: &str,
+        new: &str,
+    ) -> Result<(), PasswordChangeError> {
+        validate_password(new).map_err(|_| PasswordChangeError::WeakPassword)?;
+        if !self.tenants.contains_key(tenant) {
+            return Err(PasswordChangeError::Auth(AuthError::UnknownTenant));
+        }
+        let username = normalize(username);
+        let record = self
+            .users
+            .get_mut(&(tenant.clone(), username.clone()))
+            .ok_or(PasswordChangeError::Auth(AuthError::InvalidCredentials))?;
+        record.password_hash = hash_password(new);
+        self.revoke_user_sessions(tenant, &username);
         Ok(())
     }
 
@@ -673,6 +716,19 @@ pub(crate) fn tenant_prefix(tenant: &TenantId) -> String {
 /// A leaked token is otherwise valid forever; this bounds the window. Refreshing
 /// or extending sessions is future work — a new sign-in issues a fresh token.
 const SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// The finest time the account records keep (decision 0172): a session's
+/// expiry and, in PostgreSQL, a user's creation are kept to the hour.
+pub(crate) const RECORD_HOUR_SECS: u64 = 60 * 60;
+
+/// When a session made at `now` expires: at least [`SESSION_TTL_SECS`] later,
+/// rounded up to the hour, so the stored expiry does not say to the second
+/// when the person signed in.
+pub(crate) fn session_expiry(now: u64) -> u64 {
+    now.saturating_add(SESSION_TTL_SECS)
+        .div_ceil(RECORD_HOUR_SECS)
+        .saturating_mul(RECORD_HOUR_SECS)
+}
 
 /// The current unix time in seconds, for the sign-in rate limiter and session
 /// expiry. Falls back to 0 only if the system clock is before the epoch, which

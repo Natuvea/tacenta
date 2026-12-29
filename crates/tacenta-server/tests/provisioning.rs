@@ -44,6 +44,7 @@ async fn a_signed_in_user_provisions_a_device_under_its_handle() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();
@@ -132,4 +133,91 @@ async fn a_signed_in_user_provisions_a_device_under_its_handle() {
         .await
         .unwrap();
     assert_eq!(rejected, ProvisionOutcome::Rejected);
+}
+
+/// Ask the server to assign `party` a number.
+async fn assign(
+    at: std::net::SocketAddr,
+    token: &str,
+    party: &DefaultProvider,
+    identity: Vec<u8>,
+    bundle: Vec<u8>,
+) -> ProvisionOutcome {
+    let mut prov = ProvisionConnection::connect(at).await.unwrap();
+    prov.provision(token, 0, identity, bundle, |c| sign(party, c))
+        .await
+        .unwrap()
+}
+
+/// Asking for a number again under an identity already bound gets that
+/// identity's own number back (decision 0162, G1): a request whose answer
+/// was lost, made again, binds no second device. Another identity gets a
+/// new number.
+#[tokio::test]
+async fn asking_again_under_the_same_identity_gets_the_same_number() {
+    let server = Server::bind(&Config {
+        bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        directory_port: 0,
+        relay_port: 0,
+        accounts_port: 0,
+        provisioning_port: 0,
+        database_url: None,
+        data_dir: None,
+        tls: None,
+        snapshot_interval: None,
+        relay_max_total_bytes: None,
+        registration_max_per_hour: None,
+        registration_policy: None,
+        close_tenant_lookup: true,
+        max_connections: None,
+        user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
+    })
+    .await
+    .unwrap();
+    let accounts_addr = server.accounts_addr().unwrap();
+    let provisioning_addr = server.provisioning_addr().unwrap();
+    tokio::spawn(server.serve());
+    let mut acc = AccountConnection::connect(accounts_addr).await.unwrap();
+    let AccountResponse::TenantCreated { api_key, .. } = acc
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap()
+    else {
+        panic!("expected a tenant");
+    };
+    acc.sign_up_user(&api_key, "alice", "hunter2!!")
+        .await
+        .unwrap();
+    let AccountResponse::SignedIn { token, .. } =
+        acc.sign_in(&api_key, "alice", "hunter2!!").await.unwrap()
+    else {
+        panic!("expected a session token");
+    };
+    let mut first =
+        DefaultProvider::generate("acme/alice", 0, &mut rand::rngs::OsRng.unwrap_err()).unwrap();
+    let (identity, bundle) = material(&mut first).await;
+    let once = assign(
+        provisioning_addr,
+        &token,
+        &first,
+        identity.clone(),
+        bundle.clone(),
+    )
+    .await;
+    let again = assign(provisioning_addr, &token, &first, identity, bundle).await;
+    let ProvisionOutcome::Assigned { device, .. } = once else {
+        panic!("{once:?}");
+    };
+    assert_eq!(again, once, "the same identity, the same number");
+
+    let mut other =
+        DefaultProvider::generate("acme/alice", 0, &mut rand::rngs::OsRng.unwrap_err()).unwrap();
+    let (identity, bundle) = material(&mut other).await;
+    let ProvisionOutcome::Assigned { device: next, .. } =
+        assign(provisioning_addr, &token, &other, identity, bundle).await
+    else {
+        panic!("a new identity gets a number");
+    };
+    assert!(next > device, "{next} after {device}");
 }

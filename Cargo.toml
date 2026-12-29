@@ -3,7 +3,7 @@ resolver = "2"
 # tooling/check-no-agpl.sh enforces that the product graph carries no AGPL or
 # GPL code.
 exclude = ["oracle"]
-members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay", "crates/tacenta-directory-core", "crates/tacenta-directory", "crates/tacenta-transport", "crates/tacenta-core", "crates/tacenta-accounts", "crates/tacenta-discovery", "crates/tacenta-client", "crates/tacenta-ffi", "crates/uniffi-bindgen", "crates/tacenta-server", "crates/tacenta-gateway", "crates/tacenta-cli", "crates/tacenta-echo", "crates/tacenta-demo", "crates/tacenta-wasm"]
+members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay", "crates/tacenta-directory-core", "crates/tacenta-directory", "crates/tacenta-transport", "crates/tacenta-core", "crates/tacenta-accounts", "crates/tacenta-discovery", "crates/tacenta-client", "crates/tacenta-ffi", "crates/uniffi-bindgen", "crates/tacenta-server", "crates/tacenta-gateway", "crates/tacenta-cli", "crates/tacenta-demo", "crates/tacenta-wasm", "crates/tacenta-devicelist"]
 
 [workspace.package]
 # The Rust crates are not published to crates.io: the SDK ships as the npm,
@@ -12,7 +12,7 @@ members = ["crates/tacenta-wire", "crates/tacenta-state", "crates/tacenta-relay"
 publish = false
 # The version the next release tag carries; tooling/check-versions.sh keeps
 # every package at it and refuses a tag that disagrees (decision 0090).
-version = "1.15.0"
+version = "2.0.0"
 edition = "2024"
 # The SDK is Apache-2.0, matching open-tacenta. Every crate inherits it via
 # license.workspace = true.
@@ -21,26 +21,26 @@ license = "Apache-2.0"
 # Single pin point for the protocol library. Bump the tag here and nowhere
 # else.
 [workspace.dependencies]
-tacenta-wire = { path = "crates/tacenta-wire", version = "1" }
-tacenta-state = { path = "crates/tacenta-state", version = "1" }
-tacenta-relay = { path = "crates/tacenta-relay", version = "1" }
-tacenta-directory-core = { path = "crates/tacenta-directory-core", version = "1" }
-tacenta-directory = { path = "crates/tacenta-directory", version = "1" }
-tacenta-transport = { path = "crates/tacenta-transport", version = "1" }
-tacenta-core = { path = "crates/tacenta-core", version = "1" }
-tacenta-accounts = { path = "crates/tacenta-accounts", version = "1" }
-tacenta-discovery = { path = "crates/tacenta-discovery", version = "1" }
-tacenta-client = { path = "crates/tacenta-client", version = "1" }
-tacenta-server = { path = "crates/tacenta-server", version = "1" }
-tacenta-gateway = { path = "crates/tacenta-gateway", version = "1" }
+tacenta-wire = { path = "crates/tacenta-wire", version = "2" }
+tacenta-state = { path = "crates/tacenta-state", version = "2" }
+tacenta-relay = { path = "crates/tacenta-relay", version = "2" }
+tacenta-directory-core = { path = "crates/tacenta-directory-core", version = "2" }
+tacenta-directory = { path = "crates/tacenta-directory", version = "2" }
+tacenta-transport = { path = "crates/tacenta-transport", version = "2" }
+tacenta-core = { path = "crates/tacenta-core", version = "2" }
+tacenta-accounts = { path = "crates/tacenta-accounts", version = "2" }
+tacenta-discovery = { path = "crates/tacenta-discovery", version = "2" }
+tacenta-client = { path = "crates/tacenta-client", version = "2" }
+tacenta-server = { path = "crates/tacenta-server", version = "2" }
+tacenta-gateway = { path = "crates/tacenta-gateway", version = "2" }
 # The open-tacenta protocol implementation, pinned by revision
 # above. Renamed because both crates are called `tacenta-core`.
-open-tacenta = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7", package = "tacenta-core" }
+open-tacenta = { git = "https://github.com/Natuvea/tacenta-core", rev = "2e8a1c0fe14ab879c09f1192be35cf4a333c341b", package = "tacenta-core" }
 # Two of open-tacenta's own crates, at the same revision, used directly by the
 # client to encrypt the unconfirmed messages a sealed state carries (decision
 # 0153): its verified AES-256-CBC + HMAC-SHA256 and its HKDF.
-tacenta-boundary = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7" }
-tacenta-kdf = { git = "https://github.com/Natuvea/tacenta-core", rev = "f9225cd8efd0dc19053e139c9ad88d6a4426eed7" }
+tacenta-boundary = { git = "https://github.com/Natuvea/tacenta-core", rev = "2e8a1c0fe14ab879c09f1192be35cf4a333c341b" }
+tacenta-kdf = { git = "https://github.com/Natuvea/tacenta-core", rev = "2e8a1c0fe14ab879c09f1192be35cf4a333c341b" }
 # The `rand_core` generation open-tacenta's curve dependencies still require.
 # See `crypto::open::RngBridge` for why both are present.
 rand_core_06 = { package = "rand_core", version = "0.6" }
@@ -55,6 +55,11 @@ rand_core_06 = { package = "rand_core", version = "0.6" }
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Without optimisation, one call into the ML-KEM code takes up to 600 KB of
+# stack on Intel, and Windows gives a program's first thread 1 MB.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 1
 
 # open-tacenta sets overflow checks on its own release profile,
 # but a dependency takes the root workspace's profile, so the setting is

@@ -31,7 +31,7 @@ fn ensure_provider() {
 /// [`serve_directory_tls`](crate::serve_directory_tls).
 #[derive(Clone)]
 pub struct ServerTls {
-    pub(crate) acceptor: TlsAcceptor,
+    acceptor: TlsAcceptor,
 }
 
 impl ServerTls {
@@ -54,6 +54,21 @@ impl ServerTls {
         })?;
         ServerTls::build(certs, key)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// The TLS handshake on an accepted connection, or `None` if it fails or is
+    /// not done `within` the bound. The connection holds one of the listener's
+    /// slots from the moment it is accepted, so a client that never speaks TLS
+    /// must not be able to keep it.
+    pub(crate) async fn accept(
+        &self,
+        tcp: tokio::net::TcpStream,
+        within: std::time::Duration,
+    ) -> Option<tokio_rustls::server::TlsStream<tokio::net::TcpStream>> {
+        tokio::time::timeout(within, self.acceptor.accept(tcp))
+            .await
+            .ok()?
+            .ok()
     }
 
     fn build(

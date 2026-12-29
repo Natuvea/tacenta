@@ -34,7 +34,7 @@ expect_fail() {
   out="$(cd "$repo" && bash "$checker" "$@" 2>&1)"
   rc=$?
   set -e
-  if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -qF -- "$needle"; then
+  if [ "$rc" -eq 0 ] || ! grep -qF -- "$needle" <<<"$out"; then
     echo "WRONG  $name: expected refusal containing '$needle'" >&2
     printf '%s\n' "$out" >&2
     return 1

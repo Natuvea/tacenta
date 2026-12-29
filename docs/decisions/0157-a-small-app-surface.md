@@ -41,13 +41,23 @@ every app.
      this device's sessions (`sessionsReset`, point 4). Since 0166, `send`
      returns the message's id, and the stream also gives a notice when a
      sent message reaches the recipient's device (`delivered`).
+     Since 26 December (decision 0162) people are named, not devices:
+     `send` takes `bob` or `acme/bob`, `from` and `to` are `acme/bob`, and a
+     device's address and the person's own name are refused. The stream has
+     one more item, `sent`: what this person wrote on their other device. In
+     short: `message`, someone wrote to you; `sent`, you wrote it on your
+     other device; `delivered`, it arrived.
    Everything else is internal: hidden from the Rust documentation, absent
    from the bindings, or (`awaitingReceipt`) built only with the `harness`
    feature, which no release enables.
 2. **The store is never defaulted.** Rust cannot reach the Keychain or the
    Keystore, so a default store would differ per platform, a weaker variant
    on some. The app names one: `KeychainSecureStore` on Apple platforms,
-   `KeystoreSecureStore` on Android, `osKeychainStore` on Node.
+   `KeystoreSecureStore` on Android; on a person's Linux or Windows
+   computer, `TpmStore` / `tpmStore`, and on a Mac `TouchIdStore` (decision
+   0162, increment 8). The plain keychain store (`OsKeychainStore`,
+   `osKeychainStore`) is removed (21 Dec): it was only usable for a
+   computer, where 0162 offers no weaker store.
 3. **Sign-in with `keep`.** The sink is read first.
    - If it holds a state, the client resumes from it, sealed under the
      store.
@@ -62,8 +72,10 @@ every app.
    state put back is caught by the store's counter or by the directory
    (0078). The client keeps the identity, drops the sessions, and saves at
    once. The stream then gives `sessionsReset` before anything else, and
-   what the client can no longer read arrives as the unreadable notice. The
-   reset is always surfaced and never only logged. (Amended by 0163: this
+   what the client can no longer read arrives as the unreadable notice.
+   (Since 26 December that notice, from the person's own account, means that
+   something they sent from their other device may be missing here.) The reset
+   is always surfaced and never only logged. (Amended by 0163: this
    record first said the directory's verdict alone discarded the sessions,
    so a server could cause a reset. The directory must now show a record
    this device signed, which the server cannot forge.) A directory that refuses

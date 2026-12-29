@@ -43,11 +43,13 @@ for t in "${targets[@]}"; do
 done
 
 echo "==> Building the static library for each target"
+. tooling/plain-paths.sh
 # Match Package.swift's minimum platforms so the linker does not warn that
 # the objects target a newer OS than the package.
 export MACOSX_DEPLOYMENT_TARGET=12.0
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 for t in "${targets[@]}"; do
+  rm -f "target/$t/release/$lib" # never an old one, if this writes no new one
   cargo build --quiet --release ${features[@]+"${features[@]}"} -p "$crate" --target "$t"
 done
 
@@ -71,6 +73,15 @@ xcodebuild -create-xcframework \
   -library "target/aarch64-apple-ios/release/$lib" -headers "$staging/Headers" \
   -library "target/aarch64-apple-ios-sim/release/$lib" -headers "$staging/Headers" \
   -output "$out/TacentaFFI.xcframework"
+# xcodebuild lists the three slices in a different order each time.
+python3 - "$out/TacentaFFI.xcframework/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+info["AvailableLibraries"].sort(key=lambda slice: slice["LibraryIdentifier"])
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(info, f)
+PY
 
 # The generated Swift wrapper ships alongside the binary framework; the
 # Swift Package compiles it as a source target that links the framework.
@@ -90,6 +101,8 @@ cp bindings/swift/Sources/Tacenta/*.swift "$out/Sources/Tacenta/"
 # it is gone, for the same linked app. Nothing downstream reads it (Apple
 # retired bitcode with Xcode 14), so each slice is unpacked, the sections
 # removed, and the archive rebuilt, then the debug and local symbols go too.
+# No build times inside the archives either, for the same reason.
+export ZERO_AR_DATE=1
 echo "==> Removing bitcode and stripping the slices"
 for slice in "$PWD/$out"/TacentaFFI.xcframework/*/"$lib"; do
   work=$(mktemp -d)
@@ -98,6 +111,7 @@ for slice in "$PWD/$out"/TacentaFFI.xcframework/*/"$lib"; do
    done && xcrun libtool -static -no_warning_for_no_symbols -o "$slice" ./*.o)
   rm -rf "$work"
   strip -S -x "$slice"
+  refuse_home_paths "$slice"
 done
 rm -f "$out/TacentaFFI.xcframework.zip"
 # Notices travel INSIDE the packaged artifact (MPL-2.0 requires the notice and a
@@ -107,7 +121,10 @@ rm -f "$out/TacentaFFI.xcframework.zip"
 root="$(git rev-parse --show-toplevel)"
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES" "$root/tooling/notices/MPL-SOURCE-OFFER.txt" \
   "$out/TacentaFFI.xcframework/"
-(cd "$out" && ditto -c -k --keepParent TacentaFFI.xcframework TacentaFFI.xcframework.zip)
+# The same files give the same zip, so the same checksum: a fixed order, a
+# fixed date and no account ids, where `ditto` writes the times of this build.
+find "$out/TacentaFFI.xcframework" -exec env TZ=UTC touch -t 198001010000 {} +
+(cd "$out" && find TacentaFFI.xcframework | LC_ALL=C sort | TZ=UTC zip -q -X -@ TacentaFFI.xcframework.zip)
 (cd "$out" && swift package compute-checksum TacentaFFI.xcframework.zip > TacentaFFI.xcframework.zip.checksum)
 (cd "$out" && shasum -a 256 TacentaFFI.xcframework.zip | tee SHA256SUMS)
 # Also leave copies beside the zip for convenience.

@@ -13,8 +13,8 @@ use std::time::Duration;
 use tacenta_accounts::{AccountResponse, AccountStore, Accounts};
 use tacenta_discovery::{ServiceDocument, Tls};
 use tacenta_ffi::{
-    Address, Client, ClientError, Content, Incoming, KeepState, SecureStore, Tenant,
-    file_state_sink,
+    Client, ClientError, Content, Incoming, KeepState, SecureStore, Tenant, file_state_sink,
+    touch_id_store,
 };
 use tacenta_server::{Config as ServerConfig, Server};
 use tacenta_transport::AccountConnection;
@@ -38,6 +38,7 @@ async fn stack() -> (String, String) {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();
@@ -79,7 +80,7 @@ async fn tenant() -> Arc<Tenant> {
     let tenant = Tenant::connect(api_key, server).await.unwrap();
     for user in ["alice", "bob"] {
         tenant
-            .sign_up(user.into(), "correct horse battery".into())
+            .sign_up_without_phone(user.into(), "correct horse battery".into())
             .await
             .unwrap();
     }
@@ -88,7 +89,7 @@ async fn tenant() -> Arc<Tenant> {
 
 async fn sign_in(tenant: &Tenant, user: &str, keep: Option<Arc<KeepState>>) -> Arc<Client> {
     tenant
-        .sign_in(user.into(), "correct horse battery".into(), keep)
+        .sign_in_without_phone(user.into(), "correct horse battery".into(), keep)
         .await
         .unwrap()
 }
@@ -102,7 +103,7 @@ fn text(text: &str) -> Content {
 /// A message as the test reads it.
 #[derive(Debug)]
 struct Got {
-    from: Address,
+    from: String,
     body: Vec<u8>,
     id: String,
 }
@@ -192,14 +193,17 @@ async fn every_kind_of_content_crosses_and_a_bad_one_is_refused() {
         Content::Unsupported,
     ];
     for content in bad {
-        let refused = alice.send(bob.address(), content.clone()).await.err();
+        let refused = alice.send(bob.address().user, content.clone()).await.err();
         assert!(
             matches!(refused, Some(ClientError::InvalidArgument { .. })),
             "{content:?}: {refused:?}"
         );
     }
     for content in &all {
-        alice.send(bob.address(), content.clone()).await.unwrap();
+        alice
+            .send(bob.address().user, content.clone())
+            .await
+            .unwrap();
     }
     let stream = bob.clone().messages();
     for want in all {
@@ -223,7 +227,7 @@ async fn the_binding_signs_in_finds_sends_and_receives() {
     assert_eq!(alice.address().user, "acme/alice");
 
     let refused = tenant
-        .sign_in("alice".into(), "wrong".into(), None)
+        .sign_in_without_phone("alice".into(), "wrong".into(), None)
         .await
         .err()
         .expect("a wrong password is refused");
@@ -233,14 +237,39 @@ async fn the_binding_signs_in_finds_sends_and_receives() {
     );
 
     let to_bob = alice.find("bob".into()).await.unwrap().expect("bob");
-    assert_eq!(to_bob, bob.address());
+    assert_eq!(to_bob, bob.address().user);
     assert_eq!(alice.find("nobody".into()).await.unwrap(), None);
 
     alice.send(to_bob, text("hello")).await.unwrap();
     let got = next_message(&bob).await;
-    assert_eq!((got.from, got.body), (alice.address(), b"hello".to_vec()));
-    bob.send(alice.address(), text("back")).await.unwrap();
+    assert_eq!(
+        (got.from.clone(), got.body),
+        (alice.address().user, b"hello".to_vec())
+    );
+    bob.send(got.from, text("back")).await.unwrap();
     assert_eq!(body(&alice).await, b"back");
+    // A person, never one of their devices.
+    let device = format!("{}/1", bob.address().user);
+    let refused = alice.send(device, text("no")).await.err();
+    assert!(
+        matches!(refused, Some(ClientError::InvalidArgument { .. })),
+        "{refused:?}"
+    );
+}
+
+/// What a person wrote on their other device reaches Swift and Kotlin as
+/// sent by them, never as a message to them.
+#[test]
+fn a_message_sent_elsewhere_is_told_apart_from_one_received() {
+    let item = Incoming::from(tacenta_client::Incoming::Sent {
+        to: "acme/bob".into(),
+        content: "hi".into(),
+        id: "1f".into(),
+    });
+    let Incoming::Sent { to, content, id } = item else {
+        panic!("expected a sent item, got {item:?}");
+    };
+    assert_eq!((&*to, content, &*id), ("acme/bob", text("hi"), "1f"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -259,13 +288,13 @@ async fn kept_state_resumes_through_a_foreign_store() {
     };
     let alice = sign_in(&tenant, "alice", keep()).await;
     let bob = sign_in(&tenant, "bob", None).await;
-    alice.send(bob.address(), text("one")).await.unwrap();
+    alice.send(bob.address().user, text("one")).await.unwrap();
     assert_eq!(body(&bob).await, b"one");
     alice.shutdown().await;
     drop(alice);
 
     let alice = sign_in(&tenant, "alice", keep()).await;
-    bob.send(alice.address(), text("two")).await.unwrap();
+    bob.send(alice.address().user, text("two")).await.unwrap();
     assert_eq!(body(&alice).await, b"two", "the session did not resume");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -310,7 +339,7 @@ async fn a_stopped_or_released_client_takes_nothing_more() {
                 .unwrap()
                 .unwrap();
             assert!(ended.is_none(), "{how}: took {ended:?}");
-            assert!(bob.send(alice.address(), text("x")).await.is_err());
+            assert!(bob.send(alice.address().user, text("x")).await.is_err());
         } else {
             // The app drops its client and its loop: the task waiting in
             // `next` must not outlive them.
@@ -321,11 +350,10 @@ async fn a_stopped_or_released_client_takes_nothing_more() {
         // Nothing of the stopped client may write the state any more: it
         // would overwrite what the next sign-in saves.
         let before = std::fs::read(&path).unwrap();
-        let to = tacenta_ffi::Address {
-            user: "acme/bob".into(),
-            device: 1,
-        };
-        alice.send(to, text(&format!("after {how}"))).await.unwrap();
+        alice
+            .send("bob".into(), text(&format!("after {how}")))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(
             std::fs::read(&path).unwrap() == before,
@@ -338,6 +366,29 @@ async fn a_stopped_or_released_client_takes_nothing_more() {
         bob.shutdown().await;
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A paused client takes nothing, and the receive that was waiting goes on
+/// once it is resumed: the app neither ends its loop nor signs in again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_client_takes_nothing_until_it_is_resumed() {
+    let tenant = tenant().await;
+    let alice = sign_in(&tenant, "alice", None).await;
+    let bob = sign_in(&tenant, "bob", None).await;
+    let messages = bob.clone().messages();
+    let mut waiting = tokio::spawn(async move { messages.next().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    bob.pause().await;
+    alice.send(bob.address().user, text("later")).await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(1500), &mut waiting).await;
+    assert!(early.is_err(), "took {early:?}");
+    bob.resume().await;
+    let got = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("nothing arrived in time")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(got, Some(Incoming::Message { .. })), "{got:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -358,7 +409,7 @@ async fn a_waiting_receive_wakes_when_a_message_arrives() {
     let waiting = tokio::spawn(async move { messages.next().await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let sent = std::time::Instant::now();
-    alice.send(bob.address(), text("wake")).await.unwrap();
+    alice.send(bob.address().user, text("wake")).await.unwrap();
     let item = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .expect("the waiting receive was not woken")
@@ -385,9 +436,9 @@ async fn stream_after_a_cancelled_wait(replace: bool) {
     if replace {
         stream = b.clone().messages();
     }
-    a.send(b.address(), text("first")).await.unwrap();
+    a.send(b.address().user, text("first")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    a.send(b.address(), text("second")).await.unwrap();
+    a.send(b.address().user, text("second")).await.unwrap();
     for expected in ["first", "second"] {
         let got = tokio::time::timeout(Duration::from_secs(5), stream.next())
             .await
@@ -429,13 +480,42 @@ async fn two_streams_waiting_at_once_share_the_messages_without_copies() {
     let first = tokio::spawn(take(one.clone()));
     let second = tokio::spawn(take(two.clone()));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    a.send(b.address(), text("first")).await.unwrap();
+    a.send(b.address().user, text("first")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    a.send(b.address(), text("second")).await.unwrap();
+    a.send(b.address().user, text("second")).await.unwrap();
     let mut got: Vec<_> = [first.await.unwrap(), second.await.unwrap()]
         .into_iter()
         .map(|c| c.expect("each stream gets one message"))
         .collect();
     got.sort_by_key(|c| format!("{c:?}"));
     assert_eq!(got, vec![text("first"), text("second")]);
+}
+
+/// The Mac computer's store as a binding hands it over. Elsewhere it is
+/// refused at once as `DeviceNotSecureEnough`. On a Mac nothing touches the Secure
+/// Enclave until the key is asked for, so a damaged key file is refused as
+/// `State` before any finger is asked for, and the file is left alone.
+#[test]
+fn the_touch_id_store_is_refused_off_a_mac_and_keeps_a_damaged_file() {
+    let dir = std::env::temp_dir().join(format!("tacenta-ffi-touch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let service = format!("com.example.tacenta-ffi-touch.{}", std::process::id());
+    let made = touch_id_store(dir.to_string_lossy().into_owned(), service);
+    if !cfg!(target_os = "macos") {
+        assert!(
+            matches!(&made, Err(ClientError::DeviceNotSecureEnough { reason }) if reason == "unsupportedSystem"),
+            "{:?}",
+            made.err()
+        );
+        return;
+    }
+    let store = made.expect("a Mac makes the store without asking for a finger");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("se-key.v1"), b"\x00").unwrap();
+    assert!(
+        matches!(store.wrap_key(), Err(ClientError::State { .. })),
+        "a damaged key file is refused as State"
+    );
+    assert_eq!(std::fs::read(dir.join("se-key.v1")).unwrap(), b"\x00");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

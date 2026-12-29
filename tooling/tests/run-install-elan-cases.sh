@@ -123,7 +123,7 @@ grep -qxF "$work/home-pinned/.elan/bin" "$work/home-pinned/github-path" || fail 
 refusals=0
 refused() { # NAME NEEDLE
   [ "$rc" -ne 0 ] || fail "$1: was accepted"
-  printf '%s' "$out" | grep -qF -- "$2" || fail "$1: refused, but not for '$2'"
+  grep -qF -- "$2" <<<"$out" || fail "$1: refused, but not for '$2'"
   [ ! -e "$work/home-$1/elan-init-ran" ] || fail "$1: the archive's installer ran"
   [ ! -e "$work/home-$1/.elan" ] || fail "$1: something was installed"
   refusals=$((refusals + 1))
@@ -150,7 +150,7 @@ chmod +x "$work/home-installed/.elan/bin/elan"
 run installed "$work/good.tar.gz" ELAN_VERSION=$tag ELAN_SHA256="$good"
 [ "$rc" -eq 0 ] || fail "installed: refused"
 [ ! -e "$work/home-installed/curl-log" ] || fail "installed: downloaded although elan $tag was installed"
-printf '%s' "$out" | grep -qF 'already installed' || fail "installed: did not say so"
+grep -qF 'already installed' <<<"$out" || fail "installed: did not say so"
 
 # An older elan is replaced by the pinned one.
 mkdir -p "$work/home-older/.elan/bin"

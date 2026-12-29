@@ -28,10 +28,16 @@ native language:
 - **Swift and Kotlin**: native bindings over the same Rust client via UniFFI.
   See [crates/tacenta-ffi/README.md](crates/tacenta-ffi/README.md).
 - **Rust**: the client crate directly (`tacenta-client`): `Tenant::connect`,
-  `sign_up` and `sign_in`, then `find`, `send`, `messages`, `change_password`
-  and `shutdown`, the same calls as every head. `crates/tacenta-client/examples/chat.rs` is a chat
-  that keeps its device between runs (`cargo run -p tacenta-client --example
-  chat -- bob alice`).
+  `sign_up`, `sign_in` and `sign_in_computer`, then `send`, `messages` and
+  `shutdown`, the same calls as every head.
+  `crates/tacenta-client/examples/chat.rs` is a chat on a computer your phone
+  adds, which keeps its device between runs under the computer's security chip
+  (`cargo run -p tacenta-client --example chat -- alice bob "hello"`). See
+  [crates/tacenta-client/README.md](crates/tacenta-client/README.md).
+
+**You need a phone account first.** Every account lives on a phone, in your own
+organisation. To get one, build the example app with your own API key and make
+the account there: [apps/README.md](apps/README.md) has the steps.
 
 Every head is tested against one surface manifest, so the heads stay at parity;
 [sdk/SURFACE.md](sdk/SURFACE.md) is the rendered grid. It is not yet packaged
@@ -104,13 +110,13 @@ crates/      Rust workspace
   tacenta-gateway/ HTTP control plane: tenant signup, API keys, the service
                    document
   tacenta-cli/    The `tacenta` command: try, chat, contexts, keys
-  tacenta-echo/   Echo-bot reference agent: keeps its identity, echoes mail
   tacenta-demo/   Runnable end-to-end demonstration
   tacenta-wasm/   The client compiled to WebAssembly, for the TypeScript head
+apps/          The Tacenta iPhone and Android apps, and a server for trying them
 sdk/typescript/ @tacenta/sdk: the TypeScript head on the client (Node only)
 sdk/surface.json The SDK surface manifest every head is tested against; SURFACE.md
                  is its rendered parity grid
-tooling/     Repo gates, starting with the brand hygiene guard
+tooling/     Repository checks, and the scripts that build and package
 docs/        Decision records, claims ledger, Aeneas findings, backlog
 assets/      Brand assets
 ```
@@ -135,7 +141,7 @@ cargo run -p tacenta-server
 
 Binds four services over one shared store and serves until interrupted,
 printing each address: the **directory** (public keys), the **relay**
-(message routing), the **account** service (tenant/user signup and sign-in),
+(message routing), the **account** service (user signup and sign-in),
 and **provisioning** (a signed-in user binds its device into the directory
 under its handle). Configuration comes from the environment, all optional:
 
@@ -146,7 +152,8 @@ under its handle). Configuration comes from the environment, all optional:
 - `TACENTA_PROVISIONING_PORT`: provisioning service port (default `4723`)
 - `TACENTA_DATABASE_URL`: keep accounts in this PostgreSQL (the server must
   be built with the `postgres` feature, as the deploy image is; default:
-  none, accounts are kept with the rest of the state)
+  none, accounts are kept with the rest of the state). Accounts kept without
+  it are not moved into it: a new database starts with no tenants or users
 - `TACENTA_DATA_DIR`: persist state here across restarts (default: none,
   state is in memory only; see below). The server
   creates a missing directory `0700` and writes its files `0600`; keep an
@@ -154,8 +161,21 @@ under its handle). Configuration comes from the environment, all optional:
   not change one.
 - `TACENTA_SNAPSHOT_SECS`: also snapshot on this interval, not only on
   shutdown, bounding crash loss to one interval (needs `TACENTA_DATA_DIR`)
+- `TACENTA_TENANT_SIGNUP`: `open` lets the account service create tenants, for
+  local development only (default: refused; tenants are created through the
+  gateway, `POST /v1/tenants`. That needs PostgreSQL: both built with the
+  `postgres` feature, and the gateway's `DATABASE_URL` naming the same database
+  as `TACENTA_DATABASE_URL`. A gateway with no `DATABASE_URL` answers `503`)
 - `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY`: PEM certificate and PKCS#8 key;
   set both to serve TLS on every port (default: none, plaintext TCP)
+- Wake push for phones (decision 0162). Apple: `TACENTA_APNS_KEY` (the `.p8` key file),
+  `TACENTA_APNS_KEY_ID`, `TACENTA_APNS_TEAM_ID`, `TACENTA_APNS_TOPIC` (the
+  app's bundle id), and `TACENTA_APNS_SANDBOX=1` for development builds.
+  Google: `TACENTA_FCM_SERVICE_ACCOUNT` (the service account's JSON key
+  file). Default: none, and phones' push tokens are refused. A service that
+  is set but does not load stops startup. `TACENTA_PUSH_LOG` records each
+  wake to a file in place of sending it, for the cross-language harness;
+  never with users.
 
 The account and provisioning services carry plaintext passwords and tokens,
 so serve them over TLS in any real deployment.
@@ -172,32 +192,14 @@ What survives a restart, with `TACENTA_DATA_DIR` set:
   `TACENTA_DATABASE_URL` is set, which is durable on its own. Without it
   they are snapshotted beside the directory, but not journaled, so a crash
   loses account changes since the last snapshot.
+- **Phones' push tokens:** snapshotted, not journaled. A crash loses tokens
+  given since the last snapshot; a phone gives its token again each time it
+  connects.
 
-Production runs PostgreSQL for accounts and a data directory for the rest;
-backing up both, and restoring them together, is in `deploy/README.md`.
+Production runs PostgreSQL for accounts and a data directory for the rest.
+Back up both together, and restore them together.
 TLS encrypts the transport and authenticates the server; message content is
 end-to-end encrypted underneath regardless, so TLS is defence in depth.
-
-## Running the echo bot
-
-```bash
-TACENTA_ECHO_IDENTITY=echo.key cargo run -p tacenta-echo
-```
-
-Connects to a running server as an ordinary client and echoes every message
-back to its sender: a live end-to-end check anyone with a client can run,
-and the reference agent identity. With `TACENTA_ECHO_IDENTITY` set it saves
-its identity to that file (created owner-only) on first run and reuses it
-after, so it keeps the same address and bound key across restarts (a peer who
-verified it stays verified). Configuration comes from the environment, all
-optional:
-
-- `TACENTA_DIRECTORY` / `TACENTA_RELAY`: server addresses (defaults
-  `127.0.0.1:4720` / `127.0.0.1:4721`)
-- `TACENTA_ECHO_USER` / `TACENTA_ECHO_DEVICE`: the bot's identity (defaults
-  `+echo` / `1`)
-- `TACENTA_ECHO_IDENTITY`: file to persist the identity secret in (default:
-  none, a fresh identity each run)
 
 ## Building
 

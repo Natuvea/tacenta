@@ -65,3 +65,7 @@ still validates). Tested mechanism, not a proof; recorded in `claims.md` under
   (in-memory `retain`, Postgres `DELETE ... WHERE expires_at <= now()`), run from
   the server's snapshot tick. Remaining: sweep when no snapshot interval is set
   (today it rides that tick).
+
+Amended by decision 0172 (18 Dec 2026): the expiry is `now + SESSION_TTL_SECS`
+rounded up to the hour, so a session lasts 24 to 25 hours and its stored
+expiry says the hour of sign-in, not the second.

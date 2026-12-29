@@ -3,6 +3,7 @@ import Tacenta.Accounts
 import Tacenta.RelayAuth
 import Tacenta.Ratchet
 import Tacenta.Stream
+import Tacenta.MultiDeviceProperties
 
 /-!
 # Axiom audit — machine-enforced
@@ -177,3 +178,38 @@ section below added, on 2026-08-04.
 
 /-- info: 'Tacenta.Wire.Kind.toByte_ofByte?' depends on axioms: [propext] -/
 #guard_msgs in #print axioms Tacenta.Wire.Kind.toByte_ofByte?
+
+-- Multi-device device-list model (design model, decision record 0162,
+-- proposed): one headline theorem per property P1-P10. Like the wire proofs
+-- these use `Quot.sound` as well as `propext`, both among Lean's standard
+-- axioms; see the header for why that is not a finding.
+
+/-- info: 'Tacenta.MultiDeviceProperties.p1_trace' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p1_trace
+
+/-- info: 'Tacenta.MultiDeviceProperties.p2_replay' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p2_replay
+
+/-- info: 'Tacenta.MultiDeviceProperties.p3_trace' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p3_trace
+
+/-- info: 'Tacenta.MultiDeviceProperties.p4_trace' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p4_trace
+
+/-- info: 'Tacenta.MultiDeviceProperties.p5_handover_needs_both' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p5_handover_needs_both
+
+/-- info: 'Tacenta.MultiDeviceProperties.p6_records_from_phone' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p6_records_from_phone
+
+/-- info: 'Tacenta.MultiDeviceProperties.p7_cannot_check' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p7_cannot_check
+
+/-- info: 'Tacenta.MultiDeviceProperties.p8_authorised' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p8_authorised
+
+/-- info: 'Tacenta.MultiDeviceProperties.p9_trace' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p9_trace
+
+/-- info: 'Tacenta.MultiDeviceProperties.p10_hold' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms Tacenta.MultiDeviceProperties.p10_hold

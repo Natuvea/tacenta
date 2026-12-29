@@ -14,8 +14,18 @@
 //!   state is in memory only)
 //! - `TACENTA_SNAPSHOT_SECS` — also snapshot on this interval, not only on
 //!   shutdown (needs `TACENTA_DATA_DIR`; default: shutdown-only)
+//! - `TACENTA_TENANT_SIGNUP` — `open` lets the account service create tenants,
+//!   for local development only (default: refused, decision 0175)
 //! - `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY` — PEM certificate and PKCS#8 key;
 //!   set both to serve TLS (default: none, plaintext TCP)
+//! - Wake push for phones (decision 0162, increment 16; default: none, and
+//!   phones' push tokens are refused). Apple: `TACENTA_APNS_KEY` (the `.p8`
+//!   key file), `TACENTA_APNS_KEY_ID`, `TACENTA_APNS_TEAM_ID`,
+//!   `TACENTA_APNS_TOPIC` (the app's bundle id), and `TACENTA_APNS_SANDBOX=1`
+//!   for development builds. Google: `TACENTA_FCM_SERVICE_ACCOUNT` (the
+//!   service account's JSON key file). A set service that does not load
+//!   stops startup. `TACENTA_PUSH_LOG` instead records each wake as a JSON
+//!   line in that file and sends nothing: for the harness, never with users.
 //!
 //! A client points its directory connection at the directory address and
 //! its relay connection at the relay address.
@@ -28,6 +38,7 @@ use tacenta_server::{Config, RegistrationPolicy, Server, TlsFiles};
 async fn main() -> std::io::Result<()> {
     let config = config_from_env();
     let server = Server::bind(&config).await?;
+    let push = push_from_env(&server)?;
     let scheme = if server.is_tls() {
         "TLS"
     } else {
@@ -50,7 +61,61 @@ async fn main() -> std::io::Result<()> {
         ),
         (None, _) => println!("  state is in memory only (set TACENTA_DATA_DIR to persist)"),
     }
+    println!("  wake push          {push}");
     server.serve().await
+}
+
+/// Set the push services the environment names; what is set, to print.
+fn push_from_env(server: &Server) -> std::io::Result<String> {
+    use std::sync::Arc;
+    use tacenta_server::push::{APNS_PRODUCTION, APNS_SANDBOX, FCM, Platform, PushSink};
+    use tacenta_server::push_http::{Apns, Fcm, Recording};
+    let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_owned());
+    if let Some(log) = std::env::var_os("TACENTA_PUSH_LOG") {
+        for platform in [Platform::Apple, Platform::Google] {
+            let sink: Arc<dyn PushSink> =
+                Arc::new(Recording::new(platform, Some(log.clone().into())));
+            server.push().set_sink(platform, Some(sink));
+        }
+        return Ok(format!(
+            "recorded to {} (nothing is sent)",
+            PathBuf::from(log).display()
+        ));
+    }
+    let mut set = Vec::new();
+    if let Some(key) = std::env::var_os("TACENTA_APNS_KEY") {
+        let var = |name: &str| std::env::var(name).map_err(|_| bad(&format!("{name} is not set")));
+        let sandbox = std::env::var("TACENTA_APNS_SANDBOX").is_ok_and(|v| v == "1");
+        let apns = Apns::new(
+            if sandbox {
+                APNS_SANDBOX
+            } else {
+                APNS_PRODUCTION
+            },
+            &var("TACENTA_APNS_TOPIC")?,
+            &var("TACENTA_APNS_KEY_ID")?,
+            &var("TACENTA_APNS_TEAM_ID")?,
+            &std::fs::read_to_string(key)?,
+        )
+        .ok_or_else(|| bad("TACENTA_APNS_KEY is not a P-256 PKCS#8 key"))?;
+        server
+            .push()
+            .set_sink(Platform::Apple, Some(Arc::new(apns)));
+        set.push(if sandbox { "Apple (sandbox)" } else { "Apple" });
+    }
+    if let Some(account) = std::env::var_os("TACENTA_FCM_SERVICE_ACCOUNT") {
+        let fcm = Fcm::new(FCM, &std::fs::read_to_string(account)?)
+            .ok_or_else(|| bad("TACENTA_FCM_SERVICE_ACCOUNT is not a service account key file"))?;
+        server
+            .push()
+            .set_sink(Platform::Google, Some(Arc::new(fcm)));
+        set.push("Google");
+    }
+    Ok(if set.is_empty() {
+        "off (no push service set)".into()
+    } else {
+        set.join(", ")
+    })
 }
 
 /// Read [`Config`] from the environment, falling back to defaults. An
@@ -126,6 +191,12 @@ fn config_from_env() -> Config {
         .and_then(|v| v.parse::<u32>().ok())
     {
         config.user_signups_per_tenant_hour = Some(n);
+    }
+    // Tenant signup on the account service: refused by default, because only the
+    // gateway can limit it by address (decision 0175). `open` allows it, for
+    // local development and tests.
+    if let Ok(signup) = std::env::var("TACENTA_TENANT_SIGNUP") {
+        config.open_tenant_signup = signup.trim().eq_ignore_ascii_case("open");
     }
     // The per-listener connection cap; unset uses the built-in default.
     // Set it below the node's file-descriptor budget on a public listener.

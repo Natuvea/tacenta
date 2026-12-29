@@ -61,6 +61,47 @@ pub trait Possession: Send + Sync + 'static {
         generation: u64,
         record: &[u8],
     ) -> bool;
+
+    /// Accept a device list publication (decision 0162) for the handle
+    /// `user`: from the account's `current` record (none before its first
+    /// list), the encoded `publish`, the `publisher`'s bound identity, and
+    /// the identities bound to the user's devices. The new record to store, or a refusal code. Defence in
+    /// depth: contacts check every list themselves. The default refuses
+    /// every publication (code 0), for a server that keeps no lists.
+    fn accept_list(
+        &self,
+        user: &str,
+        current: Option<&[u8]>,
+        publish: &[u8],
+        publisher: &[u8],
+        bound: &[Vec<u8>],
+    ) -> Result<Vec<u8>, u8> {
+        let _ = (user, current, publish, publisher, bound);
+        Err(0)
+    }
+
+    /// The account id a stored list record names, so `FetchList` answers
+    /// only for the account asked about. The default names none.
+    fn list_account(&self, record: &[u8]) -> Option<Vec<u8>> {
+        let _ = record;
+        None
+    }
+
+    /// The recovery key a stored list record names, so a device of the
+    /// same user can fetch its own record by the card it was bound with
+    /// (increment 14). The default names none.
+    fn list_recovery(&self, record: &[u8]) -> Option<Vec<u8>> {
+        let _ = record;
+        None
+    }
+
+    /// Whether the list a stored record holds now names the bound
+    /// `identity`, so `FetchDevices` answers only for listed devices. The
+    /// default names none.
+    fn list_names(&self, record: &[u8], identity: &[u8]) -> bool {
+        let _ = (record, identity);
+        false
+    }
 }
 
 /// How the unauthenticated directory `Register` path admits *new* raw handles
@@ -192,6 +233,48 @@ impl<P: Possession> DirServer<P> {
                 bundle: bundle.to_vec(),
             },
             None => DirResponse::NotFound,
+        }
+    }
+
+    /// The stored record of `user`'s list for account id `account`, as
+    /// `caller`, whose possession `signature` proves. Authenticated, limited
+    /// and confined to the caller's tenant exactly as `LookupAs` is, and
+    /// every miss is the same `NotFound`: another tenant, no such user, no
+    /// list, or another account id under the same handle.
+    fn account_record(
+        &self,
+        challenge: &[u8],
+        user: &str,
+        account: &[u8],
+        caller: &DeviceAddr,
+        signature: &[u8],
+    ) -> Result<Vec<u8>, DirResponse> {
+        {
+            let dir = self.directory.lock().expect("directory mutex poisoned");
+            let Some(current) = dir.identity(caller).map(<[u8]>::to_vec) else {
+                return Err(DirResponse::Unregistered);
+            };
+            drop(dir);
+            if !self.possession.verify(&current, challenge, signature) {
+                return Err(DirResponse::PossessionFailed);
+            }
+        }
+        if self.lookup_over_limit(&format!("caller\0{}", caller.user)) {
+            return Err(DirResponse::RateLimited);
+        }
+        if !crate::same_tenant(&caller.user, user) {
+            return Err(DirResponse::NotFound);
+        }
+        let dir = self.directory.lock().expect("directory mutex poisoned");
+        match dir.list(user) {
+            Some(record)
+                if self.possession.list_account(record).as_deref() == Some(account)
+                    || (caller.user == user
+                        && self.possession.list_recovery(record).as_deref() == Some(account)) =>
+            {
+                Ok(record.to_vec())
+            }
+            _ => Err(DirResponse::NotFound),
         }
     }
 
@@ -365,6 +448,11 @@ impl<P: Possession> DirServer<P> {
                 // the check and the swap. The verify is synchronous CPU work;
                 // no lock is held across an await.
                 let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                // A handle with a device list changes keys only by its list
+                // (decision 0162, G5).
+                if dir.has_list(&device.user) {
+                    return DirResponse::Unauthorized;
+                }
                 let Some(current) = dir.identity(&device).map(<[u8]>::to_vec) else {
                     return DirResponse::Unregistered;
                 };
@@ -383,6 +471,9 @@ impl<P: Possession> DirServer<P> {
                 // Attaching a recovery key is authorized by the currently
                 // bound identity key, checked and applied under one lock.
                 let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                if dir.has_list(&device.user) {
+                    return DirResponse::Unauthorized;
+                }
                 let Some(current) = dir.identity(&device).map(<[u8]>::to_vec) else {
                     return DirResponse::Unregistered;
                 };
@@ -408,6 +499,9 @@ impl<P: Possession> DirServer<P> {
                 // Authorize against the *recovery* key (not the lost identity
                 // key), then rotate — read, verify, and swap under one lock.
                 let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                if dir.has_list(&device.user) {
+                    return DirResponse::Unauthorized;
+                }
                 let Some(recovery) = dir.recovery_key(&device).map(<[u8]>::to_vec) else {
                     return DirResponse::NoRecovery;
                 };
@@ -478,6 +572,82 @@ impl<P: Possession> DirServer<P> {
                 }
                 dir.witness_record(&device, generation, record).into()
             }
+            DirRequest::PublishList {
+                device,
+                publish,
+                signature,
+            } => {
+                // The publisher proves the identity bound to its device, read
+                // under the lock the list is stored under, so the bindings the
+                // authority checks the list against cannot change in between.
+                let mut dir = self.directory.lock().expect("directory mutex poisoned");
+                let Some(publisher) = dir.identity(&device).map(<[u8]>::to_vec) else {
+                    return DirResponse::Unregistered;
+                };
+                if !self.possession.verify(&publisher, challenge, &signature) {
+                    return DirResponse::PossessionFailed;
+                }
+                let bound: Vec<Vec<u8>> = dir
+                    .devices_of(&device.user)
+                    .iter()
+                    .filter_map(|&d| {
+                        dir.identity(&DeviceAddr::new(device.user.clone(), d))
+                            .map(<[u8]>::to_vec)
+                    })
+                    .collect();
+                let current = dir.list(&device.user).map(<[u8]>::to_vec);
+                match self.possession.accept_list(
+                    &device.user,
+                    current.as_deref(),
+                    &publish,
+                    &publisher,
+                    &bound,
+                ) {
+                    Ok(record) => {
+                        if dir.set_list(&device.user, record) {
+                            DirResponse::ListStored
+                        } else {
+                            DirResponse::Unregistered
+                        }
+                    }
+                    Err(code) => DirResponse::ListRefused(code),
+                }
+            }
+            DirRequest::FetchList {
+                user,
+                account,
+                caller,
+                signature,
+            } => match self.account_record(challenge, &user, &account, &caller, &signature) {
+                Ok(record) => DirResponse::List { record },
+                Err(miss) => miss,
+            },
+            DirRequest::FetchDevices {
+                user,
+                account,
+                caller,
+                signature,
+            } => {
+                let record =
+                    match self.account_record(challenge, &user, &account, &caller, &signature) {
+                        Ok(record) => record,
+                        Err(miss) => return miss,
+                    };
+                // Only the devices the stored list names: a device being
+                // linked, or one the phone removed, is not shown.
+                let dir = self.directory.lock().expect("directory mutex poisoned");
+                let devices = dir
+                    .devices_of(&user)
+                    .iter()
+                    .filter_map(|&d| {
+                        let identity = dir.identity(&DeviceAddr::new(user.clone(), d))?;
+                        self.possession
+                            .list_names(&record, identity)
+                            .then(|| (d, identity.to_vec()))
+                    })
+                    .collect();
+                DirResponse::Devices { devices }
+            }
         }
     }
 }
@@ -497,7 +667,7 @@ where
     P: Possession,
 {
     let challenge = server.possession.challenge();
-    write_frame(&mut stream, &challenge).await?;
+    crate::write_frame_within(&mut stream, &challenge, idle).await?;
     loop {
         // A client that connects and falls silent is closed.
         let Some(frame) = crate::read_frame_within(&mut stream, idle).await? else {
@@ -513,7 +683,7 @@ where
         if let (Some(seq), Some(journal)) = (crate::journal::take_noted(), server.journal.get()) {
             journal.durable(seq).await?;
         }
-        write_frame(&mut stream, &encode_dir_response(&response)).await?;
+        crate::write_frame_within(&mut stream, &encode_dir_response(&response), idle).await?;
     }
 }
 
@@ -566,9 +736,9 @@ pub async fn serve_directory_tls_with_limits<P: Possession>(
     crate::accept_loop(listener, limits, move |tcp, peer| {
         let source = peer.ip().to_string();
         let server = server.clone();
-        let acceptor = tls.acceptor.clone();
+        let tls = tls.clone();
         async move {
-            if let Ok(stream) = acceptor.accept(tcp).await {
+            if let Some(stream) = tls.accept(tcp, limits.handshake).await {
                 let _ = serve_dir_connection(stream, source, server, limits.idle).await;
             }
         }
@@ -737,6 +907,63 @@ impl DirConnection {
         self.exchange(&request).await
     }
 
+    /// Publish a device list for `device`'s user (decision 0162): `publish`
+    /// is the encoded publication, and `sign` proves the identity bound to
+    /// `device` over the challenge. `ListStored` or `ListRefused(code)`.
+    pub async fn publish_list(
+        &mut self,
+        device: &DeviceAddr,
+        publish: Vec<u8>,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::PublishList {
+            device: device.clone(),
+            publish,
+            signature,
+        });
+        self.exchange(&request).await
+    }
+
+    /// Fetch `user`'s device list record for `account`, as `caller`, whose
+    /// bound identity `sign` proves. `List { record }` or `NotFound`.
+    pub async fn fetch_list(
+        &mut self,
+        user: &str,
+        account: &[u8],
+        caller: &DeviceAddr,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::FetchList {
+            user: user.to_owned(),
+            account: account.to_vec(),
+            caller: caller.clone(),
+            signature,
+        });
+        self.exchange(&request).await
+    }
+
+    /// The device numbers of `user`'s listed devices for `account`, as
+    /// `caller`, whose bound identity `sign` proves. `Devices { .. }` or
+    /// `NotFound`.
+    pub async fn fetch_devices(
+        &mut self,
+        user: &str,
+        account: &[u8],
+        caller: &DeviceAddr,
+        sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> std::io::Result<DirResponse> {
+        let signature = sign(&self.challenge);
+        let request = encode_dir_request(&DirRequest::FetchDevices {
+            user: user.to_owned(),
+            account: account.to_vec(),
+            caller: caller.clone(),
+            signature,
+        });
+        self.exchange(&request).await
+    }
+
     /// Look up a device's published identity key and prekey bundle.
     /// Returns `Found { .. }` or `NotFound`.
     pub async fn lookup(&mut self, device: &DeviceAddr) -> std::io::Result<DirResponse> {
@@ -837,7 +1064,9 @@ impl DirConnection {
         self.exchange(&request).await
     }
 
-    /// Write a request frame and read the decoded response.
+    /// Write a request frame and read the decoded response. Answers do not
+    /// say which request they are for: once a call here failed or was dropped,
+    /// drop the connection, or the next is given the late answer.
     async fn exchange(&mut self, request: &[u8]) -> std::io::Result<DirResponse> {
         write_frame(&mut self.write, request).await?;
         let frame = read_frame(&mut self.read)
@@ -1023,5 +1252,285 @@ mod ra1_tests {
             s.handle(&ch, "1.1.1.1", register("a")),
             DirResponse::PossessionFailed
         );
+    }
+}
+
+/// Device lists at the transport (decision 0162): who may publish, the G5
+/// refusals, and fetches confined like `LookupAs`. The verifier here is a
+/// stand-in; the server's real one is tested where it lives.
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    /// Possession holds when the signature is `ok`. A publication `refuse` is
+    /// refused with code 3; any other is stored as the account id (16 bytes
+    /// of the publication's first byte) followed by the publication, and only
+    /// if the publisher is one of the bound identities.
+    struct ListPoss;
+    impl Possession for ListPoss {
+        fn challenge(&self) -> Vec<u8> {
+            vec![0u8; 16]
+        }
+        fn verify(&self, _identity: &[u8], _challenge: &[u8], signature: &[u8]) -> bool {
+            signature == b"ok"
+        }
+        fn verify_record(&self, _: &[u8], _: &DeviceAddr, _: u64, _: &[u8]) -> bool {
+            true
+        }
+        fn accept_list(
+            &self,
+            _user: &str,
+            _current: Option<&[u8]>,
+            publish: &[u8],
+            publisher: &[u8],
+            bound: &[Vec<u8>],
+        ) -> Result<Vec<u8>, u8> {
+            if publish == b"refuse" {
+                return Err(3);
+            }
+            if !bound.iter().any(|b| b == publisher) {
+                return Err(9);
+            }
+            let mut record = vec![publish[0]; 16];
+            record.extend_from_slice(publish);
+            Ok(record)
+        }
+        fn list_account(&self, record: &[u8]) -> Option<Vec<u8>> {
+            record.get(..16).map(<[u8]>::to_vec)
+        }
+        /// The publication names an identity by containing it.
+        fn list_names(&self, record: &[u8], identity: &[u8]) -> bool {
+            record[16..].windows(identity.len()).any(|w| w == identity)
+        }
+    }
+
+    fn setup() -> (Arc<Mutex<Directory>>, Arc<DirServer<ListPoss>>) {
+        let dir = Arc::new(Mutex::new(Directory::new()));
+        {
+            let mut d = dir.lock().unwrap();
+            d.register(
+                &DeviceAddr::new("acme/bob", 1),
+                b"bob-phone".to_vec(),
+                b"b".to_vec(),
+            );
+            d.register(
+                &DeviceAddr::new("acme/bob", 2),
+                b"bob-mac".to_vec(),
+                b"b".to_vec(),
+            );
+            d.register(
+                &DeviceAddr::new("acme/ann", 1),
+                b"ann".to_vec(),
+                b"b".to_vec(),
+            );
+            d.register(
+                &DeviceAddr::new("other/eve", 1),
+                b"eve".to_vec(),
+                b"b".to_vec(),
+            );
+        }
+        let server = dir_server(dir.clone(), ListPoss);
+        (dir, server)
+    }
+
+    fn publish(device: u32, what: &[u8], sig: &[u8]) -> DirRequest {
+        DirRequest::PublishList {
+            device: DeviceAddr::new("acme/bob", device),
+            publish: what.to_vec(),
+            signature: sig.to_vec(),
+        }
+    }
+
+    fn fetch(user: &str, account: u8, caller: &str, sig: &[u8]) -> DirRequest {
+        DirRequest::FetchList {
+            user: user.into(),
+            account: vec![account; 16],
+            caller: DeviceAddr::new(caller, 1),
+            signature: sig.to_vec(),
+        }
+    }
+
+    const CH: [u8; 16] = [0u8; 16];
+
+    #[test]
+    fn a_publication_needs_the_bound_key_and_the_authority() {
+        let (dir, s) = setup();
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"L1", b"no")),
+            DirResponse::PossessionFailed
+        );
+        assert_eq!(
+            s.handle(&CH, "s", publish(7, b"L1", b"ok")),
+            DirResponse::Unregistered
+        );
+        assert!(!dir.lock().unwrap().has_list("acme/bob"));
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"L1", b"ok")),
+            DirResponse::ListStored
+        );
+        let stored = dir.lock().unwrap().list("acme/bob").unwrap().to_vec();
+        assert_eq!(&stored[16..], b"L1");
+        // A refusal stores nothing.
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"refuse", b"ok")),
+            DirResponse::ListRefused(3)
+        );
+        assert_eq!(
+            dir.lock().unwrap().list("acme/bob").unwrap(),
+            stored.as_slice()
+        );
+        // The authority is handed the user's bound identities: the computer,
+        // bound to the same user, may publish here (the real authority then
+        // refuses it for not being the listed phone).
+        assert_eq!(
+            s.handle(&CH, "s", publish(2, b"L2", b"ok")),
+            DirResponse::ListStored
+        );
+    }
+
+    #[test]
+    fn a_handle_with_a_list_refuses_the_old_key_changes() {
+        let (_, s) = setup();
+        let bob = DeviceAddr::new("acme/bob", 1);
+        let set_recovery = || DirRequest::SetRecovery {
+            device: bob.clone(),
+            recovery: b"rec".to_vec(),
+            signature: b"ok".to_vec(),
+        };
+        let rotate = || DirRequest::Rotate {
+            device: bob.clone(),
+            new_identity: b"new".to_vec(),
+            new_bundle: b"b".to_vec(),
+            possession_sig: b"ok".to_vec(),
+            rotation_sig: b"ok".to_vec(),
+        };
+        let recover = || DirRequest::Recover {
+            device: bob.clone(),
+            new_identity: b"new".to_vec(),
+            new_bundle: b"b".to_vec(),
+            possession_sig: b"ok".to_vec(),
+            recovery_sig: b"ok".to_vec(),
+        };
+        // Without a list, the old requests work as before.
+        assert_eq!(s.handle(&CH, "s", set_recovery()), DirResponse::RecoverySet);
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"L1", b"ok")),
+            DirResponse::ListStored
+        );
+        assert_eq!(
+            s.handle(&CH, "s", set_recovery()),
+            DirResponse::Unauthorized
+        );
+        assert_eq!(s.handle(&CH, "s", rotate()), DirResponse::Unauthorized);
+        assert_eq!(s.handle(&CH, "s", recover()), DirResponse::Unauthorized);
+    }
+
+    #[test]
+    fn a_fetch_is_answered_only_inside_the_tenant_and_for_the_account() {
+        let (_, s) = setup();
+        // No list yet: the same answer as every other miss.
+        assert_eq!(
+            s.handle(&CH, "s", fetch("acme/bob", b'L', "acme/ann", b"ok")),
+            DirResponse::NotFound
+        );
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"L1", b"ok")),
+            DirResponse::ListStored
+        );
+        match s.handle(&CH, "s", fetch("acme/bob", b'L', "acme/ann", b"ok")) {
+            DirResponse::List { record } => assert_eq!(&record[16..], b"L1"),
+            r => panic!("{r:?}"),
+        }
+        for miss in [
+            fetch("acme/bob", b'X', "acme/ann", b"ok"), // another account id
+            fetch("acme/nobody", b'L', "acme/ann", b"ok"), // no such user
+            fetch("acme/bob", b'L', "other/eve", b"ok"), // another tenant
+        ] {
+            assert_eq!(s.handle(&CH, "s", miss), DirResponse::NotFound);
+        }
+        assert_eq!(
+            s.handle(&CH, "s", fetch("acme/bob", b'L', "acme/ann", b"no")),
+            DirResponse::PossessionFailed
+        );
+        assert_eq!(
+            s.handle(&CH, "s", fetch("acme/bob", b'L', "acme/zed", b"ok")),
+            DirResponse::Unregistered
+        );
+    }
+
+    #[test]
+    fn device_numbers_are_answered_only_for_listed_devices_as_a_fetch_is() {
+        let (_, s) = setup();
+        let devices =
+            |user: &str, account: u8, caller: &str, sig: &[u8]| DirRequest::FetchDevices {
+                user: user.into(),
+                account: vec![account; 16],
+                caller: DeviceAddr::new(caller, 1),
+                signature: sig.to_vec(),
+            };
+        assert_eq!(
+            s.handle(&CH, "s", devices("acme/bob", b'L', "acme/ann", b"ok")),
+            DirResponse::NotFound
+        );
+        // The list names the phone only: the computer, bound, is not shown.
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"Lbob-phone", b"ok")),
+            DirResponse::ListStored
+        );
+        assert_eq!(
+            s.handle(&CH, "s", devices("acme/bob", b'L', "acme/ann", b"ok")),
+            DirResponse::Devices {
+                devices: vec![(1, b"bob-phone".to_vec())]
+            }
+        );
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"Lbob-phone bob-mac", b"ok")),
+            DirResponse::ListStored
+        );
+        assert_eq!(
+            s.handle(&CH, "s", devices("acme/bob", b'L', "acme/ann", b"ok")),
+            DirResponse::Devices {
+                devices: vec![(1, b"bob-phone".to_vec()), (2, b"bob-mac".to_vec())]
+            }
+        );
+        for miss in [
+            devices("acme/bob", b'X', "acme/ann", b"ok"),
+            devices("acme/nobody", b'L', "acme/ann", b"ok"),
+            devices("acme/bob", b'L', "other/eve", b"ok"),
+        ] {
+            assert_eq!(s.handle(&CH, "s", miss), DirResponse::NotFound);
+        }
+        assert_eq!(
+            s.handle(&CH, "s", devices("acme/bob", b'L', "acme/ann", b"no")),
+            DirResponse::PossessionFailed
+        );
+    }
+
+    #[test]
+    fn a_server_that_keeps_no_lists_refuses_every_publication() {
+        struct NoLists;
+        impl Possession for NoLists {
+            fn challenge(&self) -> Vec<u8> {
+                vec![0u8; 16]
+            }
+            fn verify(&self, _: &[u8], _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn verify_record(&self, _: &[u8], _: &DeviceAddr, _: u64, _: &[u8]) -> bool {
+                true
+            }
+        }
+        let dir = Arc::new(Mutex::new(Directory::new()));
+        dir.lock().unwrap().register(
+            &DeviceAddr::new("acme/bob", 1),
+            b"id".to_vec(),
+            b"b".to_vec(),
+        );
+        let s = dir_server(dir.clone(), NoLists);
+        assert_eq!(
+            s.handle(&CH, "s", publish(1, b"L1", b"ok")),
+            DirResponse::ListRefused(0)
+        );
+        assert!(!dir.lock().unwrap().has_list("acme/bob"));
     }
 }

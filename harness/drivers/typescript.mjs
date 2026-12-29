@@ -5,13 +5,23 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 
 const { Tenant, fileStateSink } = await import("../../sdk/typescript/dist/index.js");
-const { awaitingReceipt } = await import("../../sdk/typescript/dist/harness.js");
+const h = await import("../../sdk/typescript/dist/harness.js");
+const { awaitingReceipt, checkContact, checkByCall, publishNextList, addComputer, advanceClock, keepSignedIn, removeComputer, moveToThisPhone, moveToPhone, recoverOnThisPhone, newWords, backUp, changePasswordByPhone, setPush } = h;
+const profile = (c) => c.devices().profile();
 
 let tenant;
 const clients = new Map();
 /** Per client: its stream, and the `next` a timed-out call left running. */
 const streams = new Map();
 const inflight = new Map();
+/** A phone's backup waiting for its words, and checks begun, per client id. */
+const backups = new Map();
+const checks = new Map();
+const calls = new Map();
+/** A computer waiting for its phone, and a computer being added, per client id. */
+const computers = new Map();
+const links = new Map();
+const cards = new Map();
 
 /** The protocol's test store: key and counter in one file. */
 function fileStore(path) {
@@ -38,6 +48,14 @@ function write(path, key, counter) {
   renameSync(`${path}.tmp`, path);
 }
 
+const keepFrom = (keep) => keep ? { sink: fileStateSink(keep.path), store: fileStore(keep.store) } : undefined;
+
+function adopt(id, c) {
+  clients.set(id, c);
+  streams.set(id, c.messages());
+  return { address: c.address };
+}
+
 const client = (id) => {
   const c = clients.get(id);
   if (!c) throw Object.assign(new Error(`no client ${id}`), { kind: "invalidArgument" });
@@ -46,9 +64,24 @@ const client = (id) => {
 
 async function forget(id) {
   const c = clients.get(id);
-  clients.delete(id); streams.delete(id); inflight.delete(id);
+  clients.delete(id); streams.delete(id); inflight.delete(id); backups.delete(id);
+  for (const k of checks.keys()) if (k.startsWith(`${id}\n`)) checks.delete(k);
+  for (const k of calls.keys()) if (k.startsWith(`${id}\n`)) calls.delete(k);
+  computers.delete(id); links.delete(id); cards.delete(id);
   if (c) await c.shutdown();
 }
+
+const computerLink = (id) => {
+  const l = computers.get(id);
+  if (!l) throw Object.assign(new Error("signInComputer first"), { kind: "badCommand" });
+  return l;
+};
+
+const pendingLink = (id) => {
+  const l = links.get(id);
+  if (!l) throw Object.assign(new Error("addComputer first"), { kind: "badCommand" });
+  return l;
+};
 
 // The protocol's content (PROTOCOL.md): custom data in hex, absent fields
 // null. Passed on unchecked: every rule is the SDK's to apply. A null field
@@ -74,20 +107,153 @@ function contentOut(c) {
   return out;
 }
 
+/** The text of a text message, for a scenario to compare. */
+const textOf = (c) => c.kind === "text" ? c.text : null;
+
 const ops = {
   async connect({ apiKey, server }) {
     tenant = await Tenant.connect(apiKey, server);
     return {};
   },
-  async signUp({ user, password }) { await tenant.signUp(user, password); return {}; },
+  async signUp({ user, password }) { await h.signUpWithoutPhone(tenant, user, password); return {}; },
   async signIn({ id, user, password, keep }) {
     await forget(id);
-    const c = await tenant.signIn(user, password, keep ? { sink: fileStateSink(keep.path), store: fileStore(keep.store) } : undefined);
-    clients.set(id, c);
-    streams.set(id, c.messages());
-    return { address: c.address };
+    return adopt(id, await h.signInWithoutPhone(tenant, user, password, keepFrom(keep)));
   },
-  async find({ id, user }) { return { address: (await client(id).find(user)) ?? null }; },
+  async signUpPhone({ id, user, password, scalar, keep }) {
+    await forget(id);
+    return adopt(id, await h.signUp(tenant, user, password, Uint8Array.from(Buffer.from(scalar, "hex")), keepFrom(keep)));
+  },
+  async resumePhone({ id, user, password, scalar, keep }) {
+    await forget(id);
+    return adopt(id, await h.resumeSignUp(tenant, user, password, Uint8Array.from(Buffer.from(scalar, "hex")), keepFrom(keep)));
+  },
+  async backupState({ id }) { return { state: (await profile(client(id))).backup }; },
+  async backUp({ id, scalar }) {
+    const backup = await backUp(client(id), Uint8Array.from(Buffer.from(scalar, "hex")));
+    backups.set(id, backup);
+    return { words: backup.words };
+  },
+  async confirmBackup({ id, words: typed }) {
+    const backup = backups.get(id);
+    if (!backup) throw Object.assign(new Error(`no backup ${id}`), { kind: "badCommand" });
+    await backup.confirm(typed);
+    backups.delete(id);
+    return {};
+  },
+  async setPush({ id, platform, token }) {
+    await setPush(client(id), platform === undefined ? undefined : { platform, token });
+    return {};
+  },
+  async changePassword({ id, current, new: next }) {
+    await h.changePassword(client(id), current, next);
+    return {};
+  },
+  async changePasswordByPhone({ id, scalar, current, new: next }) {
+    await changePasswordByPhone(client(id), Uint8Array.from(Buffer.from(scalar, "hex")), { current }, next);
+    return {};
+  },
+  async resetPassword({ id, scalar, words, new: next }) {
+    await changePasswordByPhone(client(id), Uint8Array.from(Buffer.from(scalar, "hex")), { words }, next);
+    return {};
+  },
+  async verifyCode({ id, user }) {
+    const check = await checkContact(client(id), user);
+    checks.set(`${id}\n${user}`, check);
+    return { code: check.code };
+  },
+  async check({ id, user, code, met }) {
+    const check = checks.get(`${id}\n${user}`);
+    if (!check) throw Object.assign(new Error("verifyCode first"), { kind: "badCommand" });
+    await check.scan(code);
+    await check.confirm(met);
+    checks.delete(`${id}\n${user}`);
+    return {};
+  },
+  async signInComputer({ id, user, password, keep }) {
+    await forget(id);
+    const r = await tenant.signInComputer(user, password, keepFrom(keep));
+    if ("client" in r) return adopt(id, r.client);
+    computers.set(id, r.link);
+    return { code: r.link.code };
+  },
+  async moveToThisPhone({ id, user, words: typed, scalar, keep }) {
+    await forget(id);
+    const m = await moveToThisPhone(tenant, user, typed, Uint8Array.from(Buffer.from(scalar, "hex")), keepFrom(keep));
+    computers.set(id, m);
+    return { code: m.code };
+  },
+  async moveToPhone({ id, code }) {
+    links.set(id, await moveToPhone(client(id), code));
+    return {};
+  },
+  async movedAway({ id }) { return { moved: (await profile(client(id))).moved }; },
+  async newWords({ id, words: old }) {
+    const card = await newWords(client(id), old);
+    cards.set(id, card);
+    return { words: card.words };
+  },
+  async confirmNewWords({ id, words: typed, scalar }) {
+    const card = cards.get(id);
+    if (!card) throw Object.assign(new Error(`no new card ${id}`), { kind: "badCommand" });
+    await card.confirm(typed, Uint8Array.from(Buffer.from(scalar, "hex")));
+    cards.delete(id);
+    return {};
+  },
+  async signInPhone({ id, user, keep }) {
+    await forget(id);
+    return adopt(id, await h.signIn(tenant, user, keepFrom(keep)));
+  },
+  async recoverOnThisPhone({ id, user, words: typed, scalar, keep }) {
+    await forget(id);
+    return adopt(id, await recoverOnThisPhone(tenant, user, typed, Uint8Array.from(Buffer.from(scalar, "hex")), keepFrom(keep)));
+  },
+  async newLinkCode({ id }) { return { code: await computerLink(id).newCode() }; },
+  async linkNumbers({ id }) { return { numbers: await computerLink(id).numbers() }; },
+  async finishLink({ id }) {
+    const c = await computerLink(id).finish();
+    if (!c) return { address: null };
+    computers.delete(id);
+    return adopt(id, c);
+  },
+  async addComputer({ id, code }) {
+    links.set(id, await addComputer(client(id), code));
+    return {};
+  },
+  async computerState({ id }) { return { state: (await profile(client(id))).computerState }; },
+  async renewalDue({ id }) { return { due: (await profile(client(id))).renewalDue }; },
+  async keepSignedIn({ id, scalar }) { await keepSignedIn(client(id), Uint8Array.from(Buffer.from(scalar, "hex"))); return {}; },
+  async removeComputer({ id, scalar }) { await removeComputer(client(id), Uint8Array.from(Buffer.from(scalar, "hex"))); return {}; },
+  async signOutComputer({ id }) { await client(id).devices().signOut(); return {}; },
+  async advanceClock({ id, minutes }) { await advanceClock(client(id), minutes); return {}; },
+  async linkedComputer({ id }) { return { address: (await profile(client(id))).computer }; },
+  async linkReady({ id }) { return { ready: await pendingLink(id).ready() }; },
+  async confirmLink({ id, numbers, scalar }) {
+    return { outcome: await pendingLink(id).confirm(numbers, Uint8Array.from(Buffer.from(scalar, "hex"))) };
+  },
+  async checkByCall({ id, user }) {
+    calls.set(`${id}\n${user}`, await checkByCall(client(id), user));
+    return {};
+  },
+  async callNumbers({ id, user }) {
+    const call = calls.get(`${id}\n${user}`);
+    if (!call) throw Object.assign(new Error("checkByCall first"), { kind: "badCommand" });
+    return { numbers: await call.numbers() };
+  },
+  async confirmCall({ id, user, numbers }) {
+    const call = calls.get(`${id}\n${user}`);
+    if (!call) throw Object.assign(new Error("checkByCall first"), { kind: "badCommand" });
+    return { outcome: await call.confirm(numbers) };
+  },
+  async checked({ id }) { return { checked: await client(id).contacts().list() }; },
+  async alerts({ id }) { return { alerts: await client(id).alerts() }; },
+  async publishNextList({ id, scalar }) {
+    await publishNextList(client(id), Uint8Array.from(Buffer.from(scalar, "hex")));
+    return {};
+  },
+  async acknowledgeAlert({ id, alert }) { await client(id).acknowledgeAlert(alert); return {}; },
+  async find({ id, user }) { return { person: (await h.find(client(id), user)) ?? null }; },
+  // Passed on unchecked, so a refusal is the SDK's own.
   async send({ id, to, text, content }) {
     return { sent: await client(id).send(to, text !== undefined ? text : contentIn(content)) };
   },
@@ -108,8 +274,12 @@ const ops = {
             from: item.message.from,
             id: item.message.id,
             content: contentOut(item.message.content),
-            text: item.message.content.kind === "text" ? item.message.content.text : null,
+            text: textOf(item.message.content),
           },
+        };
+      case "sent":
+        return {
+          item: { kind: "sent", to: item.to, id: item.id, content: contentOut(item.content), text: textOf(item.content) },
         };
       case "unreadable":
         return { item: { kind: "unreadable", from: item.from } };

@@ -54,6 +54,15 @@ all three against v1.14.0.
    the caller that finds it still in the slot takes it, and any other waits
    for the next. Shutdown is given to every caller.
 
+Extended on 25 Dec 2026 to two more sends that report an error:
+
+- **A send the server refused** left the outbox in memory, but the state saved
+  just before the request still held it, so a restart sent it. The state is now
+  saved again before `send` returns the refusal. If that save fails, the next
+  poll makes it, and until then a restart can still send the message.
+- **A message for a held contact** whose save failed stayed among those waiting
+  for the next check, and was sent after it. It is now taken out.
+
 ## Evidence
 
 - Rust (`tacenta-client/tests/facade.rs`):
@@ -61,6 +70,10 @@ all three against v1.14.0.
   `a_sign_in_whose_first_save_failed_can_be_retried`, and
   `a_sign_in_that_failed_after_binding_is_retried_under_the_same_key`, which
   also checks the other-user and put-back refusals.
+- For the extension: `a_refused_send_is_not_sent_after_a_restart`
+  (`tests/facade.rs`) and
+  `a_message_for_a_held_friend_that_was_not_saved_is_not_sent`
+  (`tests/lost_phone.rs`). Each fails on the client from before it.
 - The binding (`tacenta-ffi/tests/binding.rs`):
   `a_stream_replaced_after_a_cancelled_wait_loses_nothing`, its reused
   control, and `two_streams_waiting_at_once_share_the_messages_without_copies`.

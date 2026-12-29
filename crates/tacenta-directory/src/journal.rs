@@ -48,6 +48,12 @@ pub enum Change {
         generation: u64,
         record: Vec<u8>,
     },
+    /// `user`'s device list record is now `record` (decision 0162). A server
+    /// older than that decision stops on the tag, as for `Record`.
+    List {
+        user: String,
+        record: Vec<u8>,
+    },
 }
 
 /// Where the directory reports its changes. Called with the directory
@@ -180,6 +186,11 @@ impl Change {
                 out.extend_from_slice(&generation.to_be_bytes());
                 put_bytes(&mut out, record);
             }
+            Change::List { user, record } => {
+                out.push(8);
+                put_bytes(&mut out, user.as_bytes());
+                put_bytes(&mut out, record);
+            }
         }
         out
     }
@@ -225,6 +236,10 @@ impl Change {
             7 => Change::Record {
                 device: r.addr()?,
                 generation: r.u64()?,
+                record: r.bytes()?,
+            },
+            8 => Change::List {
+                user: String::from_utf8(r.bytes()?).ok()?,
                 record: r.bytes()?,
             },
             _ => return None,
@@ -275,9 +290,12 @@ mod tests {
         live.witness_record(&addr("a"), 4, b"sig-4".to_vec()); // older: no change
         live.rotate(&addr("b"), b"idb2".to_vec(), b"bb2".to_vec());
         live.take_bundle(&addr("b")); // empty pool: no change
+        assert!(live.set_list("a", b"list-1".to_vec()));
+        assert!(!live.set_list("nobody", b"list-x".to_vec())); // no device: no change
+        assert!(live.set_list("a", b"list-2".to_vec()));
 
         let changes = sink.0.lock().unwrap().clone();
-        assert_eq!(changes.len(), 9, "{changes:?}");
+        assert_eq!(changes.len(), 11, "{changes:?}");
         let mut replayed = Directory::new();
         for c in changes {
             let c = Change::decode(&c.encode()).expect("round trip");
@@ -285,6 +303,8 @@ mod tests {
         }
         assert_eq!(replayed.snapshot(), live.snapshot());
         assert_eq!(replayed.take_bundle(&addr("a")), Some(b"p2".to_vec()));
+        assert_eq!(replayed.list("a"), Some(&b"list-2"[..]));
+        assert_eq!(replayed.list("nobody"), None);
     }
 
     #[test]

@@ -43,6 +43,18 @@ binding, and TypeScript. Each harness driver reports the id and the notice,
 the harness checks every first-step send comes back as a notice, and each
 conformance conversation checks the first message's.
 
+**Amended 26 December 2026** (decision 0162):
+
+- `to` is the person, `acme/bob`. The notice comes once for each device the
+  friend has, with the same `to` and `id`; an app that marks by id needs no
+  change.
+- The id has a second use. What a person sends from their other device comes as
+  a `Sent` item with the id `send` returned there, so both devices know the
+  message by one id. The two are not mixed up with a received message's id,
+  which is the recipient's own.
+- Only the device that sent a message gets its notice. A `Sent` item does not
+  say that the friend has the message.
+
 ## Why not more
 
 - **A failed outcome.** Nothing a client can observe says a message will not

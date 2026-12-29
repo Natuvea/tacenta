@@ -6,7 +6,10 @@
 //! that does not tell the truth. It forwards every frame unchanged except:
 //! - in a `Delivered` response to alice, a message stamped `from = mallory`
 //!   is re-stamped `from = bob`;
-//! - once `redirect` is set, alice's `Send { to: bob }` goes to mallory.
+//! - once `redirect` is set, alice's `Send { to: bob }` goes to mallory;
+//! - alice's records key is replaced by one the server refuses, so what is
+//!   stored for her stays plain and can be relabelled (a lying server can
+//!   always refuse the key: decision 0171).
 //!
 //! Mallory is an ordinary account with its own identity key. The relabelled
 //! message is an ordinary initial message built from alice's published
@@ -44,6 +47,7 @@ async fn start_server() -> (SocketAddr, SocketAddr) {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     })
     .await
     .unwrap();
@@ -102,6 +106,9 @@ async fn relabelling_relay(upstream: SocketAddr, redirect: Arc<AtomicBool>) -> S
                                 to: addr("+mallory"),
                                 envelope,
                             })
+                        }
+                        Some(Request::SetRecordsKey { .. }) => {
+                            encode_request(&Request::SetRecordsKey { key: [0; 32] })
                         }
                         _ => frame,
                     };

@@ -6,6 +6,7 @@
 
 pub mod crypto;
 pub mod persist;
+pub mod records;
 pub mod session;
 pub mod user;
 

@@ -27,6 +27,7 @@ async fn two_users_message_by_handle() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();
@@ -67,6 +68,18 @@ async fn two_users_message_by_handle() {
 
     // Sign in (which provisions each device) — the client operates under its
     // account handle.
+    // With no directory the first sign-in fails: going on would lose the
+    // one-time keys, offered only then. It leaves nothing behind, so the
+    // next try, with a new identity, is not refused.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = closed.local_addr().unwrap();
+    drop(closed);
+    let failed = DefaultClient::sign_in(&AccountConfig {
+        directory: nobody,
+        ..cfg("alice")
+    })
+    .await;
+    assert!(matches!(failed, Err(Error::Io(_))));
     let mut alice = DefaultClient::sign_in(&cfg("alice")).await.unwrap();
     let mut bob = DefaultClient::sign_in(&cfg("bob")).await.unwrap();
     assert_eq!(alice.address(), &DeviceAddr::new("acme/alice", 1));

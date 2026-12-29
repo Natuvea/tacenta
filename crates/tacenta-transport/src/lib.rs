@@ -26,7 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-use tacenta_relay::{DeviceAddr, Relay, Request, Response, decode_request, encode_response};
+use tacenta_relay::Envelope;
+use tacenta_relay::{DeviceAddr, Relay};
+#[cfg(not(target_arch = "wasm32"))]
+use tacenta_relay::{Request, Response, decode_request, encode_response};
 // Used only by the connection-serving code, which is native-only.
 #[cfg(not(target_arch = "wasm32"))]
 use tacenta_relay::decode_auth;
@@ -106,7 +109,9 @@ where
         wasm_bindgen_futures::spawn_local(future);
     }
 }
-pub use accounts::{AccountConnection, AccountServer, account_server};
+pub use accounts::{
+    AccountConnection, AccountServer, Listed, account_server, account_server_with_lists,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use accounts::{
     serve_accounts, serve_accounts_tls, serve_accounts_tls_with_limits, serve_accounts_with_limits,
@@ -127,8 +132,9 @@ mod url;
 #[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
 pub mod ws;
 pub use provisioning::{
-    ProvisionConnection, ProvisionOutcome, ProvisionRequest, Provisioner, decode_provision_outcome,
-    decode_provision_request, encode_provision_outcome, encode_provision_request,
+    ByRecovery, ProvisionConnection, ProvisionOutcome, ProvisionRequest, Provisioner, SetPassword,
+    decode_provision_outcome, decode_provision_request, encode_provision_outcome,
+    encode_provision_request,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use provisioning::{
@@ -226,6 +232,52 @@ pub trait Authenticator: Send + Sync + 'static {
     fn knows_recipient(&self, _device: &DeviceAddr) -> bool {
         true
     }
+
+    /// Whether `from` may send an envelope with this payload to `to`, both
+    /// registered and in one tenant. A refusal is answered as an unknown
+    /// recipient. Defaults to `true`, for the reason `knows_recipient` does;
+    /// the server uses it to hold a device its account's list does not name
+    /// to link messages (decision 0162).
+    fn may_send(&self, _from: &DeviceAddr, _to: &DeviceAddr, _payload: &[u8]) -> bool {
+        true
+    }
+
+    /// Whether `key` may be a device's records key (metadata protection,
+    /// M1). Defaults to `false`: a server that does not seal takes none, and
+    /// its devices are stored as before.
+    fn records_key_ok(&self, _key: &[u8; 32]) -> bool {
+        false
+    }
+
+    /// A message from `from` sealed, with its sender, to the records key
+    /// `key`. `None` if it cannot be (then the send is refused as too large,
+    /// which only an envelope past the limit can cause).
+    fn seal(&self, _key: &[u8; 32], _from: &DeviceAddr, _envelope: &Envelope) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The tag that marks a resend of this message while the server runs:
+    /// the same sender and envelope give the same tag, and nothing kept
+    /// lets anyone compute it again after a restart.
+    fn dedupe_tag(&self, _from: &DeviceAddr, _envelope: &Envelope) -> [u8; 32] {
+        [0; 32]
+    }
+}
+
+/// Wakes a device that is not connected when mail waits for it, through
+/// its platform's push service (decision 0162, increment 16). The server
+/// implements it; the transport calls it and stays free of tokens and of
+/// any push service.
+pub trait Waker: Send + Sync + 'static {
+    /// Take `device`'s push token, or drop it (`None`). `false` if it was
+    /// not taken: nothing is stored then.
+    fn set_push(&self, device: &DeviceAddr, push: Option<tacenta_relay::PushToken>) -> bool;
+
+    /// `device` has connected: what waits for it reaches it now.
+    fn connected(&self, device: &DeviceAddr);
+
+    /// A message was queued for `device`, which has no connection.
+    fn wake(&self, device: &DeviceAddr);
 }
 
 /// A relay, its authenticator, and the set of currently connected
@@ -239,6 +291,9 @@ pub struct Server<A: Authenticator> {
     /// When set, every accepted send and applied acknowledgement is written
     /// to it, and the reply waits until it is durable.
     journal: std::sync::OnceLock<Arc<dyn journal::Journal>>,
+    /// When set, wakes a device with no connection when mail is queued
+    /// for it, and answers `SetPush`.
+    waker: std::sync::OnceLock<Arc<dyn Waker>>,
 }
 
 /// Wrap a relay and an authenticator for sharing across connections.
@@ -248,6 +303,7 @@ pub fn server<A: Authenticator>(relay: Relay, auth: A) -> Arc<Server<A>> {
         auth,
         connected: Mutex::new(HashMap::new()),
         journal: std::sync::OnceLock::new(),
+        waker: std::sync::OnceLock::new(),
     })
 }
 
@@ -256,6 +312,13 @@ impl<A: Authenticator> Server<A> {
     /// before serving; a second call is ignored.
     pub fn set_journal(&self, journal: Arc<dyn journal::Journal>) {
         let _ = self.journal.set(journal);
+    }
+
+    /// Wake devices with no connection through `waker`, and let devices
+    /// set their push tokens with it. Set once, before serving; a second
+    /// call is ignored. Without one, `SetPush` is refused.
+    pub fn set_waker(&self, waker: Arc<dyn Waker>) {
+        let _ = self.waker.set(waker);
     }
 
     /// Snapshot the running server's relay state to bytes a caller can
@@ -297,12 +360,15 @@ pub(crate) const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 ///
 /// - `max_connections` caps how many run at once; past it a new connection
 ///   is closed at once rather than queued, so the cost of a flood is bounded.
-/// - `handshake` bounds how long a client may take to send its first frame
-///   after the server's challenge — the slow-loris a request/response
-///   service is otherwise open to.
+/// - `handshake` bounds the TLS handshake on every service, and then how long a
+///   client may take to send its first frame after the relay's challenge: the
+///   slow-loris a service is otherwise open to.
 /// - `idle` bounds the gap between requests on the request/response services
 ///   (directory, accounts, provisioning); the relay is exempt, since it
 ///   waits for pushes with nothing to read, and leans on keepalive instead.
+///   On all four it also bounds how long a reply may wait with the client
+///   taking none of it. A client that takes it slowly is served: the bound
+///   starts again with each part it takes.
 /// - `keepalive` is the OS TCP keepalive set on every accepted socket, so a
 ///   peer that vanished is reaped even on a silent long-lived connection.
 #[cfg(not(target_arch = "wasm32"))]
@@ -351,10 +417,34 @@ pub(crate) async fn read_frame_within<R: AsyncRead + Unpin>(
     }
 }
 
+/// [`write_frame`], but `TimedOut` once the peer has taken nothing for
+/// `within`. A peer that stops reading while its connection stays open would
+/// otherwise hold its slot for good: the buffers fill, the write never ends,
+/// and keepalive sees a live peer. The bound is on each part taken, not on the
+/// whole frame, so a slow client still gets a long one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn write_frame_within<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    data: &[u8],
+    within: Duration,
+) -> std::io::Result<()> {
+    let framed = framed(data)?;
+    let mut rest = framed.as_slice();
+    while !rest.is_empty() {
+        let taken = tokio::time::timeout(within, stream.write(rest)).await??;
+        if taken == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        rest = &rest[taken..];
+    }
+    tokio::time::timeout(within, stream.flush()).await?
+}
+
 /// Accept connections forever, each served by `handle`, under `limits`:
 /// keepalive on the socket, and a semaphore that closes a connection at
 /// once when the cap is reached rather than queueing it. The permit is held
-/// for the connection's life. Returns only on a fatal accept error.
+/// for the connection's life. A connection that cannot be accepted costs
+/// itself alone: whoever opens many must not be able to stop the server.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn accept_loop<F, Fut>(
     listener: TcpListener,
@@ -367,7 +457,18 @@ where
 {
     let capacity = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // One connection that ended before it was taken.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+            // No file or memory left for another. Those already open go on,
+            // and as they end there is room again.
+            Err(e) => {
+                eprintln!("tacenta-server: a connection could not be accepted: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         let Ok(permit) = capacity.clone().try_acquire_owned() else {
             // At capacity: close now rather than pile up unbounded work.
             drop(stream);
@@ -478,34 +579,41 @@ impl FrameReader {
     }
 }
 
+/// `data` behind its length prefix.
+fn framed(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    let len = u32::try_from(data.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "frame exceeds u32 length")
+    })?;
+    let mut buf = Vec::with_capacity(4 + data.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(data);
+    Ok(buf)
+}
+
 /// Write one length-prefixed frame.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     data: &[u8],
 ) -> std::io::Result<()> {
-    let len = u32::try_from(data.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "frame exceeds u32 length")
-    })?;
     // One write: the prefix and the body together, so a message-framed
     // carriage (the WebSocket) sends one message per frame and a socket
     // sends one segment.
-    let mut buf = Vec::with_capacity(4 + data.len());
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(data);
-    stream.write_all(&buf).await?;
+    stream.write_all(&framed(data)?).await?;
     stream.flush().await
 }
 
 /// Write a tagged server→client frame (`[tag][payload]`).
+#[cfg(not(target_arch = "wasm32"))]
 async fn write_tagged<W: AsyncWrite + Unpin>(
     stream: &mut W,
     tag: u8,
     payload: &[u8],
+    within: Duration,
 ) -> std::io::Result<()> {
     let mut framed = Vec::with_capacity(1 + payload.len());
     framed.push(tag);
     framed.extend_from_slice(payload);
-    write_frame(stream, &framed).await
+    write_frame_within(stream, &framed, within).await
 }
 
 /// Authenticate a connection, then serve its requests as the
@@ -528,19 +636,19 @@ where
     // post-handshake loop is not bounded this way — it waits for pushes with
     // nothing to read — so keepalive reaps a dead peer there instead.
     let challenge = server.auth.challenge();
-    write_frame(&mut stream, &challenge).await?;
+    write_frame_within(&mut stream, &challenge, limits.handshake).await?;
     let Some(auth_frame) = read_frame_within(&mut stream, limits.handshake).await? else {
         return Ok(());
     };
     let Some((device, signature)) = decode_auth(&auth_frame) else {
-        write_frame(&mut stream, &[0]).await?;
+        write_frame_within(&mut stream, &[0], limits.handshake).await?;
         return Ok(());
     };
     if !server.auth.verify(&device, &challenge, &signature) {
-        write_frame(&mut stream, &[0]).await?;
+        write_frame_within(&mut stream, &[0], limits.handshake).await?;
         return Ok(());
     }
-    write_frame(&mut stream, &[1]).await?;
+    write_frame_within(&mut stream, &[1], limits.handshake).await?;
 
     // Register this device's push channel for the duration of the
     // connection, cleaning up on exit.
@@ -550,7 +658,11 @@ where
         .lock()
         .expect("connected mutex poisoned")
         .insert(device.clone(), push_tx.clone());
-    let result = serve_authenticated(&mut stream, &server, &device, &mut push_rx).await;
+    if let Some(waker) = server.waker.get() {
+        waker.connected(&device);
+    }
+    let result =
+        serve_authenticated(&mut stream, &server, &device, &mut push_rx, limits.idle).await;
     // Remove only this connection's registration: a device that signed in
     // again while this connection was still draining has replaced it, and
     // that live registration must not be evicted by the stale one's exit.
@@ -574,11 +686,13 @@ where
 /// when the frame is half read. It goes through a [`FrameReader`] for that
 /// reason: the reader keeps the bytes it has, and the next pass through the
 /// loop carries on with the same frame.
+#[cfg(not(target_arch = "wasm32"))]
 async fn serve_authenticated<S, A>(
     stream: &mut S,
     server: &Arc<Server<A>>,
     device: &DeviceAddr,
     push_rx: &mut mpsc::UnboundedReceiver<()>,
+    idle: Duration,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -590,6 +704,45 @@ where
             frame = frames.next(stream) => {
                 let Some(frame) = frame? else { return Ok(()) };
                 let Some(request) = decode_request(&frame) else { return Ok(()) };
+                // A push token is the waker's, never the relay's.
+                if let Request::SetPush { push } = request {
+                    let accepted = server
+                        .waker
+                        .get()
+                        .is_some_and(|waker| waker.set_push(device, push));
+                    let response = encode_response(&Response::PushSet { accepted });
+                    write_tagged(stream, TAG_RESPONSE, &response, idle).await?;
+                    continue;
+                }
+                // A records key: checked here, where the crypto is,
+                // then kept by the relay with the device's backlog sealed to
+                // it, all under the relay's lock and journaled as one change.
+                if let Request::SetRecordsKey { key } = request {
+                    let mut recorded = None;
+                    let accepted = server.auth.records_key_ok(&key) && {
+                        let mut relay = server.relay.lock().expect("relay mutex poisoned");
+                        // The same key again (a client gives it on every
+                        // connection): nothing changes, nothing is journaled.
+                        if relay.records_key(device) == Some(&key) {
+                            true
+                        } else {
+                            let sealed = relay.reseal(device, |m| {
+                                server.auth.seal(&key, &m.from, &m.envelope)
+                            });
+                            let sealed = sealed && relay.set_records_key(device, key);
+                            if sealed && let Some(journal) = server.journal.get() {
+                                recorded = Some(journal.record_relay(device, &frame));
+                            }
+                            sealed
+                        }
+                    };
+                    if let (Some(seq), Some(journal)) = (recorded, server.journal.get()) {
+                        journal.durable(seq).await?;
+                    }
+                    let response = encode_response(&Response::RecordsKeySet { accepted });
+                    write_tagged(stream, TAG_RESPONSE, &response, idle).await?;
+                    continue;
+                }
                 // The recipient of a Send is who we may need to wake.
                 let recipient = match &request {
                     Request::Send { to, .. } => Some(to.clone()),
@@ -612,16 +765,75 @@ where
                 // refused exactly as an unregistered one, before the relay sees
                 // it: a sender learns nothing about who exists there, and
                 // nothing is queued for them.
+                let payload = match &request {
+                    Request::Send { envelope, .. } => envelope.payload.as_slice(),
+                    _ => &[],
+                };
                 let unknown = recipient.as_ref().is_some_and(|to| {
-                    !same_tenant(&device.user, &to.user) || !server.auth.knows_recipient(to)
+                    !same_tenant(&device.user, &to.user)
+                        || !server.auth.knows_recipient(to)
+                        || !server.auth.may_send(device, to, payload)
                 });
                 let mut recorded = None;
+                let mut queued = false;
                 let response = if unknown {
                     encode_response(&Response::UnknownRecipient)
                 } else {
                     let mut relay = server.relay.lock().expect("relay mutex poisoned");
-                    let response = relay.handle(device, request);
-                    if let Some(journal) = server.journal.get() {
+                    // To a device with a records key, the message is sealed
+                    // with its sender and stored as an item: the relay,
+                    // its snapshot and the journal hold no sender for it.
+                    let key = match &request {
+                        Request::Send { to, .. } => relay.records_key(to).copied(),
+                        _ => None,
+                    };
+                    let response = match (key, &request) {
+                        (Some(key), Request::Send { to, envelope }) => {
+                            let tag = server.auth.dedupe_tag(device, envelope);
+                            let probe = tacenta_relay::Held::Sealed(tacenta_relay::SealedItem {
+                                item: Vec::new(),
+                                tag: Some(tag),
+                            });
+                            if envelope.payload.len() + device.user.len()
+                                > tacenta_relay::MAX_ENVELOPE_BYTES
+                            {
+                                Response::TooLarge
+                            } else if relay.is_waiting(to, &probe) {
+                                // A resend: accepted, stored once, journaled
+                                // once (decision 0155). Its first copy may
+                                // not be durable yet: the reply waits for
+                                // everything recorded so far, as a plain
+                                // resend's does.
+                                if let Some(journal) = server.journal.get() {
+                                    recorded = journal.recorded();
+                                }
+                                Response::Ok
+                            } else {
+                                match server.auth.seal(&key, device, envelope) {
+                                    None => Response::TooLarge,
+                                    Some(item) => {
+                                        let result = relay.enqueue_sealed(to, item.clone(), Some(tag));
+                                        let response = match result {
+                                            tacenta_relay::Enqueued::Ok => Response::Ok,
+                                            tacenta_relay::Enqueued::QueueFull => Response::QueueFull,
+                                            tacenta_relay::Enqueued::TooLarge => Response::TooLarge,
+                                        };
+                                        if response == Response::Ok
+                                            && let Some(journal) = server.journal.get()
+                                        {
+                                            recorded = Some(journal.record_sealed(to, &item));
+                                        }
+                                        response
+                                    }
+                                }
+                            }
+                        }
+                        _ => relay.handle(device, request),
+                    };
+                    queued = recipient.is_some() && response == Response::Ok;
+                    if key.is_some() {
+                        // Journaled above, as the sealed item.
+                    } else if let Some(journal) = server.journal.get() {
                         if matches!(
                             (&recipient, &response),
                             (Some(_), Response::Ok) | (None, Response::Acked { accepted: true })
@@ -632,6 +844,9 @@ where
                         } else if matches!(
                             &response,
                             Response::Delivered { messages, .. } if !messages.is_empty()
+                        ) || matches!(
+                            &response,
+                            Response::DeliveredSealed { items, .. } if !items.is_empty()
                         ) {
                             // **A poll hands out only what is durable.** A
                             // message is in the relay from the moment its send
@@ -655,16 +870,16 @@ where
                 if let (Some(seq), Some(journal)) = (recorded, server.journal.get()) {
                     journal.durable(seq).await?;
                 }
-                write_tagged(stream, TAG_RESPONSE, &response).await?;
+                write_tagged(stream, TAG_RESPONSE, &response, idle).await?;
                 // Only wake a recipient we actually enqueued for.
                 if let Some(recipient) = recipient.filter(|_| !unknown) {
-                    notify(server, &recipient);
+                    notify(server, device, &recipient, queued);
                 }
             }
             push = push_rx.recv() => {
                 // `None` cannot occur while this task holds the sender.
                 if push.is_some() {
-                    write_tagged(stream, TAG_PUSH, &[]).await?;
+                    write_tagged(stream, TAG_PUSH, &[], idle).await?;
                 }
             }
         }
@@ -672,15 +887,33 @@ where
 }
 
 /// Wake a device's connection if it is connected. A closed receiver
-/// (a race with disconnect) is harmless.
-fn notify<A: Authenticator>(server: &Arc<Server<A>>, device: &DeviceAddr) {
-    if let Some(tx) = server
+/// (a race with disconnect) is harmless. A device with no connection, for
+/// which a message was `queued`, is handed to the waker, if there is one;
+/// not for a message from the same account's other device. Nothing in one is
+/// news to the person, it would use up the few wakes the push services
+/// allow, and it would tell them when the person writes on the computer.
+#[cfg(not(target_arch = "wasm32"))]
+fn notify<A: Authenticator>(
+    server: &Arc<Server<A>>,
+    from: &DeviceAddr,
+    device: &DeviceAddr,
+    queued: bool,
+) {
+    let live = match server
         .connected
         .lock()
         .expect("connected mutex poisoned")
         .get(device)
     {
-        let _ = tx.send(());
+        Some(tx) => tx.send(()).is_ok(),
+        None => false,
+    };
+    if !live
+        && queued
+        && from.user != device.user
+        && let Some(waker) = server.waker.get()
+    {
+        waker.wake(device);
     }
 }
 
@@ -732,9 +965,9 @@ pub async fn serve_tls_with_limits<A: Authenticator>(
 ) -> std::io::Result<()> {
     accept_loop(listener, limits, move |tcp, _peer| {
         let server = server.clone();
-        let acceptor = tls.acceptor.clone();
+        let tls = tls.clone();
         async move {
-            if let Ok(stream) = acceptor.accept(tcp).await {
+            if let Some(stream) = tls.accept(tcp, limits.handshake).await {
                 let _ = serve_connection(stream, server, limits).await;
             }
         }
@@ -940,6 +1173,17 @@ impl Connection {
         })
     }
 
+    /// Close the connection now: the reader stops and the server sees the
+    /// stream end, so it treats the device as gone (and may wake it by push,
+    /// decision 0162 increment 16) rather than as connected. Every later
+    /// request fails with `BrokenPipe`.
+    pub async fn close(&mut self) {
+        // Dropping the old stop sender ends the reader task.
+        self._stop = tokio::sync::oneshot::channel().0;
+        let _ = self.write.shutdown().await;
+        self.torn = true;
+    }
+
     /// Send an encoded request frame and await the encoded response.
     /// The caller encodes/decodes with `tacenta_relay`'s protocol
     /// functions; this only moves bytes.
@@ -1121,6 +1365,11 @@ mod tests {
         fn record_relay(&self, _device: &DeviceAddr, request: &[u8]) -> u64 {
             let mut r = self.recorded.lock().unwrap();
             r.push(request.to_vec());
+            r.len() as u64
+        }
+        fn record_sealed(&self, _to: &DeviceAddr, item: &[u8]) -> u64 {
+            let mut r = self.recorded.lock().unwrap();
+            r.push(item.to_vec());
             r.len() as u64
         }
         fn recorded(&self) -> Option<u64> {
@@ -1474,6 +1723,133 @@ mod tests {
         assert_eq!(
             next.expect_err("the connection is unusable").kind(),
             std::io::ErrorKind::BrokenPipe
+        );
+    }
+}
+
+#[cfg(test)]
+/// Metadata protection, M1 (code read 1, MA-1): a resend to a device with a
+/// records key, matched by its tag while the first copy's record is not yet
+/// durable, is not answered until it is, as a plain resend is not.
+mod records_resend {
+    use super::*;
+    use tacenta_relay::{Request, decode_response, encode_request};
+    use tacenta_wire::{Envelope, Kind};
+
+    struct KeyAuth;
+    impl Authenticator for KeyAuth {
+        fn challenge(&self) -> Vec<u8> {
+            b"c".to_vec()
+        }
+        fn verify(&self, device: &DeviceAddr, _c: &[u8], s: &[u8]) -> bool {
+            s == device.user.as_bytes()
+        }
+        fn records_key_ok(&self, _k: &[u8; 32]) -> bool {
+            true
+        }
+        fn seal(&self, _k: &[u8; 32], from: &DeviceAddr, e: &Envelope) -> Option<Vec<u8>> {
+            let mut v = vec![0xEE];
+            v.extend_from_slice(from.user.as_bytes());
+            v.extend_from_slice(&e.payload);
+            Some(v)
+        }
+        fn dedupe_tag(&self, from: &DeviceAddr, e: &Envelope) -> [u8; 32] {
+            let mut t = [0u8; 32];
+            t[0] = from.device as u8;
+            t[1] = e.payload[0];
+            t
+        }
+    }
+    fn sign_as(d: &DeviceAddr) -> impl FnOnce(&[u8]) -> Vec<u8> {
+        let u = d.user.clone();
+        move |_| u.into_bytes()
+    }
+
+    struct Gated {
+        n: std::sync::Mutex<u64>,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+    impl journal::Journal for Gated {
+        fn record_relay(&self, _d: &DeviceAddr, _r: &[u8]) -> u64 {
+            let mut n = self.n.lock().unwrap();
+            *n += 1;
+            *n
+        }
+        fn record_sealed(&self, _d: &DeviceAddr, _i: &[u8]) -> u64 {
+            let mut n = self.n.lock().unwrap();
+            *n += 1;
+            *n
+        }
+        fn recorded(&self) -> Option<u64> {
+            let n = *self.n.lock().unwrap();
+            (n > 0).then_some(n)
+        }
+        fn durable(&self, _s: u64) -> journal::Durable<'_> {
+            let mut rx = self.open.subscribe();
+            Box::pin(async move {
+                while !*rx.borrow_and_update() {
+                    rx.changed().await.map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// A resend that arrives on a second connection while the first send's
+    /// record is not yet durable. `keyed`: bob has a records key.
+    async fn resend_answered_early(keyed: bool) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut relay = Relay::new();
+        let bob = DeviceAddr::new("+bob", 1);
+        let alice = DeviceAddr::new("+alice", 1);
+        if keyed {
+            assert!(relay.set_records_key(&bob, [9; 32]));
+        }
+        let j = Arc::new(Gated {
+            n: std::sync::Mutex::new(0),
+            open: tokio::sync::watch::channel(false).0,
+        });
+        let hub = server(relay, KeyAuth);
+        hub.set_journal(j.clone());
+        tokio::spawn(serve(listener, hub));
+        let send = encode_request(&Request::Send {
+            to: bob.clone(),
+            envelope: Envelope {
+                kind: Kind::Dm,
+                payload: vec![0x42, 1],
+            },
+        });
+        // First copy: held (journal closed); the client gives up on it.
+        let mut c1 = Connection::connect_as(addr, &alice, sign_as(&alice))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(300), c1.request(&send)).await;
+        assert!(first.is_err(), "the first copy is held");
+        drop(c1);
+        // The resend on a fresh connection, journal still closed.
+        let mut c2 = Connection::connect_as(addr, &alice, sign_as(&alice))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_millis(300), c2.request(&send)).await;
+        match second {
+            Ok(Ok(r)) => {
+                let _ = decode_response(&r);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_resend_waits_for_the_first_copy() {
+        assert!(!resend_answered_early(false).await);
+    }
+    #[tokio::test]
+    async fn a_sealed_resend_waits_for_the_first_copy() {
+        assert!(
+            !resend_answered_early(true).await,
+            "sealed resend answered Ok before durable"
         );
     }
 }

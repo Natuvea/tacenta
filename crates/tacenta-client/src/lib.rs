@@ -2,32 +2,52 @@
 //!
 //! An app uses a small surface (decision 0157). A [`Tenant`] connects with
 //! the tenant's API key, signs users up, and signs a user in; the
-//! [`Client`] it returns finds people, sends, yields what arrives, and shuts
-//! down. State is kept as
-//! [`KeepState`] says, sealed; delivery, resends, reconnects and recovery
-//! from an older state happen inside.
+//! [`Client`] it returns sends to the people the phone checked, yields what
+//! arrives, and shuts down. Every account is a phone's (decision 0162): the
+//! phone signs up with its account key ([`Tenant::sign_up`]), and a computer
+//! signs in for the phone to add. State is kept as [`KeepState`] says,
+//! sealed; delivery, resends, reconnects and recovery from an older state
+//! happen inside.
 //!
 //! ```no_run
 //! # async fn f() -> Result<(), tacenta_client::Error> {
 //! use std::sync::Arc;
-//! use tacenta_client::{FileStateSink, Incoming, KeepState, OsKeychainStore, Tenant};
-//! let tenant = Tenant::connect("tct_your_api_key").await?;
-//! tenant.sign_up("alice", "correct horse").await?;
-//! let keep = KeepState {
-//!     sink: Arc::new(FileStateSink::new("alice.state")),
-//!     store: Arc::new(OsKeychainStore::new("com.example.alice")?),
+//! use tacenta_client::{
+//!     ComputerSignIn, FileStateSink, Incoming, KeepState, Tenant, TpmStore,
 //! };
-//! let alice = tenant.sign_in("alice", "correct horse", Some(keep)).await?;
-//! if let Some(bob) = alice.find("bob").await? {
-//!     alice.send(&bob, "hello").await?;
+//! let tenant = Tenant::connect("tct_your_api_key").await?;
+//! // Sealed under a key in this computer's TPM chip, opened with a PIN the
+//! // chip limits guesses on (Linux and Windows).
+//! let keep = KeepState {
+//!     sink: Arc::new(FileStateSink::new("alice/state")),
+//!     store: Arc::new(TpmStore::new("alice/chip".as_ref(), "com.example.alice", "20261221")?),
+//! };
+//! let alice = match tenant.sign_in_computer("alice", "her computer password", Some(keep)).await? {
+//!     ComputerSignIn::Ready(client) => client,
+//!     ComputerSignIn::Link(link) => {
+//!         println!("scan this with your phone: {}", link.code());
+//!         loop {
+//!             if let Some(client) = link.finish().await? {
+//!                 break client;
+//!             }
+//!             // show link.numbers() for the person to compare, then wait
+//!         }
+//!     }
+//! };
+//! if let Some(bob) = alice.contacts().list().await?.into_iter().next() {
+//!     alice.send(&bob.user, "hello").await?;
 //! }
 //! let mut messages = alice.messages();
 //! while let Some(item) = messages.next().await {
 //!     match item? {
+//!         // Someone wrote to you.
 //!         Incoming::Message(m) => println!("{}: {:?}", m.from, m.content),
+//!         // You wrote it on your other device.
+//!         Incoming::Sent { to, content, .. } => println!("you to {to}: {content:?}"),
+//!         // It arrived.
+//!         Incoming::Delivered { to, id } => println!("message {id} reached {to}"),
 //!         Incoming::Unreadable { from } => println!("a message from {from} could not be read"),
 //!         Incoming::SessionsReset => println!("this device's conversations were reset"),
-//!         _ => {}
 //!     }
 //! }
 //! # Ok(()) }
@@ -37,7 +57,7 @@
 //! the other heads' bindings and for tests, and is hidden from the
 //! documentation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -48,30 +68,48 @@ use rand::TryRngCore as _;
 // is what makes it a client of the seam rather than of any one provider.
 use tacenta_core::crypto::{Address as PeerAddress, CryptoProvider, DefaultProvider, Failure};
 use tacenta_core::persist::{SealError, seal, unseal};
-use tacenta_relay::{Request, Response, decode_response, encode_request};
-use tacenta_transport::{Connection, DirConnection};
+use tacenta_relay::{Request, Response, StoredMessage, decode_response, encode_request};
+use tacenta_transport::Connection;
 use tacenta_wire::{Envelope, Kind};
 
 mod secure_store;
 
 mod delivery;
 pub use secure_store::{SecureStore, SecureStoreError};
-// Through the system's keychain tools: native targets only.
+// A store's counter, through the system's keychain tools: native targets only.
 #[cfg(not(target_arch = "wasm32"))]
 mod os_keychain;
+// A computer's key in its security chip (decision 0162, increment 8): the
+// TPM on Linux and Windows, the Secure Enclave on a Mac.
 #[cfg(not(target_arch = "wasm32"))]
-pub use os_keychain::OsKeychainStore;
+mod mac_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod tpm_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub use mac_store::TouchIdStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tpm_store::{TpmStore, tpm_shortest_pin, valid_pin};
 mod dial;
 use dial::Dialer;
+mod directory;
 #[doc(hidden)]
 pub use dial::{ByteStream, Connecting, Connector};
+use directory::Directory;
 mod tenant;
 #[doc(hidden)]
 pub use tacenta_discovery::{ServiceDocument, Tls, WELL_KNOWN_PATH};
 #[doc(hidden)]
 pub use tenant::{Endpoints, TenantHandle};
+mod contact_rules;
+pub use contact_rules::{CheckedBy, Met};
+mod backup;
 mod content;
 mod facade;
+mod list_frame;
+mod moving;
+pub use backup::BackupState;
+mod new_card;
+mod password;
 pub use content::{Content, Location, PaymentRequest};
 /// The frame body for `content`, or why it cannot be sent (decision 0159).
 /// For the Node head, which drives the engine itself.
@@ -84,7 +122,20 @@ pub fn encode_content(content: &Content) -> std::result::Result<Vec<u8>, &'stati
 pub fn decode_content(body: &[u8]) -> Content {
     content::decode(body)
 }
+#[cfg(feature = "test-signer")]
+#[doc(hidden)]
+pub use facade::SoftwareAccountSigner;
+pub use facade::{
+    AccountSigner, Alert, Backup, CallCheck, ComputerLink, ComputerSignIn, ContactChecks, Devices,
+    NewWords, PasswordWith, PendingCheck, PendingLink, PhoneMove, Profile,
+};
 pub use facade::{Address, Client, Incoming, KeepState, Message, Messages, Tenant};
+#[doc(hidden)]
+pub use tacenta_devicelist::LinkError;
+#[doc(hidden)]
+pub use tacenta_devicelist::SignError;
+#[doc(hidden)]
+pub use tacenta_devicelist::{CodeError, RecoveryKey, RecoveryWords, SignedList, WordsError};
 
 #[doc(hidden)]
 pub use tacenta_accounts::{AccountResponse, SignupReason};
@@ -92,6 +143,7 @@ pub use tacenta_accounts::{AccountResponse, SignupReason};
 pub use tacenta_directory::DirResponse;
 #[doc(hidden)]
 pub use tacenta_relay::DeviceAddr;
+pub use tacenta_relay::{Platform as PushPlatform, PushToken};
 #[doc(hidden)]
 pub use tacenta_transport::{ClientTls, ProvisionOutcome};
 
@@ -131,8 +183,25 @@ pub struct AccountConfig {
     pub identifier: String,
     /// The user's password.
     pub password: String,
-    /// This client's device number.
+    /// This client's device number, or `0` for a fresh sign-in to have the
+    /// server assign one never used under the account before (decision 0162,
+    /// G1); the client's [`address`](Client::address) then carries it.
     pub device: u8,
+}
+
+/// How a sign-in proves itself to the provisioning service (decision 0162).
+pub(crate) enum SignInBy {
+    /// A session from the username and password.
+    Password,
+    /// A phone the account's list names, coming back as the number it is
+    /// bound as: `tenant/username`. No password (increment 12).
+    Phone(String),
+    /// A new phone, by the recovery key the secret words make (increments
+    /// 12 and 14): the server checks it against the card the username's
+    /// list names, so no account id is needed.
+    Words {
+        key: Arc<tacenta_devicelist::RecoveryKey>,
+    },
 }
 
 /// Redacts the two secrets: a config in a log line or a crash breadcrumb
@@ -154,10 +223,176 @@ impl std::fmt::Debug for AccountConfig {
 
 /// The most bytes one `send` accepts: the relay's per-message envelope
 /// limit less room for the envelope's own header and the ciphertext's
-/// overhead. Larger is refused as [`ErrorKind::InvalidArgument`] before any
-/// ratchet step, on every head.
+/// overhead. The largest overhead is a first message's handshake, about
+/// 1.9 KiB (its ML-KEM ciphertext alone is 1088 bytes); 4 KiB leaves room
+/// for that and for what decision 0162 adds outside the encryption. Larger
+/// is refused as [`ErrorKind::InvalidArgument`] before any ratchet step, on
+/// every head; `tests/message_size.rs` sends one at the limit both ways.
 #[doc(hidden)]
-pub const MAX_MESSAGE_BYTES: usize = tacenta_relay::MAX_ENVELOPE_BYTES - 1024;
+pub const MAX_MESSAGE_BYTES: usize = tacenta_relay::MAX_ENVELOPE_BYTES - ENVELOPE_RESERVE;
+
+/// What encryption, padding and an attached list may add to a message.
+const ENVELOPE_RESERVE: usize = 4096;
+
+/// How long closing the connection waits for copies still to go.
+const CLOSE_COPIES_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A contact's list is fetched at most this often, whatever their messages
+/// claim (decision 0162, increment 6).
+const FETCH_EVERY_MINUTES: u64 = 60;
+
+/// What starts a call check's message in an envelope's payload (decision
+/// 0162, path B): never a core message's 0x01, nor a list frame's "MD1".
+const CALL_PREFIX: &[u8; 3] = b"CK1";
+
+/// How long after a person starts a call check its messages are taken.
+const CALL_WINDOW_MINUTES: u64 = 10;
+
+/// What starts a link message in an envelope's payload (decision 0162,
+/// increment 9). The server carries nothing else for a device its account's
+/// list does not name.
+const LINK_PREFIX: &[u8; 3] = b"LK1";
+
+/// Whole minutes on the clock before a new device makes a new code after
+/// its phone stopped a link: between one and two minutes (decision 0162).
+const LINK_STOP_WAIT_MINUTES: u64 = 2;
+
+/// A linked computer's age, by its own clock against the list naming it,
+/// at which it tells the person to open the app on the phone (12 days),
+/// and at which it stops sending (13 days: a day's margin for contacts'
+/// clocks, which stop at 14).
+const COMPUTER_WARNS_MINUTES: u64 = 12 * 24 * 60;
+const COMPUTER_STOPS_MINUTES: u64 = 13 * 24 * 60;
+
+/// Where a linked computer stands, from [`TacentaClient::computer_state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum ComputerState {
+    /// Signed in.
+    SignedIn,
+    /// 12 days since the phone last signed its list: "Open the app on your
+    /// phone to stay signed in here."
+    EndingSoon,
+    /// 13 days: "This computer is signed out. Open the app on your phone
+    /// to sign it back in." Sends are refused.
+    SignedOut,
+    /// The phone removed this computer, or linked another in its place:
+    /// "This computer was signed out by your phone." Its state is gone; it
+    /// can be added again as a new computer.
+    Removed,
+    /// The person signed this computer out here. Its state is gone.
+    SignedOutHere,
+}
+
+/// From this long after the phone's list was dated, the phone asks to keep
+/// its computer signed in: "Stay signed in on [name]?" (decision 0162,
+/// increment 11). Renewing then keeps the computer for 14 days more.
+const RENEW_ASK_MINUTES: u64 = 7 * 24 * 60;
+
+/// A list's date is kept to the day (decision 0172).
+const LIST_DATE_MINUTES: u64 = 24 * 60;
+
+/// How often a computer asks the directory whether its list still names it.
+const LISTED_CHECK_MINUTES: u64 = 1;
+
+/// How a typed link code ended, from [`TacentaClient::confirm_link`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum LinkOutcome {
+    /// The numbers matched and the new list naming the computer is stored.
+    Linked,
+    /// They did not match: let the person type them once more.
+    TryAgain,
+    /// They did not match twice, or were typed too late: the link is over
+    /// on this phone, and the new device is told if it can still be reached.
+    Stopped,
+}
+
+/// The phone linking a computer (decision 0162, increment 9).
+struct PhoneSideLink {
+    link: tacenta_devicelist::PhoneLink,
+    /// What this phone sent to start it, to send again as it was.
+    hello: tacenta_devicelist::LinkMessage,
+    /// The device being linked: the computer, or the new phone.
+    computer: DeviceAddr,
+    started: u64,
+    /// On a `phone` link: the new phone's sealed proposal, opened only
+    /// once the numbers match (increment 12).
+    sealed_in: Option<Vec<u8>>,
+}
+
+/// This device waiting to be linked by its phone.
+struct DeviceSideLink {
+    link: tacenta_devicelist::NewDeviceLink,
+    /// The phone whose hello was taken.
+    phone: Option<DeviceAddr>,
+    /// How often [`TacentaClient::finish_link`] was asked since then.
+    asked: u32,
+}
+
+/// A device waiting to be linked fetches the account's list each time it is
+/// asked this often, and then every [`LINK_ASKS_EVERY`]th time. Apps ask each
+/// second for up to ten minutes, and the directory allows the whole account,
+/// its phone included, a limited number of lookups an hour.
+const LINK_ASKS_AT_ONCE: u32 = 60;
+const LINK_ASKS_EVERY: u32 = 5;
+
+/// How a call check ended, from [`TacentaClient::confirm_call_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum CallOutcome {
+    /// The numbers matched: the person is checked.
+    Checked,
+    /// They did not match: let the person type them once more.
+    TryAgain,
+    /// They did not match twice: "Something is wrong with this call. Meet
+    /// up and scan codes instead." Only scanning works for this person now.
+    NoMatch,
+}
+
+/// A checked person, from [`TacentaClient::checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct Checked {
+    /// `tenant/username`.
+    pub user: String,
+    /// How they were last checked; `None` for a check kept before notes.
+    pub by: Option<CheckedBy>,
+    /// Where, as the person said.
+    pub met: Option<Met>,
+    /// The day, `YYYY-MM-DD` (UTC).
+    pub on: Option<String>,
+    /// They moved to a new phone with their secret words alone: nothing is
+    /// sent to them, and nothing new from them is shown, until a person
+    /// checks them again; what is sent meanwhile waits (increment 13).
+    pub held: bool,
+}
+
+/// `YYYY-MM-DD` for a count of days since 1970-01-01 (the civil-from-days
+/// calculation, proleptic Gregorian).
+fn civil_date(days: u32) -> String {
+    let z = i64::from(days) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// A call check this phone's person started (decision 0162, path B).
+#[derive(Debug)]
+struct PendingCall {
+    check: tacenta_devicelist::CallCheck,
+    started: u64,
+    tries: u8,
+}
 
 /// The signal a client pings when mail may be waiting; see
 /// [`Client::mail`]. Cheap to clone and hold apart from the client.
@@ -226,11 +461,38 @@ pub struct Received {
     /// compute it: the relay, which holds the ciphertext, cannot match an
     /// app's stored id to the traffic it carried.
     pub id: String,
+    /// Set on a copy of a message this person sent from their other device:
+    /// the friend it went to (`tenant/username`). Nobody wrote it to this
+    /// device, and `id` is then the one `send` returned on the other device.
+    pub sent_to: Option<String>,
 }
 
 /// A sent message's id as an app sees it: 32 lowercase hex digits.
 fn id_hex(id: &delivery::MsgId) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a relay connection seals what it stores for this device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Records {
+    /// Not asked on this connection yet.
+    Unasked,
+    /// The server took this device's records key: polls come sealed.
+    Sealed,
+    /// The server does not seal (it refused the key, or is older and closed
+    /// the connection on the request): polls come plain, as before.
+    Plain,
+}
+
+/// A sealed item opened under this device's records key, as the message and
+/// sender it holds; `None` if it does not open or does not read.
+fn open_stored(key: &tacenta_core::records::RecordsKey, sealed: &[u8]) -> Option<StoredMessage> {
+    let item = tacenta_core::records::open_from(key, sealed)?;
+    let (user, device, envelope) = tacenta_core::records::decode_item(&item)?;
+    Some(StoredMessage {
+        from: DeviceAddr::new(user, device),
+        envelope: tacenta_wire::decode(envelope)?,
+    })
 }
 
 /// The key a device's message ids are made under: SHA-256 over a label and
@@ -338,6 +600,90 @@ fn decrypt_inbox(wrap_key: &[u8; 32], sealed: &[u8]) -> Option<zeroize::Zeroizin
 /// The associated data of a v9 state's encrypted part.
 const STATE_AD: &[u8] = b"tacenta sealed state v9";
 
+/// Whether `typed` (each word, or its first four letters) is `words`, the
+/// words made for `account` (decision 0162). `InvalidArgument` if not.
+#[doc(hidden)]
+pub fn confirm_words(
+    account: &[u8; tacenta_devicelist::ACCOUNT_LEN],
+    words: &tacenta_devicelist::RecoveryWords,
+    typed: &[String],
+) -> Result<()> {
+    let parsed = tacenta_devicelist::RecoveryWords::parse(account, typed)
+        .map_err(|_| Error::InvalidArgument("these are not the words shown"))?;
+    if parsed.words() != words.words() {
+        return Err(Error::InvalidArgument("these are not the words shown"));
+    }
+    Ok(())
+}
+
+/// The handle a person means by `typed` when `me` (`tenant/user`) checks
+/// them: trimmed and lowercased, as the account service stores usernames,
+/// and in `me`'s tenant unless it names one. So "Bob", " bob" and
+/// "ACME/bob" are all `acme/bob`.
+#[doc(hidden)]
+pub fn contact_handle(me: &str, typed: &str) -> String {
+    let typed = typed.trim().to_lowercase();
+    match (typed.contains('/'), me.split_once('/')) {
+        (false, Some((tenant, _))) => format!("{tenant}/{typed}"),
+        _ => typed,
+    }
+}
+
+/// The person a message goes to, as an app names them: `bob`, or
+/// `acme/bob` as `contacts.list` and [`Message::from`] give it. The engine
+/// finds their devices itself, so the number here stands for no device of
+/// theirs. A device's address (`acme/bob/1`) is refused: a message goes to
+/// a person, never to one of their devices. So is this account's own name:
+/// `me` is that name, or the address of one of its devices.
+#[doc(hidden)]
+pub fn person_to_send_to(me: &str, typed: &str) -> Result<DeviceAddr> {
+    let user = contact_handle(me, typed);
+    if !tacenta_devicelist::valid_user(&user) {
+        return Err(Error::InvalidArgument(
+            "send takes a person, such as bob or acme/bob, not a device's address",
+        ));
+    }
+    let own = me
+        .strip_prefix(user.as_str())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if own {
+        return Err(Error::InvalidArgument(
+            "send takes another person: this name is your own",
+        ));
+    }
+    Ok(DeviceAddr::new(user, 1))
+}
+
+/// An [`AccountSigner`] as the device-list code signs with one.
+struct ChipSigner<'a>(&'a dyn AccountSigner);
+
+impl tacenta_devicelist::Signer for ChipSigner<'_> {
+    fn public(&self) -> [u8; tacenta_devicelist::KEY_LEN] {
+        // A key of another length names no key: the list then does not
+        // encode, which is refused before the chip is asked to sign.
+        self.0
+            .public_key()
+            .try_into()
+            .unwrap_or([0; tacenta_devicelist::KEY_LEN])
+    }
+    fn sign(
+        &self,
+        label: tacenta_devicelist::Label,
+        body: &[u8],
+    ) -> std::result::Result<[u8; tacenta_devicelist::SIG_LEN], tacenta_devicelist::SignError> {
+        let der = self.0.sign(&label.message(body))?;
+        tacenta_devicelist::signature_from_der(&der).ok_or_else(|| {
+            tacenta_devicelist::SignError::Malformed("the signature is not X9.62 DER".to_owned())
+        })
+    }
+}
+
+/// The associated data of a v10 state's encrypted part: its own, so a v10
+/// state cannot be opened as v9. The v9 reader would also refuse the
+/// contacts left over at the end of the body; this keeps that from resting
+/// on the parser, and no test tells the two apart.
+const STATE_AD_V10: &[u8] = b"tacenta sealed state v10";
+
 /// The associated data of an encrypted pending identity.
 const PENDING_AD: &[u8] = b"tacenta pending identity v2";
 
@@ -371,13 +717,18 @@ fn decode_inbox(b: &[u8]) -> Option<(Vec<Received>, delivery::Delivery)> {
             ),
             plaintext: plaintext.to_vec(),
             id: std::str::from_utf8(id).ok()?.to_owned(),
+            sent_to: None,
         });
         rest = r;
     }
     if rest.is_empty() {
         return Some((out, delivery::Delivery::default()));
     }
-    Some((out, delivery::Delivery::decode(rest)?))
+    let (delivery, sent) = delivery::Delivery::decode(rest, count)?;
+    for (at, user) in sent {
+        out.get_mut(at as usize)?.sent_to = Some(user);
+    }
+    Some((out, delivery))
 }
 
 /// Where the app saves this client's state (decision 0153). The client calls
@@ -449,6 +800,88 @@ pub struct Undecryptable {
     pub reason: UndecryptableReason,
 }
 
+/// What a relay could do to a frame on the way, for tests of what reaches
+/// the recipient (decision 0162, increment 6). Not in shipped builds.
+#[cfg(feature = "test-signer")]
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct FrameTamper {
+    /// The directory gives no number for this phone's computer.
+    pub hide_computer_number: bool,
+    /// Refuse this many sends of the records, as a full queue would.
+    pub refuse_records: u32,
+    /// Drop the attached list.
+    pub strip_list: bool,
+    /// Claim this version of the sender's list instead.
+    pub claim_version: Option<u64>,
+    /// Attach this list instead of the sender's own.
+    pub attach: Option<tacenta_devicelist::SignedList>,
+    /// Change the value in this device's call-check reveals, as a server
+    /// in the middle that chose it late would.
+    pub break_reveal: bool,
+    /// On a new phone: have the key with this secret, not the card, sign
+    /// the handover in the proposal, as someone without the words would
+    /// (increment 12).
+    pub move_card: Option<[u8; 32]>,
+    /// On a new phone: leave the computer out of the proposed list.
+    pub move_drop_computer: bool,
+    /// Once: the directory takes this phone's next published list, and its
+    /// answer never comes back.
+    pub lose_answer: bool,
+    /// Attach this handover with the list.
+    pub attach_handover: Option<tacenta_devicelist::Handover>,
+}
+
+/// Records a phone's computer could not be sent.
+#[derive(Clone, Copy)]
+struct RecordsRefused {
+    /// The computer, and the digest of the records.
+    of: (u32, [u8; 32]),
+    tries: u32,
+    due: u64,
+}
+
+/// Something to tell the person once, until the app acknowledges it
+/// (decision 0162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct EngineAlert {
+    /// Names this alert for [`TacentaClient::acknowledge_alert`]; the app
+    /// sees it as [`Alert`].
+    pub id: u64,
+    /// What happened.
+    pub kind: AlertKind,
+}
+
+/// What an [`EngineAlert`] is about. A kind may be added: match with a default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[doc(hidden)]
+pub enum AlertKind {
+    /// A message from `user` said their list changed, and the directory
+    /// would not give the change: "We couldn't get Sam's latest update."
+    /// Until it arrives, messages from a device that change added are not
+    /// read.
+    ListUpdateMissed {
+        /// `tenant/username`.
+        user: String,
+    },
+    /// `user`'s list now names a computer it did not before: "Sam added a
+    /// computer. Not Sam? Tell Sam." (decision 0162, increment 10).
+    ComputerAdded {
+        /// `tenant/username`.
+        user: String,
+    },
+    /// `user` moved their account to a new phone with their secret words
+    /// alone, and is held until a person checks them again: "Sam has a new
+    /// phone. Scan codes with Sam next time you're together, or on a video
+    /// call." (decision 0162, increment 13).
+    NewPhone {
+        /// `tenant/username`.
+        user: String,
+    },
+}
+
 /// Why a message would not decrypt. A reason may be added: match with a
 /// default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,7 +896,9 @@ pub enum UndecryptableReason {
     /// forged, a first contact against prekeys this device no longer holds,
     /// or a state that has fallen behind the sender's.
     Undecryptable,
-    /// Anything else, such as a sender address that does not parse.
+    /// Anything else: a sender address that does not parse, or, from this
+    /// person's own account, a message they sent from their other device
+    /// that did not reach this one or could not be shown here.
     Other,
 }
 
@@ -695,7 +1130,7 @@ mod tests {
             b.extend_from_slice(&identity);
             b
         };
-        let mut bad_version = vec![STATE_TAGGED, 0x0a, SessionProvider::Legacy.to_byte()];
+        let mut bad_version = vec![STATE_TAGGED, 0x0b, SessionProvider::Legacy.to_byte()];
         bad_version.extend_from_slice(&body);
         assert!(split_state(&bad_version).is_err());
 
@@ -904,6 +1339,48 @@ mod tests {
         assert_eq!(opened.generation, 2);
     }
 
+    /// What production v1.15.1 saved of messages and deliveries still reads:
+    /// these bytes were made by that version, each with one message handed
+    /// over. The first has two sent and not confirmed; the second one that
+    /// is delivered, not yet told.
+    #[test]
+    fn an_inbox_saved_by_v1_15_1_still_reads() {
+        for (saved, waiting) in [
+            (include_str!("../tests/data/inbox-v1.15.1.hex"), 2),
+            (include_str!("../tests/data/inbox-v1.15.1-delivered.hex"), 0),
+        ] {
+            let saved: String = saved.split_whitespace().collect();
+            let saved = hex::decode(saved).unwrap();
+            let (messages, delivery) = decode_inbox(&saved).expect("reads");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].plaintext, b"handed over");
+            assert_eq!(messages[0].sent_to, None);
+            assert_eq!(delivery.unconfirmed(), waiting);
+            assert!(delivery.copies.is_empty() && !delivery.owes_session());
+            // With nothing of copies in it, it is saved again as it was.
+            let mut again = encode_inbox(&messages);
+            delivery.encode(&mut again, true, &[]);
+            assert_eq!(again, saved);
+        }
+    }
+
+    /// A person is written to by name, and nobody writes to themselves,
+    /// whether the caller knows itself by name or by a device's address.
+    #[test]
+    fn send_takes_another_person() {
+        for me in ["acme/alice", "acme/alice/2"] {
+            for own in ["alice", "Alice ", "acme/alice"] {
+                let refused = person_to_send_to(me, own).unwrap_err();
+                assert_eq!(refused.kind(), ErrorKind::InvalidArgument, "{me} {own}");
+            }
+            for other in ["bob", "acme/bob", "alic", "alice2"] {
+                assert!(person_to_send_to(me, other).is_ok(), "{me} {other}");
+            }
+            // The same name in another tenant is another person.
+            assert!(person_to_send_to(me, "other/alice").is_ok());
+        }
+    }
+
     /// The authenticated generation cannot be forged: altering it in the sealed
     /// bytes makes the restore fail closed (the crate-level counterpart of the
     /// end-to-end `a_forged_sealed_generation_is_refused`).
@@ -950,6 +1427,7 @@ mod tests {
             close_tenant_lookup: false,
             max_connections: None,
             user_signups_per_tenant_hour: None,
+            open_tenant_signup: true,
         })
         .await
         .unwrap();
@@ -986,7 +1464,9 @@ mod tests {
         // A tenant handle is looked up as a signed-in user of the tenant.
         let observer = DefaultClient::sign_in(&cfg("carol")).await.unwrap();
         let lookup = || async {
-            let mut dir = DirConnection::connect(directory).await.unwrap();
+            let mut dir = tacenta_transport::DirConnection::connect(directory)
+                .await
+                .unwrap();
             let sign = |ch: &[u8]| {
                 observer
                     .party
@@ -1099,6 +1579,7 @@ mod tests {
             close_tenant_lookup: true,
             max_connections: None,
             user_signups_per_tenant_hour: None,
+            open_tenant_signup: true,
         })
         .await
         .unwrap();
@@ -1235,6 +1716,31 @@ pub enum Error {
     /// accepts for that address, given the sessions it holds. Nothing was
     /// sent.
     UnexpectedIdentity(DeviceAddr),
+    /// With checked contacts on (decision 0162): nobody has checked this
+    /// account, or it is held after a recovery until a person checks again.
+    /// Nothing was sent. On a computer, checks made on the phone arrive
+    /// while messages are read.
+    NotChecked(String),
+    /// A change only the account's phone makes, tried on its computer
+    /// (decision 0162): checking someone, or linking a device. Nothing
+    /// changed; do it on the phone, which copies it here.
+    NeedsPhone,
+    /// This device can't keep the key safe the way it is now. Nothing
+    /// changed. On a phone the reason is `no-secure-hardware` (no security
+    /// chip) or `no-strong-biometrics` (no strong face or finger set up). On
+    /// a computer it is one that [`TpmStore`] or [`TouchIdStore`] documents.
+    DeviceNotSecureEnough(String),
+    /// The faces or fingers on this device changed since its key was made,
+    /// or its screen lock was turned off, so the key no longer works.
+    DeviceLockChanged,
+    /// A scanned check code was not taken (decision 0162): another kind of
+    /// code, not a code, not signed by its account, for another server, or
+    /// for someone other than the person being checked. Nothing changed.
+    Check(tacenta_devicelist::CodeError),
+    /// A step of linking a device was refused (decision 0162, increment 9):
+    /// another kind of code, a code for another account or server, an old
+    /// or used code, or a link that stopped.
+    Link(tacenta_devicelist::LinkError),
     /// The app's [`StateSink`] could not save the state (decision 0153).
     /// The operation it was saving for did not happen: a batch was not
     /// acknowledged, a message was not sent. Retry once storage works.
@@ -1254,6 +1760,9 @@ pub(crate) fn store_err(e: SecureStoreError) -> Error {
     match e {
         SecureStoreError::Unavailable(reason) => Error::StoreUnavailable(reason),
         SecureStoreError::Backend(reason) => Error::SecureStore(reason),
+        SecureStoreError::DeviceNotSecureEnough(reason) => Error::DeviceNotSecureEnough(reason),
+        SecureStoreError::DeviceLockChanged => Error::DeviceLockChanged,
+        SecureStoreError::InvalidArgument(why) => Error::InvalidArgument(why),
     }
 }
 
@@ -1278,57 +1787,74 @@ pub enum RelayRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// The network or the transport failed, including a reconnect that ran
-    /// out of patience. Retry later.
+    /// The network failed. Try again.
     Network,
-    /// The server's service document could not be fetched or read, so the
-    /// handle does not know where the services are.
+    /// The SDK could not get the server's details. Check the server
+    /// name and the connection.
     Discovery,
-    /// The API key selects no tenant.
+    /// This API key is wrong or was revoked. Use a current key.
     UnknownTenant,
-    /// The username is already taken in this tenant.
+    /// Someone in this tenant already has that username. Ask for
+    /// another.
     UsernameTaken,
-    /// The username is not one the server accepts.
+    /// The server does not allow that username. Ask for another: 3 to
+    /// 32 letters, digits, '.', '_' or '-'.
     InvalidUsername,
-    /// The password is too weak.
+    /// The password is too weak. Ask for a stronger one.
     WeakPassword,
-    /// A sign-up was refused for another reason: registration is closed,
-    /// the handle is reserved, or (for a tenant) the email is taken or
-    /// invalid.
+    /// Sign-up was refused: it is closed, or the username is reserved.
     SignUpRefused,
-    /// The credentials were refused, or the session they opened has expired.
-    /// Coarse by design: it does not say whether the account exists.
+    /// Sign-in was refused, or the session ended. On a phone, the
+    /// account may be on a new phone now. The error does not say which
+    /// detail was wrong, on purpose. With the 13 words or a password
+    /// change, it can also mean the API key was revoked.
     SignInRefused,
-    /// The address is bound to a different device identity than the one
-    /// presented (trust on first use). Resume from the saved state that
-    /// holds the bound identity, or use another device number.
+    /// This address belongs to a different device, or the saved state
+    /// belongs to another person or device.
     IdentityMismatch,
-    /// The address is not registered: the recipient's device is gone, or
-    /// never was.
+    /// Nobody is registered at this address.
     NotFound,
-    /// The server asked for a slower pace: too many failed sign-ins, too many
-    /// directory lookups, or the recipient's queue is full. Back off and
-    /// retry.
+    /// Too many requests, or too many messages are still on their way.
+    /// If `send` gave this, the message was not sent. Wait, then try
+    /// again.
     RateLimited,
-    /// The server could not process the request; nothing was applied. Retry.
+    /// The server failed. Try again. `signUp` may have made the
+    /// account already: go on with `resumeSignUp`. For a password
+    /// change, see `Devices.changePassword`.
     ServerFailure,
-    /// The persisted state was refused: altered, older than the last send,
-    /// or its authenticator did not verify.
+    /// The saved state could not be saved, or was refused: it was
+    /// changed, it is too old, or its key is wrong. Do not delete it.
+    /// If you wrote your own store or sink, look at the error it
+    /// threw.
     State,
-    /// The platform's secure store could not be reached (a Keychain before
-    /// first unlock, a Keystore that needs the user). Retry after unlock;
-    /// keep the blob.
+    /// The device's secure storage is locked or can't be reached, or
+    /// the person cancelled. Try again, and keep the saved state.
     StoreUnavailable,
-    /// This head does not run on this platform: the TypeScript head in a
-    /// browser or a browser extension, where neither keys nor the rollback
-    /// counter can be kept safe (decision 0150). Not retryable. No native
-    /// head raises it.
+    /// This person has not been checked. Nothing was sent. Scan their
+    /// code or check on a call.
+    NotChecked,
+    /// Only the person's phone can do this, or this computer was
+    /// signed out. Nothing changed. Use the phone.
+    NeedsPhone,
+    /// This device can't keep the key safe the way it is now. The
+    /// reason says why, so your app can say what to turn on or
+    /// install.
+    DeviceNotSecureEnough,
+    /// The faces or fingers on this device changed, or its screen lock
+    /// was turned off, so its key no longer works. On a phone, the 13
+    /// words bring the account back. On a computer, add it again from
+    /// the phone.
+    DeviceLockChanged,
+    /// The TypeScript SDK does not run in a browser or a browser
+    /// extension, because keys can't be kept safe there. Use Node.
     UnsupportedPlatform,
-    /// The caller's own input was wrong: a malformed address, a message
-    /// over the size limit. Fix the call, not the network.
+    /// Something your app passed in was wrong: a badly written name, a
+    /// message that is too long, or a scanned code that is old or of
+    /// another kind. Or the call can't be made now, for example after
+    /// `shutdown`.
     InvalidArgument,
-    /// A protocol or cryptographic failure, or an unexpected server reply:
-    /// a bug on one side or the other, worth reporting.
+    /// Something went wrong that should not happen, in the SDK or in
+    /// the server's answer. Please report it.
     Internal,
 }
 
@@ -1352,12 +1878,42 @@ impl ErrorKind {
             ErrorKind::ServerFailure => "serverFailure",
             ErrorKind::State => "state",
             ErrorKind::StoreUnavailable => "storeUnavailable",
+            ErrorKind::NotChecked => "notChecked",
+            ErrorKind::NeedsPhone => "needsPhone",
+            ErrorKind::DeviceNotSecureEnough => "deviceNotSecureEnough",
+            ErrorKind::DeviceLockChanged => "deviceLockChanged",
             ErrorKind::UnsupportedPlatform => "unsupportedPlatform",
             ErrorKind::InvalidArgument => "invalidArgument",
             ErrorKind::Internal => "internal",
         }
     }
 }
+
+/// A server's refusal in words, for a message people may print.
+fn refused(kind: ErrorKind, answer: &dyn std::fmt::Debug) -> String {
+    let words = match kind {
+        ErrorKind::UnknownTenant => "this API key is wrong or was revoked",
+        ErrorKind::UsernameTaken => "someone already has that username",
+        ErrorKind::InvalidUsername => "a username is 3 to 32 letters, digits, '.', '_' or '-'",
+        ErrorKind::WeakPassword => "the password is too weak",
+        ErrorKind::SignUpRefused => "sign-up is closed, or the username is reserved",
+        ErrorKind::SignInRefused => "sign-in was refused, or the session ended",
+        ErrorKind::IdentityMismatch => "this address belongs to a different device",
+        ErrorKind::NotFound => "nobody is registered at this address",
+        ErrorKind::RateLimited => "too many requests: wait, then try again",
+        ErrorKind::ServerFailure => "the server failed: try again",
+        ErrorKind::NeedsPhone => "only the person's phone can do this",
+        _ => "the server refused",
+    };
+    format!("{words} ({answer:?})")
+}
+
+/// The directory's refusal of a first list for an account that has one under
+/// another account id: the account's phone is another.
+const LIST_OF_ANOTHER_PHONE: u8 = 1;
+/// The directory's refusal of a list signed by a key that is not the
+/// account's any more: it moved to a new phone.
+const LIST_OF_A_PAST_KEY: u8 = 6;
 
 impl Error {
     /// The kind of this error, for an app to branch on.
@@ -1371,6 +1927,9 @@ impl Error {
             Error::Io(e) if tacenta_transport::is_rate_limited(e) => ErrorKind::RateLimited,
             Error::Io(_) => ErrorKind::Network,
             Error::InvalidArgument(_) => ErrorKind::InvalidArgument,
+            // A code the user scanned is an input; its own kinds come with the
+            // surface rows.
+            Error::Check(_) | Error::Link(_) => ErrorKind::InvalidArgument,
             Error::Discovery(_) => ErrorKind::Discovery,
             Error::Relay(RelayRefusal::TooLarge) => ErrorKind::InvalidArgument,
             Error::Relay(RelayRefusal::QueueFull) => ErrorKind::RateLimited,
@@ -1389,13 +1948,20 @@ impl Error {
                 AccountResponse::SignInRefused => ErrorKind::SignInRefused,
                 AccountResponse::RateLimited => ErrorKind::RateLimited,
                 AccountResponse::ServerError => ErrorKind::ServerFailure,
+                AccountResponse::NeedsPhone => ErrorKind::NeedsPhone,
                 _ => ErrorKind::Internal,
             },
             Error::Directory(response) => match response {
                 DirResponse::Rejected
                 | DirResponse::DepositRejected
                 | DirResponse::Unauthorized => ErrorKind::IdentityMismatch,
-                DirResponse::NotFound | DirResponse::Unregistered => ErrorKind::NotFound,
+                DirResponse::NotFound => ErrorKind::NotFound,
+                // The device that asked is not one the directory knows any
+                // more: a phone after its account moved.
+                DirResponse::Unregistered | DirResponse::ListRefused(LIST_OF_A_PAST_KEY) => {
+                    ErrorKind::SignInRefused
+                }
+                DirResponse::ListRefused(LIST_OF_ANOTHER_PHONE) => ErrorKind::InvalidArgument,
                 DirResponse::RateLimited => ErrorKind::RateLimited,
                 DirResponse::RegistrationClosed | DirResponse::ReservedHandle => {
                     ErrorKind::SignUpRefused
@@ -1405,7 +1971,11 @@ impl Error {
             },
             Error::Provision(outcome) => match outcome {
                 ProvisionOutcome::Rejected => ErrorKind::IdentityMismatch,
-                ProvisionOutcome::BadSession => ErrorKind::SignInRefused,
+                ProvisionOutcome::BadSession | ProvisionOutcome::WrongPassword => {
+                    ErrorKind::SignInRefused
+                }
+                ProvisionOutcome::RateLimited => ErrorKind::RateLimited,
+                ProvisionOutcome::WeakPassword => ErrorKind::WeakPassword,
                 ProvisionOutcome::ServerError => ErrorKind::ServerFailure,
                 _ => ErrorKind::Internal,
             },
@@ -1415,6 +1985,10 @@ impl Error {
             Error::StateMismatch { .. } | Error::UnexpectedIdentity(_) => {
                 ErrorKind::IdentityMismatch
             }
+            Error::NotChecked(_) => ErrorKind::NotChecked,
+            Error::NeedsPhone => ErrorKind::NeedsPhone,
+            Error::DeviceNotSecureEnough(_) => ErrorKind::DeviceNotSecureEnough,
+            Error::DeviceLockChanged => ErrorKind::DeviceLockChanged,
             Error::Crypto(_) | Error::Protocol(_) => ErrorKind::Internal,
         }
     }
@@ -1438,24 +2012,55 @@ impl std::fmt::Display for Error {
             Error::Relay(RelayRefusal::UnknownRecipient) => {
                 write!(f, "recipient is not registered")
             }
-            Error::Directory(o) => write!(f, "directory refused the request: {o:?}"),
-            Error::Account(o) => write!(f, "account service refused the request: {o:?}"),
-            Error::Provision(o) => write!(f, "provisioning refused: {o:?}"),
+            Error::Directory(DirResponse::ListRefused(LIST_OF_ANOTHER_PHONE)) => f.write_str(
+                "this account already has a phone: use moveToThisPhone or recoverOnThisPhone",
+            ),
+            Error::Directory(
+                DirResponse::Unregistered | DirResponse::ListRefused(LIST_OF_A_PAST_KEY),
+            ) => f.write_str(
+                "this device is not one of the account's any more: \
+                 the account may be on a new phone now",
+            ),
+            Error::Directory(o) => f.write_str(&refused(self.kind(), o)),
+            Error::Account(o) => f.write_str(&refused(self.kind(), o)),
+            Error::Provision(o) => f.write_str(&refused(self.kind(), o)),
             Error::Crypto(e) => write!(f, "crypto error: {e}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
-            Error::SecureStore(e) => write!(f, "persisted-state authentication error: {e}"),
+            Error::SecureStore(e) => write!(f, "the saved state or its key was refused: {e}"),
             Error::StateSink(e) => write!(f, "the state could not be saved: {e}"),
             Error::StoreUnavailable(e) => write!(f, "secure storage is not available: {e}"),
+            Error::StateMismatch { state, client } if state.user == client.user => write!(
+                f,
+                "the saved state belongs to another device of {}",
+                state.user
+            ),
             Error::StateMismatch { state, client } => write!(
                 f,
-                "the sealed state belongs to {}/{}, not {}/{}",
-                state.user, state.device, client.user, client.device
+                "the saved state belongs to {}, not {}",
+                state.user, client.user
             ),
             Error::Discovery(e) => write!(f, "service discovery failed: {e}"),
+            Error::NeedsPhone => f.write_str("do this on your phone"),
+            Error::NotChecked(user) => write!(
+                f,
+                "{user} is not checked on this device: scan their code or check on a call"
+            ),
+            Error::DeviceNotSecureEnough(reason) => {
+                write!(
+                    f,
+                    "this device can't keep the key safe the way it is now: {reason}"
+                )
+            }
+            Error::DeviceLockChanged => f.write_str(
+                "the faces or fingers on this device changed, or its screen lock was turned off, \
+                 so its key no longer works",
+            ),
+            Error::Check(e) => write!(f, "{e}"),
+            Error::Link(e) => write!(f, "{e}"),
             Error::UnexpectedIdentity(to) => write!(
                 f,
-                "the identity key published for {}/{} is not one this client accepts for it",
-                to.user, to.device
+                "the server's key for {} is not one they are known by here",
+                to.user
             ),
         }
     }
@@ -1620,6 +2225,15 @@ const STATE_VERSION_8: u8 = 0x08;
 /// are still read.
 const STATE_VERSION_9: u8 = 0x09;
 
+/// The v10 marker: v9 with the checked contacts (decision 0162) inside the
+/// encrypted part, just before the inbox: `iv || aead(lp(user) || device ||
+/// v3 body || contacts || len u32 || inbox || len u32 || from || to) ||
+/// counter`, under its own associated data ([`STATE_AD_V10`]), so it cannot
+/// be read as a v9 state without its contacts, which would turn the rules
+/// off. Written only with the checked-contact rules on, which v10 itself
+/// records; a client that predates it refuses it.
+const STATE_VERSION_10: u8 = 0x0a;
+
 /// The marker of a **pending identity**: a device identity sealed before it
 /// is bound at the server, so a sign-in whose first full save fails can be
 /// retried under the same key, which the server's trust on first use would
@@ -1636,6 +2250,20 @@ const STATE_PENDING_IDENTITY: u8 = 0x40;
 /// [`state_keys`] (`iv || aead(identity)`), so a copy of the file alone does
 /// not hold the private key. Written by every new sign-in.
 const STATE_PENDING_IDENTITY_ENCRYPTED: u8 = 0x41;
+
+/// The marker of a **signed-out computer** (decision 0162, increment 11):
+/// what a computer saves over its state when it signs out or finds its
+/// phone removed it. It holds nothing; a sign-in that loads it starts as a
+/// new device. Outside the version sequence on purpose.
+const STATE_SIGNED_OUT: u8 = 0x42;
+
+/// What a signed-out computer leaves in its sink.
+const SIGNED_OUT_STATE: [u8; 2] = [STATE_TAGGED, STATE_SIGNED_OUT];
+
+/// Whether `state` is what a signed-out computer left.
+pub(crate) fn is_signed_out_state(state: &[u8]) -> bool {
+    state == SIGNED_OUT_STATE
+}
 
 /// Whether `state` is a pending identity rather than a full state.
 pub(crate) fn is_pending_identity(state: &[u8]) -> bool {
@@ -1693,7 +2321,8 @@ pub(crate) fn open_pending_identity(
         String::from_utf8_lossy(user).into_owned(),
         u32::from_be_bytes(dev.try_into().expect("4 bytes")),
     );
-    if made_for.user != username || made_for.device != device {
+    let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+    if !same(&made_for.user, username) || made_for.device != device {
         return Err(Error::StateMismatch {
             state: made_for,
             client: DeviceAddr::new(username, device),
@@ -1916,6 +2545,8 @@ struct Opened {
     inbox: Vec<Received>,
     /// The outbox and the record of what was decrypted (v8 only).
     delivery: delivery::Delivery,
+    /// The checked contacts, with the rules on (v10 only).
+    contacts: Option<contact_rules::Contacts>,
 }
 
 impl Opened {
@@ -1932,8 +2563,10 @@ impl Opened {
 
     /// The same check before a sign-in, when only the username and device
     /// are known and the tenant prefix is not: the bound user must be that
-    /// username, bare or under a tenant. The exact check follows sign-in.
+    /// username, as the server takes it (trimmed and lowercased), bare or
+    /// under a tenant. The exact check follows sign-in.
     fn expect_user(&self, identifier: &str, device: u32) -> Result<()> {
+        let identifier = identifier.trim().to_lowercase();
         match &self.bound {
             Some(state)
                 if state.device != device
@@ -1950,6 +2583,55 @@ impl Opened {
     }
 }
 
+/// How a phone is told that its account is on another phone now.
+fn moved_away() -> Error {
+    Error::Directory(DirResponse::Unregistered)
+}
+
+/// The rollback count a sealed state under `key` carries; `None` for any
+/// other state. For a host that keeps the counter itself.
+#[doc(hidden)]
+pub fn sealed_count(key: &[u8; 32], state: &[u8]) -> Option<u64> {
+    let [STATE_TAGGED, _, sealed @ ..] = state else {
+        return None;
+    };
+    let opened = unseal(key, sealed).ok()?;
+    opened.payload.last_chunk().map(|c| u64::from_be_bytes(*c))
+}
+
+/// Whether `state` is that of a phone whose own list names this account key
+/// and this card. A state that does not open is not; a store that fails is an
+/// error, since what is kept may be the account.
+pub(crate) fn kept_phone_is(
+    store: &dyn SecureStore,
+    state: &[u8],
+    recovery: &tacenta_devicelist::RecoveryKey,
+    key: &dyn AccountSigner,
+) -> Result<bool> {
+    use tacenta_devicelist::Signer as _;
+    /// The key alone, so that a failure to open is the state's. How old the
+    /// state is does not matter here: the sign-in that follows judges it, so
+    /// this store's counter is past any state's and is never raised.
+    struct KeyOnly(zeroize::Zeroizing<[u8; 32]>);
+    impl SecureStore for KeyOnly {
+        fn wrap_key(&self) -> std::result::Result<[u8; 32], SecureStoreError> {
+            Ok(*self.0)
+        }
+        fn rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
+            Ok(u64::MAX)
+        }
+        fn bump_rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
+            Ok(u64::MAX)
+        }
+    }
+    let key_only = KeyOnly(zeroize::Zeroizing::new(store.wrap_key()?));
+    let opened = open_sealed(&key_only, state).ok();
+    let own = opened.and_then(|o| o.contacts?.own);
+    Ok(own.is_some_and(|own| {
+        key.public_key() == own.body.account_key && own.body.recovery == recovery.public()
+    }))
+}
+
 fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     let rest = match state.split_first() {
         Some((&STATE_TAGGED, rest)) => rest,
@@ -1960,7 +2642,7 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
         .ok_or(Error::Protocol("state blob truncated"))?;
     if !matches!(
         version,
-        STATE_VERSION_5 | STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9
+        STATE_VERSION_5 | STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9 | STATE_VERSION_10
     ) {
         return Err(Error::SecureStore("not a sealed state blob".into()));
     }
@@ -1985,8 +2667,13 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     let counter = u64::from_be_bytes(counter_bytes.try_into().expect("8 bytes"));
     // v9 encrypts the rest; once decrypted it reads as v8.
     let decrypted;
-    let mut body = if version == STATE_VERSION_9 {
-        decrypted = decrypt_under(&state_keys(&key), STATE_AD, body)
+    let mut body = if matches!(version, STATE_VERSION_9 | STATE_VERSION_10) {
+        let ad = if version == STATE_VERSION_10 {
+            STATE_AD_V10
+        } else {
+            STATE_AD
+        };
+        decrypted = decrypt_under(&state_keys(&key), ad, body)
             .ok_or_else(|| Error::SecureStore("sealed state does not decrypt".into()))?;
         &decrypted[..]
     } else {
@@ -1995,7 +2682,10 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     // v8 carries, before the counter and under the same authenticator, the
     // batch handed over but not confirmed, its length, and the relay range of
     // the last batch handed over.
-    let (handed, inbox, delivery) = if matches!(version, STATE_VERSION_8 | STATE_VERSION_9) {
+    let (handed, inbox, delivery) = if matches!(
+        version,
+        STATE_VERSION_8 | STATE_VERSION_9 | STATE_VERSION_10
+    ) {
         let short = || Error::SecureStore("sealed state missing its handed-over range".into());
         let at = body.len().checked_sub(20).ok_or_else(short)?;
         let (rest, tail) = body.split_at(at);
@@ -2014,8 +2704,27 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
     } else {
         (None, Vec::new(), delivery::Delivery::default())
     };
+    // v10 carries the checked contacts just before the inbox, inside the
+    // encrypted part.
+    let contacts = if version == STATE_VERSION_10 {
+        let short = || Error::SecureStore("sealed state missing its contacts".into());
+        let at = body.len().checked_sub(4).ok_or_else(short)?;
+        let (rest, len) = body.split_at(at);
+        let len = u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize;
+        let at = rest.len().checked_sub(len).ok_or_else(short)?;
+        let (rest, plain) = rest.split_at(at);
+        body = rest;
+        let contacts = contact_rules::Contacts::decode(plain)
+            .ok_or_else(|| Error::SecureStore("sealed state contacts do not read".into()))?;
+        Some(contacts)
+    } else {
+        None
+    };
     // v6, v8 and v9 lead with the address the state was sealed for.
-    let bound = if matches!(version, STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9) {
+    let bound = if matches!(
+        version,
+        STATE_VERSION_6 | STATE_VERSION_8 | STATE_VERSION_9 | STATE_VERSION_10
+    ) {
         let truncated = || Error::SecureStore("sealed state missing its address".into());
         let (len, rest) = body.split_at_checked(4).ok_or_else(truncated)?;
         let len = u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize;
@@ -2053,6 +2762,7 @@ fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
         handed,
         inbox,
         delivery,
+        contacts,
     })
 }
 
@@ -2100,20 +2810,17 @@ impl Witnessed {
 /// Witness `generation` for `me` with this device's signed record of it
 /// (decision 0163).
 ///
-/// Sends `WitnessRecord`, which must be the first request on `directory`'s
-/// connection. An `Older` answer counts only if its record verifies under
+/// Sends `WitnessRecord`, which must be the first question to `directory`,
+/// over a new connection. An `Older` answer counts only if its record verifies under
 /// this device's own identity key, for `me`, at a generation above the one
 /// presented; any other "older" answer is [`Witnessed::Unproven`]. A directory
 /// that predates the request closes the connection without a response: that
-/// is no verdict, never "older", and `directory` is dialed again so the caller
-/// can go on using it. Any other failure is an error.
+/// is no verdict, never "older". Any other failure is an error.
 async fn witness_generation<P: CryptoProvider>(
     party: &P,
     me: &DeviceAddr,
     generation: u64,
-    directory: &mut DirConnection,
-    dialer: &Dialer,
-    addr: SocketAddr,
+    directory: &mut Directory,
 ) -> Result<Witnessed> {
     let mut rng = rand::rngs::OsRng.unwrap_err();
     let record = party.sign_generation_record(&me.user, me.device, generation, &mut rng);
@@ -2130,10 +2837,7 @@ async fn witness_generation<P: CryptoProvider>(
             Ok(Witnessed::NoVerdict(Some(other)))
         }
         Ok(other) => Ok(Witnessed::Unproven(other)),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            *directory = dialer.directory(addr).await?;
-            Ok(Witnessed::NoVerdict(None))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Witnessed::NoVerdict(None)),
         Err(e) => Err(e.into()),
     }
 }
@@ -2161,7 +2865,6 @@ fn proves_older<P: CryptoProvider>(
 /// re-established after a drop without asking the caller to reconfigure.
 /// (`Endpoints` without qualification is the SDK's public type, in `tenant`.)
 struct Dialed {
-    directory: SocketAddr,
     relay: SocketAddr,
     dialer: Dialer,
 }
@@ -2188,7 +2891,7 @@ struct Dialed {
 #[doc(hidden)]
 pub type DefaultClient = Engine<DefaultProvider>;
 
-/// A connected client: an identity, a directory connection, an
+/// A connected client: an identity, a way to ask the directory, an
 /// authenticated relay connection, and the peers it has open sessions with.
 ///
 /// Generic over the crypto provider, defaulting to open-tacenta's provider so that every
@@ -2203,7 +2906,7 @@ pub type DefaultClient = Engine<DefaultProvider>;
 #[doc(hidden)]
 pub struct Engine<P: CryptoProvider = DefaultProvider> {
     party: P,
-    directory: DirConnection,
+    directory: Directory,
     relay: Connection,
     /// Pinged by every relay connection this client makes (across
     /// reconnects) on a push and when the connection ends; what
@@ -2259,10 +2962,78 @@ pub struct Engine<P: CryptoProvider = DefaultProvider> {
     /// The outbox, the record of what was decrypted, and the receipts owed
     /// (decision 0156). Saved with the inbox.
     delivery: delivery::Delivery,
+    /// The checked contacts, with the rules on (decision 0162); `None` with
+    /// them off, as every head runs until the switch-over release. Saved
+    /// encrypted in the sealed state (v10).
+    contacts: Option<contact_rules::Contacts>,
+    /// A fixed clock for the contacts, in minutes, for tests; `None` reads
+    /// the system clock.
+    contact_clock: Option<u64>,
     /// Senders reported unreadable and not read since (decision 0156): a
     /// further message from one, or a receipt, or a resend, is not reported
     /// again until one of theirs decrypts. In memory only.
     unreadable_from: HashSet<DeviceAddr>,
+    /// Alerts not yet acknowledged, and the next id (decision 0162). In
+    /// memory: a missed update is alerted again with the next message that
+    /// claims it.
+    alerts: Vec<EngineAlert>,
+    next_alert: u64,
+    #[cfg(feature = "test-signer")]
+    tamper: FrameTamper,
+    /// Call checks in progress, by `tenant/username`, and replies to send
+    /// after the poll. In memory: a check outlives no restart.
+    calls: HashMap<String, PendingCall>,
+    call_replies: Vec<(String, tacenta_devicelist::CallMessage)>,
+    /// A link in progress, on the phone or on the new device, and replies
+    /// to send after the poll. In memory: a link outlives no restart.
+    phone_link: Option<PhoneSideLink>,
+    device_link: Option<DeviceSideLink>,
+    /// On the new device: the minute the phone last stopped a link. A new
+    /// code waits at least a minute after it (decision 0162), so the six
+    /// numbers cannot be tried quickly over and over.
+    link_stopped_at: Option<u64>,
+    link_replies: Vec<(DeviceAddr, tacenta_devicelist::LinkMessage)>,
+    /// On a phone: the digest of the records last sent to its computer, and
+    /// to which. In memory: after a restart they are sent once more.
+    records_sent: Option<(u32, [u8; 32])>,
+    /// On a phone: the records its computer could not be sent, how many
+    /// times they were tried, and the poll to try them again at.
+    records_refused: Option<RecordsRefused>,
+    /// Per contact, the device number each listed device is bound under,
+    /// for the list version it was fetched for (decision 0162, increment
+    /// 10). In memory: fetched again after a restart or a list change.
+    device_numbers: HashMap<String, (u64, Vec<(u32, tacenta_core::crypto::IdentityEc)>)>,
+    /// Per person, the minute their list was last fetched because the
+    /// relay refused a send to every device of theirs (increment 13). In
+    /// memory.
+    refused_fetched_at: HashMap<String, u64>,
+    /// A computer that signed out, or whose phone removed it: it saves only
+    /// [`SIGNED_OUT_STATE`] and sends nothing (decision 0162, increment 11).
+    signed_out: bool,
+    /// The sign-out was the phone's: "This computer was signed out by your
+    /// phone."
+    removed_by_phone: bool,
+    /// The new phone's side of a move, while it runs (increment 12). In
+    /// memory: it holds the recovery key.
+    move_in: Option<moving::MoveIn>,
+    /// The old phone, after it approved a move: the new account key it
+    /// waits to see published. In memory.
+    moving_out: Option<[u8; tacenta_devicelist::KEY_LEN]>,
+    /// The account moved to another phone and this one wiped itself
+    /// ("This phone isn't your account any more.").
+    moved_away: bool,
+    /// When this phone last asked the directory whether its account moved,
+    /// by the contact clock. In memory: once more after each start.
+    moved_checked_at: Option<u64>,
+    /// When a computer last asked the directory whether its list still
+    /// names it, by the contact clock.
+    listed_checked_at: Option<u64>,
+    /// When the server last took a new session for this person's other
+    /// device, the old one being broken, by the contact clock. In memory.
+    healed_at: Option<u64>,
+    /// When a contact's list was last fetched because a computer it names
+    /// had lapsed, by the contact clock.
+    lapse_fetched_at: HashMap<String, u64>,
     /// The host saves the state itself (the WebAssembly head, whose saves
     /// are promises): the poll leaves receipts to
     /// [`send_receipts_saving`](Self::send_receipts_saving), so that each is
@@ -2276,14 +3047,19 @@ pub struct Engine<P: CryptoProvider = DefaultProvider> {
     /// Held in memory only: a client that never polls again leaves them on
     /// the relay, which is the point.
     ack_due: Option<u64>,
-    /// A receive advanced the ratchet and the secure-storage counter has not
-    /// been bumped for it yet: it is bumped with the next poll or send, and a
-    /// sealed export taken meanwhile binds the value it will reach. Bumping at
-    /// once would make the state saved before the receive look rolled back,
-    /// and a caller that died before saving would then lose the batch to the
-    /// discarded sessions (decision 0078, as amended for deferred
-    /// acknowledgement).
-    receive_advance_due: bool,
+    /// How many times the secure-storage counter must still be bumped for
+    /// ratchet advances already made; a sealed export taken meanwhile binds
+    /// the value it will reach. The state is saved first and the counter
+    /// bumped after, never the other way round: a counter ahead of the saved
+    /// state makes that state look rolled back, and the next start then drops
+    /// every session. A receive's is bumped with the next poll or send
+    /// (decision 0078, as amended for deferred acknowledgement), a send's
+    /// once its state is saved and before the message goes.
+    advances_due: u64,
+    /// The store refused the last advance asked of it. It may have been made
+    /// all the same, so [`settle_advances`](Self::settle_advances) looks
+    /// before it asks again.
+    advance_refused: bool,
     /// The relay range `[from, to)` of the last batch handed to the caller,
     /// saved in the state (decision 0152). A ciphertext from inside it that
     /// will not decrypt is a redelivered duplicate; any other is reported in
@@ -2300,6 +3076,14 @@ pub struct Engine<P: CryptoProvider = DefaultProvider> {
     /// A batch was handed over since the last save: the next poll saves
     /// through the sink before it acknowledges the batch.
     save_due: bool,
+    /// The push token this phone gave, sent again each time the relay
+    /// connection is made again (decision 0162, increment 16). In memory
+    /// only: the app gives it at each start.
+    push: Option<PushToken>,
+    /// Whether this relay connection stores what waits for this device
+    /// sealed to its records key (metadata protection, M1): asked once per
+    /// connection, before its first poll.
+    records: Records,
     /// Messages that arrived and could not be decrypted, not yet taken by the
     /// caller with [`undecryptable`](Client::undecryptable). In memory only.
     undecryptable: Vec<Undecryptable>,
@@ -2487,16 +3271,8 @@ impl<P: CryptoProvider> Engine<P> {
         split.delivery = opened.delivery.clone();
         let mut party =
             P::from_identity(&config.user, config.device, split.identity).map_err(crypto)?;
-        let mut directory = dialer.directory(config.directory).await?;
-        let verdict = witness_generation(
-            &party,
-            &me,
-            opened.generation,
-            &mut directory,
-            dialer,
-            config.directory,
-        )
-        .await?;
+        let mut directory = Directory::new(dialer, config.directory);
+        let verdict = witness_generation(&party, &me, opened.generation, &mut directory).await?;
         let older = opened.stale || verdict.older().is_some();
         if !older {
             restore_prekeys_into(&mut party, &split)?;
@@ -2505,6 +3281,7 @@ impl<P: CryptoProvider> Engine<P> {
         // party holds no store, so this publishes a new one and replaces the
         // directory's pool with it.
         let mut client = Self::connect_on(config, party, dialer, directory).await?;
+        client.contacts = opened.contacts.clone();
         client
             .adopt_restore(older, &verdict, opened.generation, &split)
             .await?;
@@ -2537,6 +3314,7 @@ impl<P: CryptoProvider> Engine<P> {
         }
         if older {
             self.restore = RestoreOutcome::SessionsDiscarded;
+            self.sessions_dropped();
             // Past the generation the record showed, so that this copy and
             // the one that signed it are told apart from here on (0163).
             self.state_generation = verdict
@@ -2576,11 +3354,7 @@ impl<P: CryptoProvider> Engine<P> {
     ///
     /// Returns whether the pool now holds this batch (`true` also when the
     /// provider has no one-time prekeys to offer).
-    async fn deposit_prekeys(
-        party: &mut P,
-        directory: &mut DirConnection,
-        me: &DeviceAddr,
-    ) -> bool {
+    async fn deposit_prekeys(party: &mut P, directory: &mut Directory, me: &DeviceAddr) -> bool {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let Ok(batch) = party.publish_one_time_batch(&mut rng).await else {
             return false;
@@ -2603,18 +3377,17 @@ impl<P: CryptoProvider> Engine<P> {
     /// relay. Shared by [`connect`](Client::connect) (fresh identity) and
     /// [`connect_with_identity`](Client::connect_with_identity) (saved one).
     async fn connect_with_party(config: &Config, party: P, dialer: &Dialer) -> Result<Self> {
-        let directory = dialer.directory(config.directory).await?;
+        let directory = Directory::new(dialer, config.directory);
         Self::connect_on(config, party, dialer, directory).await
     }
 
-    /// [`connect_with_party`](Client::connect_with_party) on a directory
-    /// connection the caller already dialed (a sealed restore witnesses on it
-    /// first).
+    /// [`connect_with_party`](Client::connect_with_party) on the directory
+    /// the caller already asked (a sealed restore witnesses first).
     async fn connect_on(
         config: &Config,
         mut party: P,
         dialer: &Dialer,
-        mut directory: DirConnection,
+        mut directory: Directory,
     ) -> Result<Self> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let me = DeviceAddr::new(config.user.clone(), u32::from(config.device));
@@ -2669,7 +3442,6 @@ impl<P: CryptoProvider> Engine<P> {
             counter_seen: std::sync::atomic::AtomicU64::new(0),
             undelivered: Vec::new(),
             endpoints: Dialed {
-                directory: config.directory,
                 relay: config.relay,
                 dialer: dialer.clone(),
             },
@@ -2679,15 +3451,43 @@ impl<P: CryptoProvider> Engine<P> {
             unproven_older: 0,
             legacy_lookup: false,
             delivery: delivery::Delivery::default(),
+            contacts: None,
+            contact_clock: None,
             unreadable_from: HashSet::new(),
+            alerts: Vec::new(),
+            next_alert: 1,
+            #[cfg(feature = "test-signer")]
+            tamper: FrameTamper::default(),
+            calls: HashMap::new(),
+            call_replies: Vec::new(),
+            phone_link: None,
+            device_link: None,
+            link_stopped_at: None,
+            link_replies: Vec::new(),
+            records_sent: None,
+            records_refused: None,
+            device_numbers: HashMap::new(),
+            refused_fetched_at: HashMap::new(),
+            signed_out: false,
+            removed_by_phone: false,
+            move_in: None,
+            moving_out: None,
+            moved_away: false,
+            moved_checked_at: None,
+            listed_checked_at: None,
+            healed_at: None,
+            lapse_fetched_at: HashMap::new(),
             host_saves: false,
             ack_due: None,
-            receive_advance_due: false,
+            advances_due: 0,
+            advance_refused: false,
             handed: (0, 0),
             undecryptable: Vec::new(),
             unconfirmed: Vec::new(),
             state_sink: None,
             save_due: true,
+            push: None,
+            records: Records::Unasked,
         })
     }
 
@@ -2737,6 +3537,12 @@ impl<P: CryptoProvider> Engine<P> {
     /// batch handed over and not yet confirmed (a sink's save) or not (the
     /// app's own export, which says it has stored what it was handed).
     async fn export_plain(&self, unconfirmed: bool) -> Result<Vec<u8>> {
+        // Who a person checked is kept only sealed and encrypted.
+        if self.contacts.is_some() {
+            return Err(Error::InvalidArgument(
+                "checked contacts are kept only in the sealed state",
+            ));
+        }
         // A v3-shaped body, then the generation appended as a plaintext `u64`.
         // That plaintext tail is precisely what a file-rewriter forges,
         // which is why this path makes no rollback claim; `export_state_sealed`
@@ -2833,32 +3639,56 @@ impl<P: CryptoProvider> Engine<P> {
             )
         })?;
         let key = zeroize::Zeroizing::new(store.wrap_key().map_err(store_err)?);
+        let mut counter = store.rollback_counter().map_err(store_err)?;
+        // An advance the store refused but made is still among those due:
+        // not counted twice.
+        if self.advance_refused {
+            counter = self.counter_seen.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        self.seal_state(&key, counter, unconfirmed).await
+    }
+
+    /// The sealed state under `key`, for a store whose counter is `counter`.
+    async fn seal_state(&self, key: &[u8; 32], counter: u64, unconfirmed: bool) -> Result<Vec<u8>> {
         // Bind the counter's *current* value — send/receive advanced it, so it
         // already reflects this state's ratchet position. Reading, not bumping,
         // is what closes the per-send window: a restore of any state older than
         // the latest send presents a counter below the store's high-water mark.
-        // A receive's advance not yet bumped is bound as if it were: the state
-        // is already past that receive, and the bump follows with the next poll
-        // or send (`receive_advance_due`).
-        let counter =
-            store.rollback_counter().map_err(store_err)? + u64::from(self.receive_advance_due);
+        // An advance not yet bumped is bound as if it were: the state is
+        // already past it, and the bump follows (`advances_due`).
+        let counter = counter.saturating_add(self.advances_due);
         let mut inner = zeroize::Zeroizing::new(Vec::new());
         put_lp(&mut inner, self.me.user.as_bytes());
         inner.extend_from_slice(&self.me.device.to_be_bytes());
         inner.extend_from_slice(&zeroize::Zeroizing::new(self.export_body_v3().await?));
-        let inbox = encrypt_inbox(&key, &zeroize::Zeroizing::new(self.inbox(unconfirmed)));
+        // v10: the checked contacts, just before the inbox.
+        if let Some(contacts) = &self.contacts {
+            let plain = zeroize::Zeroizing::new(
+                contacts
+                    .encode()
+                    .ok_or(Error::Protocol("a checked contact does not encode"))?,
+            );
+            inner.extend_from_slice(&plain);
+            inner.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+        }
+        let inbox = encrypt_inbox(key, &zeroize::Zeroizing::new(self.inbox(unconfirmed)));
         inner.extend_from_slice(&inbox);
         inner.extend_from_slice(&(inbox.len() as u32).to_be_bytes());
         inner.extend_from_slice(&self.handed.0.to_be_bytes());
         inner.extend_from_slice(&self.handed.1.to_be_bytes());
         // All of it is encrypted, not only authenticated; the counter stays
         // outside the encryption, under the authenticator.
-        let mut payload = encrypt_under(&state_keys(&key), STATE_AD, &inner);
+        let (version, ad) = if self.contacts.is_some() {
+            (STATE_VERSION_10, STATE_AD_V10)
+        } else {
+            (STATE_VERSION_9, STATE_AD)
+        };
+        let mut payload = encrypt_under(&state_keys(key), ad, &inner);
         payload.extend_from_slice(&counter.to_be_bytes());
-        let sealed = seal(&key, self.state_generation, &payload);
+        let sealed = seal(key, self.state_generation, &payload);
         let mut out = Vec::with_capacity(2 + sealed.len());
         out.push(STATE_TAGGED);
-        out.push(STATE_VERSION_9);
+        out.push(version);
         out.extend_from_slice(&sealed);
         Ok(out)
     }
@@ -2894,21 +3724,14 @@ impl<P: CryptoProvider> Engine<P> {
     /// connection and keeps it. Returns the verdict; a network error is
     /// surfaced, the rollback is not an error.
     pub async fn checkpoint(&mut self) -> Result<DirResponse> {
-        let mut directory = self
-            .endpoints
-            .dialer
-            .directory(self.endpoints.directory)
-            .await?;
+        self.directory.hang_up();
         let verdict = witness_generation(
             &self.party,
             &self.me,
             self.state_generation,
-            &mut directory,
-            &self.endpoints.dialer,
-            self.endpoints.directory,
+            &mut self.directory,
         )
         .await?;
-        self.directory = directory;
         match verdict {
             Witnessed::Fresh => {
                 // A pending republish is retried; its failure is reported.
@@ -2940,6 +3763,2034 @@ impl<P: CryptoProvider> Engine<P> {
     #[doc(hidden)]
     pub fn unproven_older_verdicts(&self) -> u32 {
         self.unproven_older
+    }
+
+    /// Turn the checked-contact rules on (decision 0162): from now on this
+    /// client sends only to accounts a person has checked, opens sessions
+    /// only under the keys their lists name, and drops unread any message
+    /// from another key. For good: the saved state carries it (v10), and
+    /// only one thing turns it off: a first list the directory refuses
+    /// while nobody is checked yet, which leaves the device as if it had
+    /// never signed up as a phone. A phone does not sign in with such a
+    /// state; finishing the sign-up, a move or a recovery turns the rules on.
+    #[doc(hidden)]
+    pub fn require_checked_contacts(&mut self) {
+        if self.contacts.is_none() {
+            self.contacts = Some(contact_rules::Contacts::default());
+            self.save_due = true;
+        }
+    }
+
+    /// This device's identity in the device-list form: the key a list
+    /// names for it (decision 0162).
+    #[doc(hidden)]
+    pub fn identity_ec(&self) -> tacenta_core::crypto::IdentityEc {
+        self.party.identity_ec()
+    }
+
+    /// This device's prekey store as it would be saved, for tests that a
+    /// dropped message touched no key.
+    #[doc(hidden)]
+    pub fn prekey_store_bytes(&self) -> Option<Vec<u8>> {
+        self.party.export_prekeys()
+    }
+
+    /// Whether the checked-contact rules are on.
+    #[doc(hidden)]
+    pub fn checks_contacts(&self) -> bool {
+        self.contacts.is_some()
+    }
+
+    /// [`check_contact`](Self::check_contact), noting how and where, as
+    /// the person said, with today's date. The note is shown, never
+    /// trusted.
+    #[doc(hidden)]
+    pub fn check_contact_as(
+        &mut self,
+        list: tacenta_devicelist::SignedList,
+        by: CheckedBy,
+        met: Met,
+    ) -> Result<()> {
+        let user = list.body.user.clone();
+        let day = u32::try_from(self.contact_minutes() / (24 * 60)).unwrap_or(u32::MAX);
+        self.check_contact(list)?;
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts
+                .notes
+                .insert(user, contact_rules::CheckNote { by, met, day });
+        }
+        Ok(())
+    }
+
+    /// Record a person's check of `list` (decision 0162): the contact is
+    /// created, or adopts `list` if already held. Refused with the rules
+    /// off, and for a list the contact rules refuse (nothing changes then).
+    /// A sealed save follows with the next send or poll.
+    #[doc(hidden)]
+    pub fn check_contact(&mut self, list: tacenta_devicelist::SignedList) -> Result<()> {
+        self.refuse_on_computer()?;
+        let clk = self.contact_minutes();
+        let contacts = self
+            .contacts
+            .as_mut()
+            .ok_or(Error::InvalidArgument("checked contacts are not on"))?;
+        let user = list.body.user.clone();
+        contacts
+            .check(list, clk)
+            .map_err(|_| Error::InvalidArgument("the list was refused"))?;
+        // A check (while call checks are barred, only a scan can make one)
+        // starts this person's call-check runs again from none.
+        contacts.call_runs.remove(&user);
+        // The next poll passes the change on to the computer; a check by
+        // scanning brings no mail, so a waiting receive is woken for it.
+        self.mail.notify_one();
+        // A device whose key the list no longer names gets nothing more:
+        // what waits for its receipt leaves the outbox, since no receipt
+        // from it will be read.
+        let current = contacts.current(&user, clk).unwrap_or_default();
+        let party = &self.party;
+        let unlisted = |to: &DeviceAddr| {
+            to.user == user
+                && peer_address(to)
+                    .ok()
+                    .and_then(|peer| party.session_identity_ec(&peer))
+                    .is_some_and(|key| !current.contains(&key))
+        };
+        self.delivery.outbox.retain(|p| !unlisted(&p.to));
+        // The numbers were for the devices the earlier list named; a list
+        // after a recovery may be at the same version under a new key.
+        self.device_numbers.remove(&user);
+        // Who this device trusts is session-affecting state (0078): a
+        // restore from before the check is an older state.
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        Ok(())
+    }
+
+    /// The contact held for `user` (`tenant/username`), if checked.
+    #[doc(hidden)]
+    pub fn checked_contact(&self, user: &str) -> Option<&tacenta_devicelist::Contact> {
+        self.contacts.as_ref()?.contact(user)
+    }
+
+    /// New secret words for a new account, and the account id they belong
+    /// to (decision 0162, sign-up). Nothing is kept: the app shows the words,
+    /// has the user type them back ([`RecoveryWords::parse`] and compare),
+    /// then calls [`publish_first_list`](Self::publish_first_list).
+    ///
+    /// [`RecoveryWords::parse`]: tacenta_devicelist::RecoveryWords::parse
+    #[doc(hidden)]
+    pub fn new_account_words(
+        &self,
+    ) -> (
+        [u8; tacenta_devicelist::ACCOUNT_LEN],
+        tacenta_devicelist::RecoveryWords,
+    ) {
+        use rand::RngCore as _;
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut seed = [0u8; tacenta_devicelist::SEED_LEN];
+        rng.fill_bytes(&mut seed);
+        // The account id is made from the seed, so the words alone name the
+        // account on a new phone (increment 12).
+        let words = tacenta_devicelist::RecoveryWords::new_account(seed);
+        zeroize::Zeroize::zeroize(&mut seed);
+        (words.account(), words)
+    }
+
+    /// Sign this phone's first device list with `signer` (the account key)
+    /// and publish it (decision 0162, sign-up): version 1, this device as
+    /// the phone, `words`' recovery key, for the server `deployment` names
+    /// ([`tacenta_devicelist::deployment_id`]). The list is made this
+    /// device's own, with the checked-contact rules on
+    /// ([`prepare_first_list`](Self::prepare_first_list)), then saved and
+    /// published ([`finish_first_list`](Self::finish_first_list)). Refused if this
+    /// device already has a list; a list the signer did not sign as its key
+    /// says changes nothing, and a failed save publishes nothing.
+    #[doc(hidden)]
+    pub async fn publish_first_list(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        words: &tacenta_devicelist::RecoveryWords,
+        signer: &(dyn tacenta_devicelist::Signer + Sync),
+    ) -> Result<()> {
+        self.prepare_first_list(deployment, account, words, signer)?;
+        self.finish_first_list().await
+    }
+
+    /// The first half of [`publish_first_list`](Self::publish_first_list):
+    /// sign the list and hold it as this device's own, not yet published
+    /// and not yet saved. From here the rules are on, and until
+    /// [`finish_first_list`](Self::finish_first_list) succeeds this device
+    /// shows no code, so it can neither check nor be checked. That call
+    /// saves before it publishes; a caller that keeps state some other way
+    /// saves in between.
+    #[doc(hidden)]
+    pub fn prepare_first_list(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        words: &tacenta_devicelist::RecoveryWords,
+        signer: &(dyn tacenta_devicelist::Signer + Sync),
+    ) -> Result<()> {
+        use tacenta_devicelist::{
+            Device, Label, ListBody, Role, SignError, SignedList, Signer as _,
+        };
+        self.ensure_signed_in()?;
+        if self.contacts.as_ref().is_some_and(|c| c.own.is_some()) {
+            return Err(Error::InvalidArgument("this account already has a list"));
+        }
+        let body = ListBody {
+            deployment,
+            account,
+            user: self.me.user.clone(),
+            version: 1,
+            issued: self.list_date(),
+            account_key: signer.public(),
+            recovery: words.recovery_key().public(),
+            devices: vec![Device {
+                ident: self.party.identity_ec(),
+                role: Role::Phone,
+            }],
+        };
+        let bytes = body
+            .encode()
+            .ok_or(Error::InvalidArgument("the list does not encode"))?;
+        // Nothing has changed yet whichever way the chip refuses. Declined
+        // (a cancelled prompt) can be tried again; no key, or an answer that
+        // is not a signature, cannot.
+        let sig = signer.sign(Label::List, &bytes).map_err(|e| match e {
+            SignError::Declined(_) => Error::StoreUnavailable(e.to_string()),
+            SignError::DeviceNotSecureEnough(reason) => Error::DeviceNotSecureEnough(reason),
+            SignError::DeviceLockChanged => Error::DeviceLockChanged,
+            SignError::Malformed(_) => Error::Crypto(e.to_string()),
+        })?;
+        let list = SignedList { body, sig };
+        if !list.self_signed() || !list.body.shaped() {
+            return Err(Error::Crypto(
+                "the account key did not sign the list as its key says".into(),
+            ));
+        }
+        self.require_checked_contacts();
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.own = Some(list);
+            contacts.own_stored = false;
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        Ok(())
+    }
+
+    /// Publish the list [`prepare_first_list`](Self::prepare_first_list)
+    /// saved, or adopt the directory's copy if it already holds this very
+    /// list (the device stopped after publishing, before saving that it
+    /// had), then save. Fetched by the account id the saved list names. Does
+    /// nothing if the list is already known to be stored; refused if there
+    /// is no list.
+    #[doc(hidden)]
+    pub async fn finish_first_list(&mut self) -> Result<()> {
+        use tacenta_devicelist::{Publish, Published};
+        self.ensure_signed_in()?;
+        let (list, stored) = match self.contacts.as_ref() {
+            Some(c) => match &c.own {
+                Some(list) => (list.clone(), c.own_stored),
+                None => return Err(Error::InvalidArgument("there is no list to publish")),
+            },
+            None => return Err(Error::InvalidArgument("there is no list to publish")),
+        };
+        if stored {
+            return Ok(());
+        }
+        // Saved before it is published: a device that stops after
+        // publishing must find the account id it fetches the list by.
+        self.save_now().await?;
+        let party = &self.party;
+        let found = self
+            .directory
+            .fetch_list(&self.me.user, &list.body.account, &self.me, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await?;
+        match found {
+            DirResponse::List { record } => {
+                let held = Published::decode(&record)
+                    .map_err(|_| Error::Protocol("the directory's list does not read"))?;
+                if *held.current() != list {
+                    return Err(Error::Directory(DirResponse::List { record }));
+                }
+            }
+            DirResponse::NotFound => {
+                let publish = Publish::List(list)
+                    .encode()
+                    .ok_or(Error::InvalidArgument("the list does not encode"))?;
+                let party = &self.party;
+                let outcome = self
+                    .directory
+                    .publish_list(&self.me, publish, |ch| {
+                        party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+                    })
+                    .await?;
+                if let DirResponse::ListRefused(_) = outcome {
+                    // Refused for good (the handle has another account,
+                    // say): drop the list, and the rules too if nobody was
+                    // checked, as if this device had never signed up as a
+                    // phone. Kept, it would leave a device that can neither
+                    // be checked nor send. A server that refuses can deny
+                    // the sign-up, which it can anyway; it gains nothing. A
+                    // phone checks nobody before its list is stored, so the
+                    // kept words (increment 14b) go with the rules.
+                    if let Some(contacts) = self.contacts.as_mut() {
+                        contacts.own = None;
+                        contacts.own_stored = false;
+                        if contacts.users().next().is_none() {
+                            self.contacts = None;
+                        }
+                    }
+                    self.state_generation = self.state_generation.saturating_add(1);
+                    self.save_due = true;
+                    let _ = self.save_now().await;
+                    return Err(Error::Directory(outcome));
+                }
+                if outcome != DirResponse::ListStored {
+                    return Err(Error::Directory(outcome));
+                }
+            }
+            other => return Err(Error::Directory(other)),
+        }
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.own_stored = true;
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        // Saved now, not with the next poll; if this save fails, the next
+        // finish adopts the directory's copy.
+        self.save_now().await
+    }
+
+    /// Whether this device saved a first list it has not yet seen stored:
+    /// a sign-up to finish with [`finish_first_list`](Self::finish_first_list).
+    #[doc(hidden)]
+    pub fn first_list_pending(&self) -> bool {
+        self.contacts
+            .as_ref()
+            .is_some_and(|c| c.own.is_some() && !c.own_stored)
+    }
+
+    /// Save to the app's sink now if anything is due, rather than with the
+    /// next send or poll: for a change the person made (a check, the first
+    /// list) that should not wait. A failed save is reported; what changed
+    /// stays in memory and goes with the next save.
+    #[doc(hidden)]
+    pub async fn save_now(&mut self) -> Result<()> {
+        if self.save_due
+            && let Some(sink) = self.state_sink.clone()
+        {
+            let state = self.state_for_sink().await?;
+            sink.save(&state).map_err(Error::StateSink)?;
+            self.saved();
+        }
+        Ok(())
+    }
+
+    /// The sign-up's last step as an app calls it, any number of times:
+    /// [`begin_first_list_by`](Self::begin_first_list_by), then
+    /// [`finish_first_list`](Self::finish_first_list), which saves before
+    /// it publishes. A second call after success does nothing, so a retry
+    /// after an error, or a second tap, never meets "already has a list".
+    #[doc(hidden)]
+    pub async fn publish_first_list_by(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        words: &tacenta_devicelist::RecoveryWords,
+        key: &dyn AccountSigner,
+    ) -> Result<()> {
+        self.begin_first_list_by(deployment, account, words, key)?;
+        self.finish_first_list().await
+    }
+
+    /// Sign the first list with the phone's account key as the app holds
+    /// it (a chip that signs whole messages in DER) and hold it, unsaved
+    /// ([`prepare_first_list`](Self::prepare_first_list)). If this device
+    /// already has a list, signs nothing, and only checks `key` is the one
+    /// that list names. Every head's sign-up and resume go through this.
+    #[doc(hidden)]
+    pub fn begin_first_list_by(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        words: &tacenta_devicelist::RecoveryWords,
+        key: &dyn AccountSigner,
+    ) -> Result<()> {
+        if self.first_list_key().is_some() {
+            return self.check_first_list_key(key);
+        }
+        self.prepare_first_list(deployment, account, words, &ChipSigner(key))
+    }
+
+    /// Sign and publish this device's list again at the next version, with
+    /// the same devices and keys, then keep it (saved). Linking and removing
+    /// a computer will publish lists this way; until then it is how a
+    /// contact's copy falls behind in tests and the harness. Refused if the
+    /// first list is not yet stored, or `key` is not the one it names.
+    #[doc(hidden)]
+    pub async fn publish_next_list_by(&mut self, key: &dyn AccountSigner) -> Result<()> {
+        self.ensure_signed_in()?;
+        let Some(held) = self
+            .contacts
+            .as_ref()
+            .and_then(|c| c.own.clone().filter(|_| c.own_stored))
+        else {
+            return Err(Error::InvalidArgument("there is no stored list to follow"));
+        };
+        self.check_first_list_key(key)?;
+        let mut body = held.body.clone();
+        body.version = body
+            .version
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("the list's version is at its end"))?;
+        body.issued = self.list_date().max(held.body.issued);
+        self.publish_list_body_by(key, body).await
+    }
+
+    /// Sign `body` with the account key and publish it as the next list,
+    /// then keep it (saved). The caller made `body` from the stored list.
+    async fn publish_list_body_by(
+        &mut self,
+        key: &dyn AccountSigner,
+        body: tacenta_devicelist::ListBody,
+    ) -> Result<()> {
+        let (list, publish) = Self::sign_list(key, body)?;
+        let party = &self.party;
+        let outcome = self
+            .directory
+            .publish_list(&self.me, publish, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await?;
+        #[cfg(feature = "test-signer")]
+        self.lose_answer()?;
+        if outcome != DirResponse::ListStored {
+            // Refused as stale after an earlier answer was lost: that list
+            // is taken up, and if it says the same, this is done.
+            let _ = self.catch_up_own_list().await;
+            let done = self.own_list().is_some_and(|own| {
+                let mut same = list.body.clone();
+                same.issued = own.body.issued;
+                own.body == same
+            });
+            return if done {
+                self.save_now().await
+            } else {
+                Err(Error::Directory(outcome))
+            };
+        }
+        self.keep_own_list(list).await
+    }
+
+    /// `body` signed by `key` (one face or finger), and its publication.
+    pub(crate) fn sign_list(
+        key: &dyn AccountSigner,
+        body: tacenta_devicelist::ListBody,
+    ) -> Result<(tacenta_devicelist::SignedList, Vec<u8>)> {
+        use tacenta_devicelist::{Label, Publish, SignError, SignedList, Signer as _};
+        let bytes = body
+            .encode()
+            .ok_or(Error::InvalidArgument("the list does not encode"))?;
+        let sig = ChipSigner(key)
+            .sign(Label::List, &bytes)
+            .map_err(|e| match e {
+                SignError::Declined(_) => Error::StoreUnavailable(e.to_string()),
+                SignError::DeviceNotSecureEnough(reason) => Error::DeviceNotSecureEnough(reason),
+                SignError::DeviceLockChanged => Error::DeviceLockChanged,
+                SignError::Malformed(_) => Error::Crypto(e.to_string()),
+            })?;
+        let list = SignedList { body, sig };
+        if !list.self_signed() {
+            return Err(Error::Crypto(
+                "the account key did not sign the list as its key says".into(),
+            ));
+        }
+        let publish = Publish::List(list.clone())
+            .encode()
+            .ok_or(Error::InvalidArgument("the list does not encode"))?;
+        Ok((list, publish))
+    }
+
+    /// Keep `list`, which the directory holds, as this phone's own (saved).
+    pub(crate) async fn keep_own_list(
+        &mut self,
+        list: tacenta_devicelist::SignedList,
+    ) -> Result<()> {
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.own = Some(list);
+            contacts.own_stored = true;
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        // As after a check: the computer gets this list with the records,
+        // from the next poll.
+        self.mail.notify_one();
+        self.save_now().await
+    }
+
+    /// The account key this device's list names, published or not.
+    fn first_list_key(&self) -> Option<[u8; tacenta_devicelist::KEY_LEN]> {
+        Some(self.contacts.as_ref()?.own.as_ref()?.body.account_key)
+    }
+
+    /// Refused if this device has a list and `key` is not the key it names:
+    /// a phone whose chip key changed cannot sign its lists any more, and
+    /// only the recovery words move the account to a new key.
+    #[doc(hidden)]
+    pub fn check_first_list_key(&self, key: &dyn AccountSigner) -> Result<()> {
+        match self.first_list_key() {
+            Some(held) if key.public_key() != held => Err(Error::InvalidArgument(
+                "this is not the account key this phone signed up with",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// This device's own device list, once the directory holds it.
+    #[doc(hidden)]
+    pub fn own_list(&self) -> Option<&tacenta_devicelist::SignedList> {
+        let contacts = self.contacts.as_ref()?;
+        contacts.own.as_ref().filter(|_| contacts.own_stored)
+    }
+
+    /// The code this phone shows so a friend can check it (path A): its own
+    /// list, `TACENTA-VERIFY:` and base45. `None` before the list exists.
+    #[doc(hidden)]
+    pub fn verify_code(&self) -> Option<String> {
+        tacenta_devicelist::verify_code(self.own_list()?)
+    }
+
+    /// Check `user` (`tenant/username`) by scanning their code, `text`
+    /// (decision 0162, path A). The code must be a check code, signed by the
+    /// account key it names, for this server and for `user`; then the
+    /// contact is held as [`check_contact`](Self::check_contact) says. Only
+    /// once this device has its own list, and never for its own account.
+    /// The other person must scan this device's code too before they can
+    /// talk: until then they cannot send here, and what this device sends
+    /// them is held off unread. A refused code changes nothing. Held in
+    /// memory only; the facade's `confirm` saves it at once
+    /// ([`save_now`](Self::save_now)).
+    #[doc(hidden)]
+    pub fn check_by_scan(&mut self, text: &str, user: &str) -> Result<()> {
+        let list = self.read_check_code(text, user)?;
+        self.check_contact_as(list, CheckedBy::Scan, Met::InPerson)
+    }
+
+    /// The list in `user`'s scanned check code, read as
+    /// [`check_by_scan`](Self::check_by_scan) reads it, without holding it:
+    /// for an app that shows who it is before the person confirms.
+    #[doc(hidden)]
+    pub fn read_check_code(
+        &self,
+        text: &str,
+        user: &str,
+    ) -> Result<tacenta_devicelist::SignedList> {
+        self.refuse_on_computer()?;
+        let own = self.own_list().ok_or(Error::InvalidArgument(
+            "this account has no device list yet",
+        ))?;
+        if own.body.user == user {
+            return Err(Error::InvalidArgument("this is your own account"));
+        }
+        tacenta_devicelist::read_verify_code(text, &own.body.deployment, user).map_err(Error::Check)
+    }
+
+    /// Every checked account, `tenant/username`, in order.
+    #[doc(hidden)]
+    pub fn checked_users(&self) -> Vec<String> {
+        self.contacts
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.users().cloned().collect())
+    }
+
+    /// Every checked account in order, with how, where and the day it was
+    /// last checked (`None` for a check kept before notes were). Shown
+    /// only.
+    #[doc(hidden)]
+    pub fn checked(&self) -> Vec<Checked> {
+        let Some(c) = self.contacts.as_ref() else {
+            return Vec::new();
+        };
+        c.users()
+            .map(|user| {
+                let note = c.notes.get(user);
+                Checked {
+                    user: user.clone(),
+                    by: note.map(|n| n.by),
+                    met: note.map(|n| n.met),
+                    on: note.map(|n| civil_date(n.day)),
+                    held: c.is_held(user),
+                }
+            })
+            .collect()
+    }
+
+    /// The version of `user`'s list this device holds, if they are checked.
+    #[doc(hidden)]
+    pub fn held_list_version(&self, user: &str) -> Option<u64> {
+        self.contacts.as_ref()?.held_version(user)
+    }
+
+    /// Contacts' lists fetched because a message claimed a newer one. In
+    /// memory.
+    #[doc(hidden)]
+    pub fn list_fetches(&self) -> u64 {
+        self.contacts.as_ref().map_or(0, |c| c.fetches)
+    }
+
+    /// Whether this device's next message to `user` carries its list: it
+    /// has one, and `user` has not said they hold it. `None` with the rules
+    /// off.
+    #[doc(hidden)]
+    pub fn attaches_list_to(&self, user: &str) -> Option<bool> {
+        let contacts = self.contacts.as_ref()?;
+        Some(contacts.own.as_ref().is_some_and(|own| {
+            contacts
+                .their_view
+                .get(user)
+                .is_none_or(|held| *held < own.body.version)
+        }))
+    }
+
+    /// The card (recovery key) this device holds for the checked `user`:
+    /// whose words it would take a recovery or a handover from (tests).
+    #[doc(hidden)]
+    pub fn held_card(&self, user: &str) -> Option<[u8; tacenta_devicelist::KEY_LEN]> {
+        Some(self.contacts.as_ref()?.contact(user)?.held().body.recovery)
+    }
+
+    /// Change what this device's frames carry, as a relay could on the way
+    /// (tests only): see [`FrameTamper`].
+    #[cfg(feature = "test-signer")]
+    #[doc(hidden)]
+    pub fn tamper_frames(&mut self, tamper: FrameTamper) {
+        self.tamper = tamper;
+    }
+
+    /// The connection lost after a publication, before its answer.
+    #[cfg(feature = "test-signer")]
+    pub(crate) fn lose_answer(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.tamper.lose_answer) {
+            return Err(Error::Io(std::io::ErrorKind::ConnectionReset.into()));
+        }
+        Ok(())
+    }
+
+    /// Send this device's records to `to` as a phone sends them to its
+    /// computer, with `own` (anyone's list, copied) as the own list (tests
+    /// only): a contact posing as the phone.
+    #[cfg(feature = "test-signer")]
+    #[doc(hidden)]
+    pub async fn send_records_for_tests(
+        &mut self,
+        to: &DeviceAddr,
+        own: tacenta_devicelist::SignedList,
+    ) -> Result<()> {
+        let mut forged = self
+            .contacts
+            .clone()
+            .ok_or(Error::InvalidArgument("no records"))?;
+        forged.own = Some(own);
+        forged.own_stored = true;
+        let records = forged
+            .records()
+            .ok_or(Error::InvalidArgument("no records"))?;
+        let save = None::<fn(Vec<u8>) -> std::future::Ready<Result<()>>>;
+        self.send_unkept(to, delivery::records(&records), save)
+            .await
+    }
+
+    /// The sizes of the ciphertexts waiting in the outbox, oldest first, as
+    /// the relay was given them (tests of padding only).
+    #[cfg(feature = "test-signer")]
+    #[doc(hidden)]
+    pub fn outbox_sizes(&self) -> Vec<usize> {
+        self.delivery
+            .outbox
+            .iter()
+            .map(|p| p.ciphertext.len())
+            .collect()
+    }
+
+    /// The copies waiting for this person's other device, oldest first, as
+    /// they go to the server (tests only).
+    #[cfg(feature = "test-signer")]
+    #[doc(hidden)]
+    pub fn waiting_copies(&self) -> Vec<Vec<u8>> {
+        self.delivery
+            .copies
+            .iter()
+            .map(|c| c.bytes.clone())
+            .collect()
+    }
+
+    /// Send `to` the plaintext `frame` as it is, encrypted, as a changed
+    /// client could (tests only).
+    #[cfg(feature = "test-signer")]
+    #[doc(hidden)]
+    pub async fn send_frame_for_tests(&mut self, to: &DeviceAddr, frame: &[u8]) -> Result<()> {
+        let save = None::<fn(Vec<u8>) -> std::future::Ready<Result<()>>>;
+        self.send_unkept(to, frame.to_vec(), save).await
+    }
+
+    /// Messages dropped unread for coming from a key no checked list names.
+    /// In memory only.
+    #[doc(hidden)]
+    pub fn dropped_unchecked(&self) -> u64 {
+        self.contacts.as_ref().map_or(0, |c| c.dropped)
+    }
+
+    /// Fix the contacts' clock at `minutes`, or back to the system clock.
+    #[doc(hidden)]
+    pub fn set_contact_clock(&mut self, minutes: Option<u64>) {
+        self.contact_clock = minutes;
+    }
+
+    /// Move the contact clock on by `minutes` from where it is now; it then
+    /// stands still. For tests and the harness.
+    #[doc(hidden)]
+    pub fn advance_contact_clock(&mut self, minutes: u64) {
+        self.contact_clock = Some(self.contact_minutes().saturating_add(minutes));
+    }
+
+    fn contact_minutes(&self) -> u64 {
+        self.contact_clock
+            .unwrap_or_else(contact_rules::minutes_now)
+    }
+
+    /// The date this device's lists carry: the start of the day, in the
+    /// contact clock's minutes (decision 0172). A list is kept by the server
+    /// and seen by every contact, so it says the day someone added, kept or
+    /// removed a computer, moved or made a new card, not the minute. The
+    /// lapse (14 days) and the reminders count from it, so they may come up
+    /// to a day sooner.
+    pub(crate) fn list_date(&self) -> u64 {
+        self.contact_minutes() / LIST_DATE_MINUTES * LIST_DATE_MINUTES
+    }
+
+    /// `core` in the frame lists travel in, for `user`, with the rules on;
+    /// `core` as it is with them off. This device's list goes along unless
+    /// `user` said they hold it.
+    fn wrap_for(&self, user: &str, core: Vec<u8>) -> Result<Vec<u8>> {
+        let Some(contacts) = &self.contacts else {
+            return Ok(core);
+        };
+        let own = contacts.own.as_ref();
+        let frame = list_frame::Frame {
+            sender_version: own.map_or(0, |l| l.body.version),
+            held_of_recipient: contacts.held_version(user).unwrap_or(0),
+            list: own
+                .filter(|_| self.attaches_list_to(user) == Some(true))
+                .cloned(),
+            // Until `user` holds the list, the handover that moved the
+            // account to it goes with it (increment 12).
+            handover: contacts
+                .handover_for_own()
+                .filter(|_| self.attaches_list_to(user) == Some(true))
+                .cloned(),
+            core,
+        };
+        #[cfg(feature = "test-signer")]
+        let frame = {
+            let mut frame = frame;
+            if self.tamper.strip_list {
+                frame.list = None;
+            }
+            if let Some(claim) = self.tamper.claim_version {
+                frame.sender_version = claim;
+            }
+            if let Some(list) = &self.tamper.attach {
+                frame.list = Some(list.clone());
+            }
+            if let Some(h) = &self.tamper.attach_handover {
+                frame.handover = Some(h.clone());
+            }
+            frame
+        };
+        // MAX_MESSAGE_BYTES leaves room for the frame with its list.
+        frame
+            .encode()
+            .ok_or(Error::InvalidArgument("the list does not encode"))
+    }
+
+    /// The core ciphertext in `payload` from `user`, taking what its frame
+    /// carries. A payload that is not a frame is the ciphertext itself, with
+    /// nothing claimed: a core message starts with its version byte 0x01,
+    /// never the frame's "M". That is no weaker than requiring the frame,
+    /// since the relay can rewrite the versions in one anyway; either way
+    /// the listing check that follows still decides what is read. A frame
+    /// from someone nobody checked, or read with the rules off, gives its
+    /// ciphertext only.
+    fn unframe(&mut self, user: &str, payload: &[u8]) -> Vec<u8> {
+        let clk = self.contact_minutes();
+        let Some(frame) = list_frame::Frame::decode(payload) else {
+            return payload.to_vec();
+        };
+        // A computer whose phone moved: the new phone's messages carry the
+        // handover; only the held keys decide whether it is taken.
+        if user == self.me.user
+            && self.is_linked_computer()
+            && let (Some(list), Some(h)) = (&frame.list, &frame.handover)
+        {
+            self.follow_handover(list.clone(), h);
+        }
+        let Some(contacts) = self.contacts.as_mut() else {
+            return frame.core;
+        };
+        if contacts.held_version(user).is_none() {
+            return frame.core;
+        }
+        contacts
+            .their_view
+            .insert(user.to_owned(), frame.held_of_recipient);
+        let before = contacts.computers(user);
+        if let Some(list) = frame.list
+            && let Ok(true) = contacts.take_attached(user, list, frame.handover.as_ref(), clk)
+        {
+            self.state_generation = self.state_generation.saturating_add(1);
+            self.save_due = true;
+            self.note_added_computer(user, &before);
+        }
+        // Only a fetch clears a claim: a resend arriving late with an older
+        // version must not cancel a newer one.
+        if let Some(contacts) = self.contacts.as_mut()
+            && frame.sender_version > contacts.held_version(user).unwrap_or(0)
+        {
+            let claim = contacts.claimed.entry(user.to_owned()).or_insert(0);
+            *claim = (*claim).max(frame.sender_version);
+        }
+        frame.core
+    }
+
+    /// If `user`'s held list names a computer that has lapsed here, fetch
+    /// their list (at most once an hour), so a renewal the phone published
+    /// without a message to this device still counts. No alert: a computer
+    /// nobody renewed lapses as it should.
+    async fn fetch_if_computer_lapsed(&mut self, user: &str) {
+        let clk = self.contact_minutes();
+        let Some(c) = self.contacts.as_ref() else {
+            return;
+        };
+        let current = c.current(user, clk).unwrap_or_default();
+        let lapsed = c.computers(user).iter().any(|k| !current.contains(k));
+        let due = self
+            .lapse_fetched_at
+            .get(user)
+            .is_none_or(|at| clk.saturating_sub(*at) >= FETCH_EVERY_MINUTES);
+        let Some(account) = c.contact(user).map(|h| h.held().body.account) else {
+            return;
+        };
+        if !lapsed || !due {
+            return;
+        }
+        let _ = self.fetch_and_replay(user, account, clk).await;
+        self.lapse_fetched_at.insert(user.to_owned(), clk);
+    }
+
+    /// Fetch `user`'s list for `account` and replay it: whether anything
+    /// newer was taken. An error is no answer, which says nothing about them.
+    async fn fetch_and_replay(
+        &mut self,
+        user: &str,
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        clk: u64,
+    ) -> Result<bool> {
+        let party = &self.party;
+        let found = self
+            .directory
+            .fetch_list(user, &account, &self.me, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await?;
+        if found == DirResponse::RateLimited {
+            return Err(Error::Directory(found));
+        }
+        let Some(c) = self.contacts.as_mut() else {
+            return Ok(false);
+        };
+        let before = c.computers(user);
+        let was_held = c.is_held(user);
+        let DirResponse::List { record } = found else {
+            return Ok(false);
+        };
+        let Ok(published) = tacenta_devicelist::Published::decode(&record) else {
+            return Ok(false);
+        };
+        let moved = c.replay(user, &published, clk);
+        let now_held = c.is_held(user);
+        if now_held && !was_held {
+            // A recovery the held recovery key signed (increment 13). What
+            // waits for the old devices' receipts leaves the outbox when a
+            // person checks the new list.
+            self.alert(AlertKind::NewPhone {
+                user: user.to_owned(),
+            });
+        }
+        if moved || now_held != was_held {
+            self.state_generation = self.state_generation.saturating_add(1);
+            self.save_due = true;
+            self.note_added_computer(user, &before);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// For each contact whose messages claimed a newer list than the one
+    /// held, at most once an hour each: fetch it from the directory and
+    /// replay it. If it is still behind the claim after that (the fetch
+    /// failed, or the directory gave an older list), alert the person.
+    /// Never fails the poll: a lost fetch is the alert, and the next
+    /// contact's then waits for the next poll.
+    async fn fetch_claimed(&mut self) {
+        let clk = self.contact_minutes();
+        let due: Vec<(String, u64, [u8; tacenta_devicelist::ACCOUNT_LEN])> = match &self.contacts {
+            None => return,
+            Some(c) => c
+                .claimed
+                .iter()
+                .filter(|(user, _)| {
+                    c.fetched_at
+                        .get(*user)
+                        .is_none_or(|at| clk.saturating_sub(*at) >= FETCH_EVERY_MINUTES)
+                })
+                .filter_map(|(user, claim)| {
+                    Some((user.clone(), *claim, c.contact(user)?.held().body.account))
+                })
+                .collect(),
+        };
+        for (user, claim, account) in due {
+            let answered = self.fetch_and_replay(&user, account, clk).await.is_ok();
+            // Counted once it is over: a poll dropped meanwhile asks again.
+            let Some(c) = self.contacts.as_mut() else {
+                return;
+            };
+            c.fetched_at.insert(user.clone(), clk);
+            c.fetches = c.fetches.saturating_add(1);
+            c.claimed.remove(&user);
+            if c.held_version(&user).unwrap_or(0) < claim {
+                self.alert(AlertKind::ListUpdateMissed { user });
+            }
+            if !answered {
+                return;
+            }
+        }
+    }
+
+    /// Start checking `user` (`tenant/username`) on a video call: both
+    /// people start within 10 minutes, then each phone shows six numbers
+    /// ([`call_check_code`](Self::call_check_code)) for one to read aloud and
+    /// the other to type ([`confirm_call_check`](Self::confirm_call_check)).
+    /// Needs this phone's list published. Refused for this phone's own user,
+    /// and for someone only scanning works for: a call check with them did
+    /// not match, or ran [`contact_rules::MAX_CALL_RUNS`] times without a
+    /// match since they were last checked (scan codes instead).
+    ///
+    /// Starting again replaces a check in progress. Each start, finished or
+    /// not, counts as a run: a server in the middle that quietly stops the
+    /// checks it would lose gets no more chances than that.
+    #[doc(hidden)]
+    pub async fn start_call_check(&mut self, user: &str) -> Result<()> {
+        use rand::TryRngCore as _;
+        self.ensure_signed_in()?;
+        self.refuse_on_computer()?;
+        if self.only_scanning(user) {
+            return Err(Error::InvalidArgument(
+                "a call check with this person did not work: scan codes instead",
+            ));
+        }
+        let Some(own) = self
+            .contacts
+            .as_ref()
+            .and_then(|c| c.own.clone().filter(|_| c.own_stored))
+        else {
+            return Err(Error::InvalidArgument(
+                "this account has no device list yet",
+            ));
+        };
+        let mut nonce = [0u8; tacenta_devicelist::NONCE_LEN];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|_| Error::Crypto("the operating system's random source failed".into()))?;
+        let deployment = own.body.deployment;
+        let (check, first) = tacenta_devicelist::CallCheck::start(deployment, own, user, nonce)
+            .ok_or(Error::InvalidArgument("you cannot check yourself"))?;
+        let sent = self.send_call(user, &first).await;
+        self.or_signed_out(sent).await?;
+        // The initiator's run is its open, counted once it is sent (a check
+        // whose open was refused is not kept, so it gives nobody a chance);
+        // the responder counts each open it answers.
+        self.count_call_runs(user, check.runs());
+        let started = self.contact_minutes();
+        self.calls.insert(
+            user.to_owned(),
+            PendingCall {
+                check,
+                started,
+                tries: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// The six numbers to read aloud for the call check with `user`, once
+    /// both phones have swapped what they need; `None` before.
+    #[doc(hidden)]
+    pub fn call_check_code(&self, user: &str) -> Option<String> {
+        let pending = self.calls.get(user)?;
+        pending.check.code().map(tacenta_devicelist::show_code)
+    }
+
+    /// The numbers this person heard from `user`, typed. A match checks
+    /// `user`, as a scan would. A first mismatch may be typed again; a
+    /// second ends the check, and from then on only scanning works for
+    /// `user`.
+    #[doc(hidden)]
+    pub fn confirm_call_check(&mut self, user: &str, typed: &str) -> Result<CallOutcome> {
+        self.refuse_on_computer()?;
+        let Some(pending) = self.calls.get_mut(user) else {
+            return Err(Error::InvalidArgument(
+                "no call check with this person is running",
+            ));
+        };
+        let matched = match pending.check.matches(typed) {
+            Ok(m) => m,
+            Err(tacenta_devicelist::CallError::NotSixDigits) => {
+                return Err(Error::InvalidArgument("type the six numbers you heard"));
+            }
+            Err(_) => {
+                return Err(Error::InvalidArgument(
+                    "the numbers are not ready yet: wait for both phones",
+                ));
+            }
+        };
+        if matched {
+            let list = pending
+                .check
+                .their_list()
+                .cloned()
+                .ok_or(Error::Protocol("a matched check has the other list"))?;
+            self.check_contact_as(list, CheckedBy::Call, Met::Video)?;
+            self.calls.remove(user);
+            return Ok(CallOutcome::Checked);
+        }
+        pending.tries += 1;
+        if pending.tries < 2 {
+            return Ok(CallOutcome::TryAgain);
+        }
+        self.calls.remove(user);
+        self.lock_to_scanning(user);
+        Ok(CallOutcome::NoMatch)
+    }
+
+    /// Whether only scanning works for `user`: their call-check runs are
+    /// used up.
+    fn only_scanning(&self, user: &str) -> bool {
+        self.contacts.as_ref().is_some_and(|c| {
+            c.call_runs.get(user).copied().unwrap_or(0) >= contact_rules::MAX_CALL_RUNS
+        })
+    }
+
+    /// Count `runs` more call-check runs with `user`, up to the most, kept
+    /// with the next save.
+    fn count_call_runs(&mut self, user: &str, runs: u32) {
+        let Some(contacts) = self.contacts.as_mut() else {
+            return;
+        };
+        if runs == 0 {
+            return;
+        }
+        let now = contacts.call_runs.get(user).copied().unwrap_or(0);
+        let next = u32::from(now)
+            .saturating_add(runs)
+            .min(u32::from(contact_rules::MAX_CALL_RUNS)) as u8;
+        if next == now {
+            return;
+        }
+        contacts.call_runs.insert(user.to_owned(), next);
+        while contacts.call_runs.len() > contact_rules::MAX_CALL_PEOPLE as usize {
+            contacts.call_runs.pop_first();
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+    }
+
+    /// Only scanning works for `user` from now on, kept with the next save.
+    fn lock_to_scanning(&mut self, user: &str) {
+        self.count_call_runs(user, u32::from(contact_rules::MAX_CALL_RUNS));
+    }
+
+    /// A call check's message from `user`. Taken only while this person is
+    /// checking `user` and within 10 minutes of starting; anything else is
+    /// dropped unread. A message out of order (a repeat, or one for an
+    /// earlier run) is ignored. A new open (the other person started again)
+    /// is a new run: counted, and answered only while runs are left. A list
+    /// that is not `user`'s, or a reveal that breaks its commitment, ends
+    /// the check; the broken commitment is someone in the middle, so only
+    /// scanning works for `user` after it.
+    fn take_call(&mut self, user: &str, bytes: &[u8]) {
+        use tacenta_devicelist::{CallError, CallMessage};
+        let now = self.contact_minutes();
+        let Some(pending) = self.calls.get_mut(user) else {
+            return;
+        };
+        if now.saturating_sub(pending.started) > CALL_WINDOW_MINUTES {
+            self.calls.remove(user);
+            return;
+        }
+        let Some(msg) = CallMessage::decode(bytes) else {
+            return;
+        };
+        let before = pending.check.runs();
+        let received = pending.check.receive(msg);
+        let new_runs = pending.check.runs().saturating_sub(before);
+        if new_runs > 0 {
+            if self.only_scanning(user) {
+                self.calls.remove(user);
+                return;
+            }
+            self.count_call_runs(user, new_runs);
+        }
+        match received {
+            Ok(Some(reply)) => self.call_replies.push((user.to_owned(), reply)),
+            Ok(None) | Err(CallError::OutOfOrder) => {}
+            Err(CallError::CommitmentBroken) => {
+                self.calls.remove(user);
+                self.lock_to_scanning(user);
+            }
+            Err(_) => {
+                self.calls.remove(user);
+            }
+        }
+    }
+
+    /// Send the replies a poll's call messages called for. A reply that
+    /// cannot be sent ends nothing: the other phone's next ready or the
+    /// person starting again recovers it.
+    async fn send_call_replies(&mut self) {
+        while let Some((user, msg)) = self.call_replies.first().cloned() {
+            let _ = self.send_call(&user, &msg).await;
+            self.call_replies.remove(0);
+        }
+    }
+
+    /// A call check's message to `user`'s phone, outside any session.
+    async fn send_call(&mut self, user: &str, msg: &tacenta_devicelist::CallMessage) -> Result<()> {
+        #[cfg(feature = "test-signer")]
+        let changed;
+        #[cfg(feature = "test-signer")]
+        let msg = match msg {
+            tacenta_devicelist::CallMessage::Reveal { r_a, r_b } if self.tamper.break_reveal => {
+                let mut r_a = *r_a;
+                r_a[0] ^= 1;
+                changed = tacenta_devicelist::CallMessage::Reveal { r_a, r_b: *r_b };
+                &changed
+            }
+            m => m,
+        };
+        let mut payload = CALL_PREFIX.to_vec();
+        payload.extend(
+            msg.encode()
+                .ok_or(Error::InvalidArgument("the list does not encode"))?,
+        );
+        let request = encode_request(&Request::Send {
+            to: DeviceAddr::new(user, 1),
+            envelope: Envelope {
+                kind: Kind::Dm,
+                payload,
+            },
+        });
+        match decode_response(&self.relay.request(&request).await?) {
+            Some(Response::Ok) => Ok(()),
+            Some(Response::TooLarge) => Err(Error::Relay(RelayRefusal::TooLarge)),
+            Some(Response::QueueFull) => Err(Error::Relay(RelayRefusal::QueueFull)),
+            Some(Response::UnknownRecipient) => Err(Error::Relay(RelayRefusal::UnknownRecipient)),
+            _ => Err(Error::Protocol("send was not accepted")),
+        }
+    }
+
+    /// The phone: start linking the computer whose code the person scanned
+    /// (decision 0162, increment 9). Needs this phone's list stored. The
+    /// code must be a computer's link code for this account on this server
+    /// ([`Error::Link`] otherwise, nothing sent). The computer's identity is
+    /// the server's answer for the device the code names; the code's HMAC
+    /// makes a wrong answer fail on the computer. Starting again replaces a
+    /// link in progress.
+    #[doc(hidden)]
+    pub async fn start_link(&mut self, code: &str) -> Result<()> {
+        let started = self
+            .start_link_kind(code, tacenta_devicelist::LinkKind::Computer)
+            .await;
+        self.or_signed_out(started).await
+    }
+
+    /// The phone: start moving the account to the new phone whose `phone`
+    /// code the person scanned at "Move to a new phone" (increment 12). As
+    /// [`start_link`](Self::start_link) otherwise; a computer's code is
+    /// refused here, as a new phone's is there.
+    #[doc(hidden)]
+    pub async fn start_move(&mut self, code: &str) -> Result<()> {
+        let started = self
+            .start_link_kind(code, tacenta_devicelist::LinkKind::Phone)
+            .await;
+        self.or_signed_out(started).await
+    }
+
+    async fn start_link_kind(
+        &mut self,
+        code: &str,
+        kind: tacenta_devicelist::LinkKind,
+    ) -> Result<()> {
+        use rand::TryRngCore as _;
+        use tacenta_devicelist::{PhoneLink, read_link_code};
+        self.ensure_signed_in()?;
+        self.refuse_on_computer()?;
+        // A computer or a new phone needs the words written down first.
+        self.refuse_before_backup()?;
+        // The list to sign at the end follows the one held now, so it must
+        // be the newest: one this phone published but did not keep, too.
+        let _ = self.catch_up_own_list().await;
+        let Some(own) = self
+            .contacts
+            .as_ref()
+            .and_then(|c| c.own.clone().filter(|_| c.own_stored))
+        else {
+            return Err(Error::InvalidArgument(
+                "this account has no device list yet",
+            ));
+        };
+        let code = read_link_code(code.trim(), kind, &own.body.deployment, &own.body.user)
+            .map_err(Error::Link)?;
+        let computer = DeviceAddr::new(&own.body.user, code.device);
+        if computer == self.me {
+            return Err(Error::InvalidArgument("this is this phone's own code"));
+        }
+        // The code of the link under way, scanned again: go on with that
+        // link. The other device answers one scan of a code, so a new link
+        // on it would wait for ever; the tries and the time stay as they are.
+        // Only the very same code: one of the other kind would have the
+        // person approve something else than the screen says.
+        if let Some(p) = self
+            .phone_link
+            .as_ref()
+            .filter(|p| p.link.is_of(&code) && !p.link.stopped())
+        {
+            if p.link.ready_to_type() {
+                return Ok(());
+            }
+            // The hello may not have arrived. The same one again: the other
+            // device takes no other, and gives it the same answer.
+            let hello = p.hello.clone();
+            return self.send_link(&computer, &hello).await;
+        }
+        let identity = match self.lookup_peer(&computer).await? {
+            DirResponse::Found { identity, .. } => identity,
+            other => return Err(Error::Directory(other)),
+        };
+        let ident: [u8; 32] = identity
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Protocol("the directory's identity is not a key"))?;
+        let mut listed = [0x05; tacenta_devicelist::IDENT_LEN];
+        listed[1..].copy_from_slice(&ident);
+        let mut r_p = [0u8; tacenta_devicelist::LINK_NONCE_LEN];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut r_p)
+            .map_err(|_| Error::Crypto("the operating system's random source failed".into()))?;
+        let (link, hello) = PhoneLink::start(code, &own, listed, r_p).map_err(Error::Link)?;
+        // Kept before it is sent: if the send fails, the hello may have
+        // arrived all the same.
+        self.phone_link = Some(PhoneSideLink {
+            link,
+            hello: hello.clone(),
+            computer: computer.clone(),
+            started: self.contact_minutes(),
+            sealed_in: None,
+        });
+        self.send_link(&computer, &hello).await
+    }
+
+    /// The phone: whether the computer answered and the person can type
+    /// the numbers it shows. Also true once the link's time is over, so that
+    /// typing says so instead of the person waiting for ever.
+    #[doc(hidden)]
+    pub fn link_ready(&self) -> bool {
+        // A new phone's proposal must be in first: the old phone opens it
+        // as soon as the numbers match.
+        self.phone_link.as_ref().is_some_and(|l| {
+            self.link_is_late(l)
+                || (l.link.ready_to_type()
+                    && (l.link.kind() == tacenta_devicelist::LinkKind::Computer
+                        || l.sealed_in.is_some()))
+        })
+    }
+
+    /// The phone: whether `link`'s time is over by this phone's clock.
+    fn link_is_late(&self, link: &PhoneSideLink) -> bool {
+        self.contact_minutes().saturating_sub(link.started) > tacenta_devicelist::LINK_WAIT_MINUTES
+    }
+
+    /// The phone: the computer its own list names, for the line the phone
+    /// always shows ("Your computer"); `None` on a computer or with none.
+    /// Its number is 0 until the directory gives it: a computer on the list
+    /// is shown whatever the server says.
+    #[doc(hidden)]
+    pub fn linked_computer(&self) -> Option<DeviceAddr> {
+        if self.is_linked_computer() {
+            return None;
+        }
+        let names_one = self
+            .own_list()?
+            .body
+            .devices
+            .iter()
+            .any(|d| d.role == tacenta_devicelist::Role::Computer);
+        let device = self.contacts.as_ref()?.own_computer.unwrap_or(0);
+        names_one.then(|| DeviceAddr::new(&self.me.user, device))
+    }
+
+    /// The phone: whether to show "Stay signed in on [name]?", a week after
+    /// its list was last dated, while it lists a computer (decision 0162,
+    /// increment 11).
+    #[doc(hidden)]
+    pub fn renewal_due(&self) -> bool {
+        self.linked_computer().is_some()
+            && self.own_list().is_some_and(|l| {
+                self.contact_minutes().saturating_sub(l.body.issued) >= RENEW_ASK_MINUTES
+            })
+    }
+
+    /// The phone: keep its computer signed in for 14 days from today, by
+    /// signing the same list again at the next version, dated today, with the
+    /// account key. Contacts take it from the phone's or the computer's
+    /// next message, or fetch it when the computer lapses at them.
+    #[doc(hidden)]
+    pub async fn keep_computer_signed_in(&mut self, key: &dyn AccountSigner) -> Result<()> {
+        self.refuse_on_computer()?;
+        if self.linked_computer().is_none() {
+            return Err(Error::InvalidArgument(
+                "there is no computer to keep signed in",
+            ));
+        }
+        self.publish_next_list_by(key).await
+    }
+
+    /// The phone: remove its computer, by signing the next list without
+    /// it. Each contact stops talking with the computer as soon as it takes
+    /// that list; the server stops relaying for it at once; the computer
+    /// signs itself out when it sees the list.
+    #[doc(hidden)]
+    pub async fn remove_computer(&mut self, key: &dyn AccountSigner) -> Result<()> {
+        use tacenta_devicelist::Role;
+        self.ensure_signed_in()?;
+        self.refuse_on_computer()?;
+        let Some(held) = self
+            .contacts
+            .as_ref()
+            .and_then(|c| c.own.clone().filter(|_| c.own_stored))
+        else {
+            return Err(Error::InvalidArgument("there is no stored list to follow"));
+        };
+        if !held.body.devices.iter().any(|d| d.role == Role::Computer) {
+            return Err(Error::InvalidArgument("there is no computer to remove"));
+        }
+        self.check_first_list_key(key)?;
+        let body = self.without_computer(&held.body)?;
+        self.publish_list_body_by(key, body).await?;
+        self.computer_gone().await
+    }
+
+    /// The list that follows `held` with its computer taken off.
+    pub(crate) fn without_computer(
+        &self,
+        held: &tacenta_devicelist::ListBody,
+    ) -> Result<tacenta_devicelist::ListBody> {
+        let mut body = held.clone();
+        body.devices
+            .retain(|d| d.role != tacenta_devicelist::Role::Computer);
+        body.version = body
+            .version
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("the list's version is at its end"))?;
+        body.issued = self.list_date().max(held.issued);
+        Ok(body)
+    }
+
+    /// The directory holds a list without the computer: forget it here.
+    pub(crate) async fn computer_gone(&mut self) -> Result<()> {
+        if let Some(c) = self.contacts.as_mut() {
+            c.own_computer = None;
+        }
+        self.delivery.no_copies();
+        self.forget_records_sent();
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        self.save_now().await
+    }
+
+    /// A computer: ask the directory, at most once a minute, whether its
+    /// account's list still names it. A newer list under the same account
+    /// key that does not signs it out, as its phone's doing.
+    #[doc(hidden)]
+    pub async fn check_still_listed(&mut self) -> Result<()> {
+        if !self.is_linked_computer() || self.signed_out {
+            return Ok(());
+        }
+        let clk = self.contact_minutes();
+        if self
+            .listed_checked_at
+            .is_some_and(|at| clk.saturating_sub(at) < LISTED_CHECK_MINUTES)
+        {
+            return Ok(());
+        }
+        let Some(own) = self.own_list().cloned() else {
+            return Ok(());
+        };
+        let party = &self.party;
+        let found = self
+            .directory
+            .fetch_list(&self.me.user, &own.body.account, &self.me, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await;
+        // Counted once it is over: a poll dropped meanwhile asks again.
+        self.listed_checked_at = Some(clk);
+        let record = match found? {
+            DirResponse::List { record } => record,
+            DirResponse::RateLimited => return Err(Error::Directory(DirResponse::RateLimited)),
+            _ => return Ok(()),
+        };
+        let Ok(published) = tacenta_devicelist::Published::decode(&record) else {
+            return Ok(());
+        };
+        let newest = published.current();
+        let me = self.party.identity_ec();
+        // The phone moved: follow its handover from the record, if the held
+        // keys accept it and it keeps this computer (increment 12).
+        if newest.body.account_key != own.body.account_key {
+            for step in published.log() {
+                if let tacenta_devicelist::Step::Handover(l, h) = step
+                    && self.follow_handover(l.clone(), h)
+                {
+                    return self.save_now().await;
+                }
+            }
+        }
+        // The words moved the account to a new phone, the old one lost
+        // (increment 13): a recovery the held card signed lists only the
+        // new phone, so this computer is signed out, as by its phone.
+        if newest.body.account_key != own.body.account_key
+            && let Ok(mut contact) = tacenta_devicelist::Contact::of_check(own.clone(), clk)
+        {
+            published.replay(&mut contact, clk);
+            if contact.pending().is_some() && moving::moved_from(&contact, &own, &me) {
+                self.removed_by_phone = true;
+                return self.sign_out_computer().await;
+            }
+        }
+        // A new card (increment 14): taken only through the contact rules,
+        // so only with the old card's signature, and only while the list
+        // still names this computer under the held account key. The phone's
+        // records never change the card.
+        if newest.body.recovery != own.body.recovery
+            && newest.body.account_key == own.body.account_key
+            && let Ok(mut contact) = tacenta_devicelist::Contact::of_check(own.clone(), clk)
+        {
+            published.replay(&mut contact, clk);
+            let taken = contact.held();
+            if taken.body.recovery != own.body.recovery
+                && taken.body.version > own.body.version
+                && taken
+                    .body
+                    .devices
+                    .iter()
+                    .any(|d| d.ident == me && d.role == tacenta_devicelist::Role::Computer)
+            {
+                if let Some(c) = self.contacts.as_mut() {
+                    c.own = Some(taken.clone());
+                }
+                self.state_generation = self.state_generation.saturating_add(1);
+                self.save_due = true;
+                return self.save_now().await;
+            }
+        }
+        // Only the held account key speaks for the phone; a list the server
+        // made up, or an older one, changes nothing.
+        if newest.body.account != own.body.account
+            || newest.body.account_key != own.body.account_key
+            || newest.body.version <= own.body.version
+            || !newest.self_signed()
+            || newest.body.devices.iter().any(|d| d.ident == me)
+        {
+            return Ok(());
+        }
+        self.removed_by_phone = true;
+        self.sign_out_computer().await
+    }
+
+    /// A computer: sign out here. What it saved is replaced by an empty
+    /// marker, so nothing of the account stays on it, and it sends nothing
+    /// more; signing in again makes it a new computer for the phone to add.
+    /// Refused on a phone, which is the account (`needsPhone` is the
+    /// computer's; a phone is told to remove its computer instead).
+    #[doc(hidden)]
+    pub async fn sign_out_computer(&mut self) -> Result<()> {
+        if !self.is_linked_computer() {
+            return Err(Error::InvalidArgument(
+                "only a computer signs out: the phone is the account",
+            ));
+        }
+        self.signed_out = true;
+        self.delivery.no_copies();
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        self.save_now().await
+    }
+
+    /// The phone: the numbers the computer shows, as the person typed them.
+    /// A match signs, with `key`, the next list with the computer in it (in
+    /// place of any other computer) and publishes it. A first mismatch may
+    /// be typed again; a second stops the link on both devices, as typing
+    /// once the phone's ten minutes are over does: the new device may have
+    /// given up by then.
+    #[doc(hidden)]
+    pub async fn confirm_link(
+        &mut self,
+        typed: &str,
+        key: &dyn AccountSigner,
+    ) -> Result<LinkOutcome> {
+        use tacenta_devicelist::Typed;
+        if !self.link_ready() {
+            return Err(Error::InvalidArgument(
+                "no link is waiting for numbers: wait for the computer",
+            ));
+        }
+        self.check_first_list_key(key)?;
+        // The list to sign must follow the newest one, and the answer to a
+        // change of it (a new card, say) may have been lost. An earlier try
+        // with the right numbers may have published this very list and then
+        // failed (its answer lost, or the save): finish it, however late.
+        if let Some(pending) = self.phone_link.as_ref()
+            && pending.link.kind() == tacenta_devicelist::LinkKind::Computer
+        {
+            let (device, ident) = (pending.computer.device, pending.link.linked());
+            let matched = pending.link.matched();
+            self.catch_up_own_list().await?;
+            if matched && self.own_list().and_then(moving::computer_in) == Some(ident) {
+                self.computer_added(device).await;
+                return Ok(LinkOutcome::Linked);
+            }
+        }
+        if self
+            .phone_link
+            .as_ref()
+            .is_some_and(|p| self.link_is_late(p))
+            && let Some(late) = self.phone_link.take()
+        {
+            let link_id = late.link.link_id();
+            let stop = tacenta_devicelist::LinkMessage::Stop { link_id };
+            let _ = self.send_link(&late.computer, &stop).await;
+            return Ok(LinkOutcome::Stopped);
+        }
+        let Some(own) = self.own_list().map(|l| l.body.clone()) else {
+            return Err(Error::InvalidArgument("there is no stored list to follow"));
+        };
+        let issued = self.list_date().max(own.issued);
+        let Some(pending) = self.phone_link.as_mut() else {
+            return Err(Error::InvalidArgument("no link is running"));
+        };
+        match pending.link.typed(typed).map_err(Error::Link)? {
+            Typed::Matched if pending.link.kind() == tacenta_devicelist::LinkKind::Phone => {
+                self.approve_move(key).await?;
+                Ok(LinkOutcome::Linked)
+            }
+            Typed::Matched => {
+                let body = pending
+                    .link
+                    .next_list(&own, issued)
+                    .ok_or(Error::InvalidArgument("the list's version is at its end"))?;
+                let device = pending.computer.device;
+                self.publish_list_body_by(key, body).await?;
+                self.computer_added(device).await;
+                Ok(LinkOutcome::Linked)
+            }
+            Typed::TryAgain => Ok(LinkOutcome::TryAgain),
+            Typed::Stopped(stop) => {
+                let to = pending.computer.clone();
+                self.phone_link = None;
+                let _ = self.send_link(&to, &stop).await;
+                Ok(LinkOutcome::Stopped)
+            }
+        }
+    }
+
+    /// The phone: its published list names the computer `device`, so the
+    /// link is done.
+    async fn computer_added(&mut self, device: u32) {
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.own_computer = Some(device);
+        }
+        self.forget_records_sent();
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        let _ = self.save_now().await;
+        // The records go now; a failure here leaves them due, and the next
+        // poll sends them.
+        let _ = self.send_records_if_due().await;
+        // Last: a call dropped before this, made again, says "linked".
+        self.phone_link = None;
+    }
+
+    /// The new device: start waiting to be linked, on the server
+    /// `deployment` names, and return the code to show. Good for one use
+    /// and five minutes; a new call makes a new code.
+    #[doc(hidden)]
+    pub fn begin_link(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+    ) -> Result<String> {
+        self.begin_link_kind(deployment, tacenta_devicelist::LinkKind::Computer)
+    }
+
+    /// [`begin_link`](Self::begin_link) for a device of `kind`: a computer,
+    /// or a new phone moving the account (increment 12).
+    fn begin_link_kind(
+        &mut self,
+        deployment: [u8; tacenta_devicelist::DEPLOYMENT_LEN],
+        kind: tacenta_devicelist::LinkKind,
+    ) -> Result<String> {
+        use rand::TryRngCore as _;
+        use tacenta_devicelist::NewDeviceLink;
+        self.ensure_signed_in()?;
+        if self.own_list().is_some() {
+            return Err(Error::InvalidArgument("this device is already on a list"));
+        }
+        if let Some(at) = self.link_stopped_at
+            && self.contact_minutes().saturating_sub(at) < LINK_STOP_WAIT_MINUTES
+        {
+            return Err(Error::Link(tacenta_devicelist::LinkError::Stopped));
+        }
+        let mut link_id = [0u8; tacenta_devicelist::LINK_ID_LEN];
+        let mut r_c = [0u8; tacenta_devicelist::LINK_NONCE_LEN];
+        let mut secret = [0u8; tacenta_devicelist::LINK_NONCE_LEN];
+        for b in [&mut link_id[..], &mut r_c, &mut secret] {
+            rand::rngs::OsRng
+                .try_fill_bytes(b)
+                .map_err(|_| Error::Crypto("the operating system's random source failed".into()))?;
+        }
+        let link = NewDeviceLink::new(
+            kind,
+            deployment,
+            &self.me.user,
+            self.me.device,
+            self.party.identity_ec(),
+            link_id,
+            r_c,
+            secret,
+            self.contact_minutes(),
+        );
+        zeroize::Zeroize::zeroize(&mut secret);
+        zeroize::Zeroize::zeroize(&mut r_c);
+        let link = link.ok_or(Error::InvalidArgument(
+            "this account's name cannot be linked",
+        ))?;
+        let code = link.code().ok_or(Error::InvalidArgument(
+            "this account's name cannot be linked",
+        ))?;
+        self.device_link = Some(DeviceSideLink {
+            link,
+            phone: None,
+            asked: 0,
+        });
+        // From here this device reads only link messages, which are taken
+        // before any decryption: with the rules on and no checked contact,
+        // every other message is dropped unread, whatever the server
+        // delivers. The server's rule that only the phone may reach an
+        // unlisted device is defence in depth, not the guard.
+        self.require_checked_contacts();
+        Ok(code)
+    }
+
+    /// The new device: the six numbers to show once the phone's hello is
+    /// in; `None` before, and once the link stopped or the code expired.
+    #[doc(hidden)]
+    pub fn link_digits(&self) -> Option<String> {
+        let digits = self.device_link.as_ref()?.link.digits()?;
+        Some(tacenta_devicelist::show_code(digits))
+    }
+
+    /// The new device: whether the phone has added it. Fetches this
+    /// account's list by the account id the phone's hello named, and takes
+    /// it only if it is signed by the account key the hello named and shows
+    /// that phone adding this device; then this device holds that list as
+    /// its own, saved. `false` while the phone has not yet scanned the code
+    /// or published the list; `true` again once added (a poll may have
+    /// taken the list first); refused as `invalidArgument` if no link was
+    /// begun, the phone stopped it, or its time is over.
+    #[doc(hidden)]
+    pub async fn finish_link(&mut self) -> Result<bool> {
+        use tacenta_devicelist::Published;
+        self.ensure_signed_in()?;
+        let now = self.contact_minutes();
+        let Some(link) = self.device_link.as_mut() else {
+            if self.is_linked_computer() {
+                self.save_now().await?;
+                return Ok(true);
+            }
+            return Err(Error::InvalidArgument(
+                "this device is not waiting to be linked",
+            ));
+        };
+        // A computer polls this from the moment it shows its code: waiting
+        // is not an error until nothing more can come of the link.
+        let not_added = match link.link.ended(now) {
+            Some(why) => Err(Error::Link(why)),
+            None => Ok(false),
+        };
+        let Some(account) = link.link.account() else {
+            return not_added;
+        };
+        // Always at the end, so that a computer added just in time is not
+        // told that it was not.
+        link.asked = link.asked.saturating_add(1);
+        if link.asked > LINK_ASKS_AT_ONCE
+            && !link.asked.is_multiple_of(LINK_ASKS_EVERY)
+            && not_added.is_ok()
+        {
+            return not_added;
+        }
+        let party = &self.party;
+        let found = self
+            .directory
+            .fetch_list(&self.me.user, &account, &self.me, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await?;
+        let record = match found {
+            DirResponse::List { record } => record,
+            // Asked too often: that says nothing about the link.
+            DirResponse::NotFound | DirResponse::RateLimited => return not_added,
+            other => return Err(Error::Directory(other)),
+        };
+        let Ok(held) = Published::decode(&record) else {
+            return not_added;
+        };
+        let list = held.current().clone();
+        let Some(pending) = self.device_link.as_ref() else {
+            return Ok(false);
+        };
+        if pending.link.accept_list(&list).is_err() {
+            return not_added;
+        }
+        self.device_link = None;
+        self.require_checked_contacts();
+        if let Some(contacts) = self.contacts.as_mut() {
+            contacts.own = Some(list);
+            contacts.own_stored = true;
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        self.save_now().await?;
+        Ok(true)
+    }
+
+    /// Whether this device is the computer its own account's list names.
+    #[doc(hidden)]
+    pub fn is_linked_computer(&self) -> bool {
+        self.listed_as(tacenta_devicelist::Role::Computer)
+    }
+
+    /// Whether this device is the phone its own account's list names. True
+    /// of a new phone from just before its move is published: `finish_move`
+    /// says whether the move is done.
+    #[doc(hidden)]
+    pub fn is_listed_phone(&self) -> bool {
+        self.listed_as(tacenta_devicelist::Role::Phone)
+    }
+
+    /// Whether this device is done waiting to be added, as either: a poll
+    /// for a link message would take the app's own messages from it.
+    #[doc(hidden)]
+    pub fn is_on_a_list(&self) -> bool {
+        self.is_linked_computer() || self.is_listed_phone()
+    }
+
+    fn listed_as(&self, role: tacenta_devicelist::Role) -> bool {
+        let me = self.party.identity_ec();
+        self.own_list().is_some_and(|l| {
+            l.body
+                .devices
+                .iter()
+                .any(|d| d.ident == me && d.role == role)
+        })
+    }
+
+    /// [`Error::NeedsPhone`] on a linked computer: changes to the records
+    /// are the phone's alone, and reach the computer as a copy.
+    fn refuse_on_computer(&self) -> Result<()> {
+        if self.is_linked_computer() {
+            return Err(Error::NeedsPhone);
+        }
+        Ok(())
+    }
+
+    /// On a phone with a linked computer: send it the records if they
+    /// changed since they were last sent to it. Saved like a receipt
+    /// before it goes out. Not resent by the outbox: the next change, or the
+    /// next restart, sends the whole of them again; one refused is tried again. A host that saves the
+    /// state itself sends them with
+    /// [`send_records_saving`](Self::send_records_saving) instead.
+    async fn send_records_if_due(&mut self) -> Result<()> {
+        if self.host_saves {
+            return Ok(());
+        }
+        let sink = self.state_sink.clone();
+        self.send_records_with(sink.map(|sink| {
+            move |state: Vec<u8>| {
+                let sink = sink.clone();
+                async move { sink.save(&state).map_err(Error::StateSink) }
+            }
+        }))
+        .await
+    }
+
+    /// The records, if due, each after `save` has the state past them: the
+    /// host's half of [`host_saves`](Self::host_saves), called where it
+    /// sends the receipts.
+    #[doc(hidden)]
+    pub async fn send_records_saving<F, Fut>(&mut self, save: F) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.send_records_with(Some(save)).await
+    }
+
+    /// The computer or what it should have changed: send the records anew.
+    fn forget_records_sent(&mut self) {
+        self.records_sent = None;
+        self.records_refused = None;
+    }
+
+    /// On a phone: its computer's number, and the records to send it with
+    /// their digest, unless they went to it already.
+    fn records_due(&self) -> Option<(u32, [u8; 32], Vec<u8>)> {
+        use sha2::Digest as _;
+        if self.is_linked_computer() {
+            return None;
+        }
+        let contacts = self.contacts.as_ref().filter(|c| c.own_stored)?;
+        let device = contacts.own_computer?;
+        let records = contacts.records()?;
+        let digest: [u8; 32] = sha2::Sha256::digest(&records).into();
+        (self.records_sent != Some((device, digest))).then_some((device, digest, records))
+    }
+
+    async fn send_records_with<F, Fut>(&mut self, save: Option<F>) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let Some((device, digest, records)) = self.records_due() else {
+            self.records_refused = None;
+            return Ok(());
+        };
+        // Each try encrypts again, and the computer can skip only so many
+        // lost messages: refused ones wait longer each time.
+        let tries = match self.records_refused {
+            Some(r) if r.of == (device, digest) => {
+                if self.delivery.polls < r.due {
+                    return Ok(());
+                }
+                r.tries
+            }
+            _ => 0,
+        };
+        self.records_refused = Some(RecordsRefused {
+            of: (device, digest),
+            tries: tries.saturating_add(1),
+            due: self.delivery.polls + delivery::backoff(tries.saturating_add(1)),
+        });
+        #[cfg(feature = "test-signer")]
+        if self.tamper.refuse_records > 0 {
+            self.tamper.refuse_records -= 1;
+            return Err(Error::Relay(RelayRefusal::UnknownRecipient));
+        }
+        let to = DeviceAddr::new(&self.me.user, device);
+        let sent = self
+            .send_unkept(&to, delivery::records(&records), save)
+            .await;
+        // This phone's own rules refused (the computer lapsed, say): trying
+        // again by the timer would not change that.
+        if matches!(
+            sent,
+            Err(Error::NotChecked(_) | Error::UnexpectedIdentity(_))
+        ) && let Some(r) = self.records_refused.as_mut()
+        {
+            r.tries = delivery::RESENDS_MAX;
+        }
+        sent?;
+        self.records_refused = None;
+        self.records_sent = Some((device, digest));
+        Ok(())
+    }
+
+    /// A link message from `from`. The phone takes it only from the
+    /// computer it is linking (`confirm_link` minds the time); the new device
+    /// only from its own account. Anything else is dropped unread.
+    fn take_link(&mut self, from: &DeviceAddr, bytes: &[u8]) {
+        use tacenta_devicelist::{LinkError, LinkMessage};
+        let Some(msg) = LinkMessage::decode(bytes) else {
+            return;
+        };
+        let now = self.contact_minutes();
+        if let Some(pending) = self.phone_link.as_mut()
+            && pending.computer == *from
+        {
+            if let LinkMessage::Sealed { link_id, sealed } = msg {
+                // Kept unopened until the numbers match; only the newest.
+                if link_id == pending.link.link_id()
+                    && pending.link.kind() == tacenta_devicelist::LinkKind::Phone
+                {
+                    pending.sealed_in = Some(sealed);
+                }
+                return;
+            }
+            // One that does not fit changes nothing: with no good answer,
+            // the link ends by its time, and the person is told.
+            let _ = pending.link.receive(msg);
+            return;
+        }
+        if from.user != self.me.user || *from == self.me {
+            return;
+        }
+        let Some(pending) = self.device_link.as_mut() else {
+            return;
+        };
+        if pending.phone.as_ref().is_some_and(|p| p != from) {
+            return;
+        }
+        if let LinkMessage::Sealed { link_id, sealed } = msg {
+            // The old phone's approval, from the phone whose hello was
+            // taken; opened by `finish_move`.
+            if link_id == pending.link.link_id()
+                && pending.phone.as_ref() == Some(from)
+                && let Some(m) = self.move_in.as_mut()
+            {
+                m.approval = Some(sealed);
+            }
+            return;
+        }
+        let stop = matches!(msg, LinkMessage::Stop { .. });
+        match pending.link.receive(msg, now) {
+            Ok(Some(reply)) => {
+                pending.phone = Some(from.clone());
+                self.link_replies.push((from.clone(), reply));
+            }
+            Ok(None) if stop => self.link_stopped_at = Some(now),
+            Ok(None) => {}
+            // A forged or stale hello changes nothing; the code lives on.
+            Err(LinkError::MacMismatch | LinkError::OutOfOrder | LinkError::Used) => {}
+            Err(_) => self.device_link = None,
+        }
+    }
+
+    /// Send the replies a poll's link messages called for. One that cannot
+    /// be sent ends nothing: the phone sends its hello again when the code is
+    /// scanned again, and the same hello gets the same reveal. Each is kept
+    /// until it was tried, so a poll dropped here loses none.
+    async fn send_link_replies(&mut self) {
+        while let Some((to, msg)) = self.link_replies.first().cloned() {
+            let _ = self.send_link(&to, &msg).await;
+            self.link_replies.remove(0);
+        }
+    }
+
+    /// A link message to `to`, outside any session.
+    async fn send_link(
+        &mut self,
+        to: &DeviceAddr,
+        msg: &tacenta_devicelist::LinkMessage,
+    ) -> Result<()> {
+        let mut payload = LINK_PREFIX.to_vec();
+        payload.extend(msg.encode());
+        let request = encode_request(&Request::Send {
+            to: to.clone(),
+            envelope: Envelope {
+                kind: Kind::Dm,
+                payload,
+            },
+        });
+        let answer = match self.relay.request(&request).await {
+            // The connection was closed before this went out, as after a
+            // pause: open it again, so the person need not approve twice.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                self.redial().await?;
+                self.relay.request(&request).await?
+            }
+            answer => answer?,
+        };
+        match decode_response(&answer) {
+            Some(Response::Ok) => Ok(()),
+            Some(Response::TooLarge) => Err(Error::Relay(RelayRefusal::TooLarge)),
+            Some(Response::QueueFull) => Err(Error::Relay(RelayRefusal::QueueFull)),
+            Some(Response::UnknownRecipient) => Err(Error::Relay(RelayRefusal::UnknownRecipient)),
+            _ => Err(Error::Protocol("send was not accepted")),
+        }
+    }
+
+    /// Adds an alert, unless the same one is waiting already.
+    /// Alert the person if `user`'s held list now names a computer that
+    /// `before` did not: added, not renewed or kept.
+    fn note_added_computer(&mut self, user: &str, before: &[tacenta_core::crypto::IdentityEc]) {
+        let now = self
+            .contacts
+            .as_ref()
+            .map(|c| c.computers(user))
+            .unwrap_or_default();
+        if now.iter().any(|c| !before.contains(c)) {
+            self.alert(AlertKind::ComputerAdded {
+                user: user.to_owned(),
+            });
+        }
+    }
+
+    fn alert(&mut self, kind: AlertKind) {
+        if self.alerts.iter().any(|a| a.kind == kind) {
+            return;
+        }
+        let id = self.next_alert;
+        self.next_alert = self.next_alert.saturating_add(1);
+        self.alerts.push(EngineAlert { id, kind });
+    }
+
+    /// Alerts the person has not yet seen acknowledged, oldest first.
+    #[doc(hidden)]
+    pub fn alerts(&self) -> Vec<EngineAlert> {
+        self.alerts.clone()
+    }
+
+    /// The app showed alert `id`: it is not returned again.
+    #[doc(hidden)]
+    pub fn acknowledge_alert(&mut self, id: u64) {
+        self.alerts.retain(|a| a.id != id);
+    }
+
+    /// With the rules on, whether a message from `from` is one to decrypt:
+    /// the key it would be decrypted under is one `from`'s checked list
+    /// names now. Always true with the rules off.
+    fn sender_is_listed(&self, from: &DeviceAddr, peer: &PeerAddress, framed: &[u8]) -> bool {
+        let Some(contacts) = &self.contacts else {
+            return true;
+        };
+        self.party
+            .sender_identity_ec(peer, framed)
+            .is_some_and(|key| contacts.accepts(&from.user, &key, self.contact_minutes()))
     }
 
     /// Decision 0078, 3b rule 3, in its order: sessions, then prekeys, then
@@ -3011,6 +5862,7 @@ impl<P: CryptoProvider> Engine<P> {
         self.party.clear_sessions();
         self.sessions.clear();
         self.restore = RestoreOutcome::SessionsDiscarded;
+        self.sessions_dropped();
     }
 
     /// What the constructor found: whether restored sessions are in use or
@@ -3068,14 +5920,6 @@ impl<P: CryptoProvider> Engine<P> {
     /// as does the wait for the next poll or send itself. A client that cannot tolerate
     /// the send-side dependency should not attach a store (and gets no rollback
     /// claim).
-    /// Bump the counter for a receive's advance still owed, best-effort as
-    /// every receive commit is: the messages were already handed over.
-    fn settle_receive_advance(&mut self) {
-        if std::mem::take(&mut self.receive_advance_due) {
-            let _ = self.commit_ratchet_advance();
-        }
-    }
-
     fn commit_ratchet_advance(&self) -> Result<()> {
         if let Some(store) = &self.secure_store {
             let advanced = store.bump_rollback_counter().map_err(store_err)?;
@@ -3094,6 +5938,44 @@ impl<P: CryptoProvider> Engine<P> {
         Ok(())
     }
 
+    /// Bump the counter for every advance still owed.
+    fn settle_advances(&mut self) -> Result<()> {
+        let settled = self.try_settle_advances();
+        self.advance_refused = settled.is_err();
+        settled
+    }
+
+    /// Before anything new is encrypted: an advance the store refused comes
+    /// first. Refused sends must not add up, as a restart raises the store by
+    /// a few steps only.
+    fn settle_refused_advance(&mut self) -> Result<()> {
+        match self.advance_refused {
+            true => self.settle_advances(),
+            false => Ok(()),
+        }
+    }
+
+    fn try_settle_advances(&mut self) -> Result<()> {
+        if self.advance_refused
+            && let Some(store) = &self.secure_store
+        {
+            // A store can write its counter and then fail, as when it locks
+            // before it reads it back.
+            let held = store.rollback_counter().map_err(store_err)?;
+            let seen = self.counter_seen.load(std::sync::atomic::Ordering::SeqCst);
+            if held > seen {
+                self.counter_seen
+                    .store(held, std::sync::atomic::Ordering::SeqCst);
+                self.advances_due = self.advances_due.saturating_sub(held - seen);
+            }
+        }
+        while self.advances_due > 0 {
+            self.commit_ratchet_advance()?;
+            self.advances_due -= 1;
+        }
+        Ok(())
+    }
+
     /// Whether this client currently holds an open session with `peer` — a
     /// conversation it can resume without a fresh handshake. Goes to `false`
     /// for every peer after a rollback [`checkpoint`](Client::checkpoint)
@@ -3102,8 +5984,9 @@ impl<P: CryptoProvider> Engine<P> {
         self.sessions.contains(peer)
     }
 
-    /// Re-establish the directory and relay connections, re-authenticating
-    /// with this client's identity. Sessions live in memory and survive, so
+    /// Re-establish the relay connection, re-authenticating with this
+    /// client's identity, and ask the directory over a new one from now on.
+    /// Sessions live in memory and survive, so
     /// conversations continue where they left off. [`send`](Client::send) and
     /// [`receive`](Client::receive) call this themselves (with bounded
     /// backoff) when they find the connection gone; it is public for a caller
@@ -3118,17 +6001,25 @@ impl<P: CryptoProvider> Engine<P> {
         self.republish().await
     }
 
-    /// Re-establish both connections, nothing else.
+    /// Re-establish the relay connection, nothing else. The one to the
+    /// directory is let go too, as the network most likely took both; the
+    /// next question makes it anew.
     async fn redial(&mut self) -> Result<()> {
+        self.directory.hang_up();
         let dialer = &self.endpoints.dialer;
-        let directory = dialer.directory(self.endpoints.directory).await?;
         let party = &self.party;
         let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
         let relay = dialer
             .relay(self.endpoints.relay, &self.me, sign, self.mail.clone())
             .await?;
-        self.directory = directory;
         self.relay = relay;
+        self.records = Records::Unasked;
+        // A server that restarted may have lost the token since its last
+        // snapshot; giving it again costs one round trip. Best-effort: a
+        // refusal or a failure here does not stop the reconnect.
+        if let Some(push) = self.push.clone() {
+            let _ = self.send_push(Some(push)).await;
+        }
         Ok(())
     }
 
@@ -3146,17 +6037,11 @@ impl<P: CryptoProvider> Engine<P> {
     }
 
     async fn redial_with_patience(&mut self) -> Result<()> {
-        let mut delay = std::time::Duration::from_secs(1);
         let mut outcome = self.redial().await;
-        for _ in 0..4 {
-            if outcome.is_ok() {
+        for delay in retry_delays() {
+            if outcome.is_ok() || !self.endpoints.dialer.wait(delay).await {
                 break;
             }
-            // Half to one-and-a-half times the step: a fleet cut off by one
-            // restart does not come back in lockstep.
-            let jitter: u8 = rand::Rng::random(&mut rand::rngs::OsRng.unwrap_err());
-            sleep(delay.mul_f64(0.5 + f64::from(jitter) / 255.0)).await;
-            delay *= 2;
             outcome = self.redial().await;
         }
         outcome
@@ -3179,8 +6064,6 @@ impl<P: CryptoProvider> Engine<P> {
                     Ok(response) => return Ok(response),
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                         self.legacy_lookup = true;
-                        let dialer = &self.endpoints.dialer;
-                        self.directory = dialer.directory(self.endpoints.directory).await?;
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -3234,7 +6117,7 @@ impl<P: CryptoProvider> Engine<P> {
         for (to, ids) in self.delivery.take_receipts() {
             let receipt = delivery::receipt(&ids);
             let once = save.as_ref().map(|save| move |state: Vec<u8>| save(state));
-            match self.send_inner(&to, &receipt, false, once).await {
+            match self.send_unkept(&to, receipt, once).await {
                 Err(Error::Io(e)) => return Err(Error::Io(e)),
                 Err(Error::StateSink(e)) => return Err(Error::StateSink(e)),
                 _ => {}
@@ -3274,6 +6157,24 @@ impl<P: CryptoProvider> Engine<P> {
         self.delivery.unconfirmed()
     }
 
+    /// Whether something waits to be sent again, so a device with no mail
+    /// polls by a timer: a message not confirmed, or the records its
+    /// computer could not be sent. After the last quick try the records wait
+    /// for the next poll that comes anyway.
+    /// Copies for the other device count too, but not once the server has had
+    /// no room for them many times, or while the records must go first.
+    #[doc(hidden)]
+    pub fn resends_wait(&self) -> bool {
+        self.unconfirmed_sends() > 0
+            || (!self.delivery.copies.is_empty()
+                && self.delivery.copies_tries < delivery::RESENDS_MAX
+                && self.records_refused.is_none()
+                && !self.is_signed_out())
+            || self
+                .records_refused
+                .is_some_and(|r| r.tries < delivery::RESENDS_MAX)
+    }
+
     /// Fetch and decode `to`'s published prekey bundle from the directory.
     /// A peer's published bundle, as bytes.
     ///
@@ -3309,17 +6210,14 @@ impl<P: CryptoProvider> Engine<P> {
     pub async fn send(&mut self, to: &DeviceAddr, message: &[u8]) -> Result<String> {
         let sink = self.state_sink.clone();
         let sent = self
-            .send_inner(
-                to,
-                message,
-                true,
-                sink.map(|sink| {
+            .send_to_all(to, message, None, || {
+                sink.clone().map(|sink| {
                     move |state: Vec<u8>| async move { sink.save(&state).map_err(Error::StateSink) }
-                }),
-            )
+                })
+            })
             .await;
         self.wake_receive();
-        sent.map(|id| id.map(|id| id_hex(&id)).unwrap_or_default())
+        sent.map(|id| id_hex(&id))
     }
 
     /// [`send`](Client::send), saving through `save` where a sink is called
@@ -3333,12 +6231,855 @@ impl<P: CryptoProvider> Engine<P> {
         save: F,
     ) -> Result<String>
     where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let sent = self.send_to_all(to, message, None, || Some(&save)).await;
+        self.wake_receive();
+        sent.map(|id| id_hex(&id))
+    }
+
+    /// An app's message to `to`'s person, under one id: with checked
+    /// contacts, to every device their list names and that is signed in at
+    /// this device's clock, each kept and confirmed on its own (decision
+    /// 0162, increment 10, G3); otherwise to `to` alone. It is kept for all
+    /// of them, and saved with what `save` gives, before it goes to any. A
+    /// device whose send fails is left out; the
+    /// send fails only if every device's did, with the first device's
+    /// error. But a session that is missing and cannot be opened now, for
+    /// want of a network or after too many lookups, fails the send before
+    /// anything is kept: the person would be told "sent", and that device
+    /// never get it. On a computer signed out by its lapse, refused as
+    /// [`NeedsPhone`](ErrorKind::NeedsPhone) before anything is sent.
+    ///
+    /// To a person held after a recovery the message is kept, under its
+    /// id, and sent once a person checks them again (increment 13). A send
+    /// the relay refuses because no device of theirs is listed any more
+    /// fetches their list first (at most once a minute): a recovery there
+    /// holds them, and the message is kept the same way; a move to a new
+    /// phone sends it there. `id` is the id a kept message was given; `None`
+    /// makes a new one.
+    async fn send_to_all<F, Fut, S>(
+        &mut self,
+        to: &DeviceAddr,
+        message: &[u8],
+        id: Option<delivery::MsgId>,
+        save: S,
+    ) -> Result<delivery::MsgId>
+    where
+        S: Fn() -> Option<F>,
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        let sent = self.send_inner(to, message, true, Some(save)).await;
-        self.wake_receive();
-        sent.map(|id| id.map(|id| id_hex(&id)).unwrap_or_default())
+        if self.moved_away {
+            return Err(moved_away());
+        }
+        if self.is_signed_out() {
+            return Err(Error::NeedsPhone);
+        }
+        // A kept message being sent is never kept a second time: it stays
+        // where it is until it goes.
+        let resending = id.is_some();
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let mut id = [0u8; 16];
+                rand::rngs::OsRng.try_fill_bytes(&mut id).map_err(|_| {
+                    Error::Crypto("the operating system's random source failed".into())
+                })?;
+                id
+            }
+        };
+        if self.contacts.as_ref().is_some_and(|c| c.is_held(&to.user)) {
+            if resending {
+                return Err(Error::NotChecked(to.user.clone()));
+            }
+            return self.keep_for_held(to, message, id, &save).await;
+        }
+        let mut sent = self
+            .send_to_devices(to, message, id, resending, &save)
+            .await;
+        // Refused for every device: the server knows none of them, or the
+        // one asked for is not what the held list names. The list may have
+        // moved on; only the held keys decide whether it did.
+        if matches!(
+            sent,
+            Err(Error::Relay(RelayRefusal::UnknownRecipient) | Error::UnexpectedIdentity(_))
+        ) {
+            match self.refetch_refused(&to.user).await {
+                Ok(true) if self.contacts.as_ref().is_some_and(|c| c.is_held(&to.user)) => {
+                    if !resending {
+                        return self.keep_for_held(to, message, id, &save).await;
+                    }
+                }
+                // They have a new phone: it goes there.
+                Ok(true) => {
+                    sent = self
+                        .send_to_devices(to, message, id, resending, &save)
+                        .await;
+                }
+                Ok(false) => {}
+                // Nobody could be asked, so this may still be them on a new
+                // phone: no warning about who they are.
+                Err(e) if matches!(sent, Err(Error::UnexpectedIdentity(_))) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if !resending {
+            sent = self.or_signed_out(sent).await;
+        }
+        sent.map(|()| id)
+    }
+
+    /// `answer`, unless the server refused this device rather than what it
+    /// asked for. The relay refuses a device its account no longer lists in
+    /// the same words as a person nobody knows, and a new password from one
+    /// in the same words as a wrong key. If it cannot be asked which of the
+    /// two it was, that is the answer, so nobody is told for good that a
+    /// friend is not there.
+    async fn or_signed_out<T>(&mut self, answer: Result<T>) -> Result<T> {
+        if matches!(
+            answer,
+            Err(Error::Relay(RelayRefusal::UnknownRecipient)
+                | Error::Provision(ProvisionOutcome::BadSession))
+        ) && let Some(unasked) = self.refuse_if_signed_out().await?
+        {
+            return Err(unasked);
+        }
+        answer
+    }
+
+    /// Refuse, saying why, if this device is not one of its account's any
+    /// more. The account's signed record says: asked now, also if it was
+    /// asked a moment ago. `Ok(Some(_))`, an error to try again after, if it
+    /// could not be asked: no network, or too many lookups.
+    async fn refuse_if_signed_out(&mut self) -> Result<Option<Error>> {
+        self.moved_checked_at = None;
+        self.listed_checked_at = None;
+        let asked = [self.check_moved().await, self.check_still_listed().await];
+        if self.moved_away {
+            return Err(moved_away());
+        }
+        if self.signed_out {
+            return Err(Error::NeedsPhone);
+        }
+        Ok(asked.into_iter().find_map(|asked| match asked {
+            Err(e @ (Error::Io(_) | Error::Directory(DirResponse::RateLimited))) => Some(e),
+            _ => None,
+        }))
+    }
+
+    /// `message`, under `id`, to each device of `to`'s person.
+    async fn send_to_devices<F, Fut, S>(
+        &mut self,
+        to: &DeviceAddr,
+        message: &[u8],
+        id: delivery::MsgId,
+        resending: bool,
+        save: &S,
+    ) -> Result<()>
+    where
+        S: Fn() -> Option<F>,
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let targets = self.recipients(to).await?;
+        if message.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidArgument(
+                "message exceeds the relay's per-message size limit",
+            ));
+        }
+        // Backpressure (decision 0166) for every device before any is sent.
+        if targets.iter().any(|t| !self.delivery.has_room(t)) {
+            return Err(Error::OutboxFull);
+        }
+        // Once for all of them: refused in between, only some would get it.
+        self.settle_refused_advance()?;
+        // Every session before anything is kept for any device.
+        let mut first_error = None;
+        let mut open = Vec::new();
+        for target in targets {
+            match self.open_session(&target).await {
+                Ok(()) => open.push(target),
+                Err(e @ (Error::Io(_) | Error::Directory(DirResponse::RateLimited))) => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let frame = self.padded(
+            delivery::message(&id, message),
+            // Room for what the copy to this person's other device adds,
+            // made or not, so both are of one size.
+            delivery::sent_extra(&to.user),
+        );
+        let mut ready = Vec::new();
+        for target in open {
+            match self.encrypt_for(&target, &frame).await {
+                Ok(sealed) => ready.push((target, sealed)),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if ready.is_empty() {
+            return Err(first_error.unwrap_or_else(|| Error::NotChecked(to.user.clone())));
+        }
+        // The key to save again without this message if it does not go: the
+        // store may lock before then.
+        let key = match &self.secure_store {
+            Some(store) => Some(zeroize::Zeroizing::new(
+                store.wrap_key().map_err(store_err)?,
+            )),
+            None => None,
+        };
+        let copy = self.own_copy(&to.user, id, message).await;
+        // Kept for every device at once, with the copy, and no longer for a
+        // held person: whatever stops this from here on, all of them get it
+        // (decision 0156), and no start finds it in two places.
+        for (target, sealed) in &ready {
+            self.delivery.keep(target.clone(), id, sealed.clone());
+        }
+        if let Some(c) = self.contacts.as_mut() {
+            c.stop_waiting(&to.user, id);
+        }
+        let copied = copy.is_some();
+        if let Some(copy) = copy {
+            self.delivery.keep_copy(copy);
+        }
+        // The app's save, when it gave a sink: the state past this message is
+        // durable before the message can be seen (decision 0153).
+        if let Err(e) = self.make_send_durable(save()).await {
+            for (target, _) in ready.drain(..) {
+                self.delivery.forget(&target, &id);
+            }
+            first_error.get_or_insert(e);
+        }
+        let mut any = false;
+        for (target, sealed) in ready {
+            match self.transmit(&target, sealed).await {
+                // Without an answer it goes again until the peer confirms it.
+                Ok(()) | Err(Error::Io(_)) => any = true,
+                // Refused outright: never queued, so not kept either. The
+                // state saved before still holds it.
+                Err(e) => {
+                    self.delivery.forget(&target, &id);
+                    self.save_due = true;
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if any {
+            return Ok(());
+        }
+        // Nobody gets it: neither does the other device, and a message kept
+        // for a held person waits there again.
+        if copied {
+            self.delivery.take_back_copy(&id);
+        }
+        if resending && let Some(c) = self.contacts.as_mut() {
+            c.wait_again(&to.user, id, message);
+        }
+        // A message refused after it was saved leaves the saved state too
+        // before the app hears of it, or a restart would send it. The store
+        // is not asked: it may be what refused, and its counter is known. A
+        // save that fails here is made with the next poll.
+        if self.save_due
+            && !self.sign_in_required
+            && let Some(save) = save()
+        {
+            let seen = self.counter_seen.load(std::sync::atomic::Ordering::SeqCst);
+            let state = match &key {
+                Some(key) => self.seal_state(key, seen, true).await,
+                None => self.export_plain(true).await,
+            };
+            if let Ok(state) = state
+                && save(state).await.is_ok()
+            {
+                self.saved();
+            }
+        }
+        Err(first_error.unwrap_or_else(|| Error::NotChecked(to.user.clone())))
+    }
+
+    /// What sending `message` to `user` owes this person's other device: a
+    /// copy, encrypted and ready to go. `None` if there is no other device,
+    /// or the message is to this person's own account. A copy that cannot
+    /// be made never stops the send.
+    async fn own_copy(
+        &mut self,
+        user: &str,
+        id: delivery::MsgId,
+        message: &[u8],
+    ) -> Option<delivery::OwnCopy> {
+        self.own_other_key()?;
+        if user == self.me.user {
+            return None;
+        }
+        Some(match self.make_copy(user, id, message).await {
+            Some(copy) => delivery::OwnCopy::Made(copy),
+            None => delivery::OwnCopy::Skipped,
+        })
+    }
+
+    async fn make_copy(
+        &mut self,
+        user: &str,
+        id: delivery::MsgId,
+        message: &[u8],
+    ) -> Option<delivery::WaitingCopy> {
+        // Not for a computer whose days are over: it gets nothing more until
+        // its phone keeps it signed in.
+        let key = self.own_other_key()?;
+        if !self.is_own_other(&key) {
+            return None;
+        }
+        let frame = delivery::sent(self.delivery.next_copy()?, &id, user, message)?;
+        let plaintext = delivery::pad(&frame);
+        // Before encrypting, so that a full queue does not use up the keys
+        // the other device can skip.
+        if plaintext.len() > delivery::PAD_MAX
+            || !self
+                .delivery
+                .has_copy_room(plaintext.len() + ENVELOPE_RESERVE)
+        {
+            return None;
+        }
+        // With no session it waits as it is, and a poll opens one: this
+        // send must not wait for the directory.
+        let mut copy = delivery::WaitingCopy {
+            device: None,
+            id,
+            bytes: plaintext,
+        };
+        // Nor on the old session, once a new one is owed: that goes after
+        // what was made on the old, and before this.
+        if let Some(to) = self
+            .own_other()
+            .filter(|to| self.sessions.contains(to) && self.is_own_other_at(to))
+            .filter(|_| !self.delivery.copies.iter().any(|c| c.device.is_none()))
+            && let Ok(sealed) = self.encrypt_for(&to, &copy.bytes).await
+        {
+            copy.device = Some(to.device);
+            copy.bytes = sealed;
+        }
+        Some(copy)
+    }
+
+    /// `plaintext` as it goes to `to`, on the session held with it: once made
+    /// it is kept, so a resend is the same bytes (decision 0155).
+    async fn encrypt_for(&mut self, to: &DeviceAddr, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let peer = peer_address(to)?;
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let sealed = self.party.encrypt(&peer, plaintext, &mut rng).await;
+        // To a checked contact, in the frame lists travel in.
+        self.wrap_for(&to.user, sealed.map_err(crypto)?)
+    }
+
+    /// `frame` as it is encrypted, with room for `extra` bytes. To a checked
+    /// contact, padded, so the size says little about what is inside
+    /// (metadata protection, M2). Only there: a checked contact runs a client
+    /// that reads padded frames, which an older one would show as text.
+    /// Messages, receipts and records alike; never text a test's raw peer
+    /// sent unframed.
+    fn padded(&self, frame: Vec<u8>, extra: usize) -> Vec<u8> {
+        match self.contacts.is_some() && frame.starts_with(&delivery::MAGIC) {
+            true => delivery::pad_with(&frame, extra),
+            false => frame,
+        }
+    }
+
+    /// The key of this person's other device, if this one's own list names
+    /// one. Copies are for that key from here on.
+    fn own_other_key(&mut self) -> Option<tacenta_core::crypto::IdentityEc> {
+        let me = self.party.identity_ec();
+        let key = self.contacts.as_ref()?.other_device(&me)?.ident;
+        self.delivery.copies_for(&key);
+        Some(key)
+    }
+
+    /// Where this person's other device is: on a phone the number of the
+    /// computer it linked, otherwise where that device was last heard from.
+    /// What goes there goes only under the key the own list names.
+    fn own_other(&mut self) -> Option<DeviceAddr> {
+        let key = self.own_other_key()?;
+        let linked = self.contacts.as_ref()?.own_computer;
+        let device = linked.or_else(|| self.delivery.heard_at(&key))?;
+        Some(DeviceAddr::new(&self.me.user, device))
+    }
+
+    /// Encrypt what waits for the other device and could not be encrypted
+    /// when it was made, opening a session if there is none. It goes with the
+    /// next poll, before which it is saved: encrypted a second time after a
+    /// crash, it would be shown twice.
+    async fn encrypt_copies(&mut self) {
+        if self.delivery.copies.iter().all(|c| c.device.is_some())
+            || self.is_signed_out()
+            || self.delivery.polls < self.delivery.copies_due
+            // The records open the session themselves, and go first.
+            || self.records_due().is_some()
+        {
+            return;
+        }
+        let to = self.own_other();
+        let renew = self.delivery.session_to_open();
+        let opened = match &to {
+            None => false,
+            Some(to) => self.open_session_as(to, renew).await.is_ok(),
+        };
+        let Some(to) = to.filter(|_| opened) else {
+            self.delivery.copies_wait();
+            return;
+        };
+        self.advances_due = self.advances_due.max(1);
+        self.save_due = true;
+        self.delivery.copies_tries = 0;
+        self.delivery.copies_due = self.delivery.polls.saturating_add(1);
+        for at in 0..self.delivery.copies.len() {
+            let copy = &self.delivery.copies[at];
+            if copy.device.is_some() {
+                continue;
+            }
+            let plaintext = copy.bytes.clone();
+            let Ok(bytes) = self.encrypt_for(&to, &plaintext).await else {
+                self.delivery.copies_wait();
+                return;
+            };
+            let copy = &mut self.delivery.copies[at];
+            copy.device = Some(to.device);
+            copy.bytes = bytes;
+        }
+        self.mail.notify_one();
+    }
+
+    /// Send the copies waiting for this person's other device, oldest
+    /// first: those of one poll, and only once the device has the records,
+    /// which tell it who the friends are. Never fails: a copy that does not
+    /// go stays for a later poll.
+    async fn send_copies(&mut self) {
+        if self.delivery.copies.is_empty()
+            || self.is_signed_out()
+            || self.delivery.polls < self.delivery.copies_due
+            || self.records_due().is_some()
+        {
+            return;
+        }
+        for _ in 0..delivery::COPIES_PER_POLL {
+            let Some(copy) = self.delivery.copies.front() else {
+                return;
+            };
+            // Not encrypted yet: nothing may go before it.
+            let Some(device) = copy.device else {
+                return;
+            };
+            let to = DeviceAddr::new(&self.me.user, device);
+            let opens_session = copy.id == delivery::NEW_SESSION;
+            // Asked again for each: the device may have been removed since.
+            if self.is_own_other_at(&to) {
+                let request = encode_request(&Request::Send {
+                    to,
+                    envelope: Envelope {
+                        kind: Kind::Dm,
+                        payload: copy.bytes.clone(),
+                    },
+                });
+                let Ok(answer) = self.relay.request(&request).await else {
+                    return;
+                };
+                let gone = match decode_response(&answer) {
+                    Some(Response::Ok) => {
+                        if opens_session {
+                            self.healed_at = Some(self.contact_minutes());
+                        }
+                        true
+                    }
+                    // A copy is given up then, a new session never.
+                    Some(Response::TooLarge | Response::UnknownRecipient) => !opens_session,
+                    _ => false,
+                };
+                if !gone {
+                    // No room there. The same bytes go again later, before
+                    // any newer copy, so they arrive in order.
+                    self.delivery.copies_wait();
+                    return;
+                }
+            }
+            self.delivery.copies.pop_front();
+            self.delivery.copies_tries = 0;
+            self.save_due = true;
+        }
+        if !self.delivery.copies.is_empty() {
+            self.mail.notify_one();
+        }
+    }
+
+    /// Whether the session held with `at` is with this person's other device.
+    fn is_own_other_at(&self, at: &DeviceAddr) -> bool {
+        at.user == self.me.user
+            && self
+                .session_key(at)
+                .is_some_and(|key| self.is_own_other(&key))
+    }
+
+    /// Whether `key` is this person's other device, signed in now.
+    fn is_own_other(&self, key: &tacenta_core::crypto::IdentityEc) -> bool {
+        let me = self.party.identity_ec();
+        self.contacts
+            .as_ref()
+            .is_some_and(|c| c.is_other_device(&me, key, self.contact_minutes()))
+    }
+
+    /// What this person's other device sent from `from` does not open here:
+    /// the session with it is lost or broken. Owe it a new one. At most once
+    /// an hour, counted from when the server took the last one, since the
+    /// server can cause this at will. Only for the address that device is
+    /// at: a message from any other number would use up the hour.
+    fn heal_own_session(&mut self, from: &DeviceAddr) {
+        if self.own_other().as_ref() != Some(from) || self.delivery.owes_session() {
+            return;
+        }
+        let clk = self.contact_minutes();
+        if self
+            .healed_at
+            .is_some_and(|at| clk.saturating_sub(at) < FETCH_EVERY_MINUTES)
+        {
+            return;
+        }
+        // The old one stays until then: it may be sound, and copies made on
+        // it before the other device hears of the new one still open.
+        self.delivery.owe_session();
+        self.save_due = true;
+    }
+
+    /// The sessions were dropped, the one with this person's other device
+    /// with them. Owe it a new one, before a copy from it is lost, and number
+    /// the copies made here anew.
+    fn sessions_dropped(&mut self) {
+        self.delivery.restart_run();
+        if self.own_other_key().is_some() {
+            self.delivery.owe_session();
+            self.save_due = true;
+        }
+    }
+
+    /// Something this person sent from their other device, `from`, is
+    /// missing here. Told once, however many are missing in a batch.
+    fn copy_missing(&mut self, from: &DeviceAddr) {
+        if !self.undecryptable.iter().any(|u| u.from == *from) {
+            self.undecryptable.push(Undecryptable {
+                from: from.clone(),
+                reason: UndecryptableReason::Other,
+            });
+        }
+    }
+
+    /// Whether this device sends nothing any more: signed out, or a computer
+    /// past the day it stops.
+    fn is_signed_out(&self) -> bool {
+        self.signed_out || self.computer_state() == Some(ComputerState::SignedOut)
+    }
+
+    /// Keep `message` for `to`'s held person under `id`, and save it as
+    /// the send would have (increment 13). Refused as
+    /// [`RateLimited`](ErrorKind::RateLimited) past
+    /// [`contact_rules::WAITING_KEPT`].
+    async fn keep_for_held<F, Fut, S>(
+        &mut self,
+        to: &DeviceAddr,
+        message: &[u8],
+        id: delivery::MsgId,
+        save: &S,
+    ) -> Result<delivery::MsgId>
+    where
+        S: Fn() -> Option<F>,
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        if message.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidArgument(
+                "message exceeds the relay's per-message size limit",
+            ));
+        }
+        let Some(c) = self.contacts.as_mut() else {
+            return Err(Error::NotChecked(to.user.clone()));
+        };
+        if !c.wait(&to.user, id, message) {
+            return Err(Error::OutboxFull);
+        }
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        if let Some(save) = save() {
+            let saved = match self.state_for_sink().await {
+                Ok(state) => save(state).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                // Reported as not sent, so not kept (decision 0164).
+                if let Some(c) = self.contacts.as_mut() {
+                    c.stop_waiting(&to.user, id);
+                }
+                return Err(e);
+            }
+            self.saved();
+        }
+        Ok(id)
+    }
+
+    /// A send to `user` refused for every device (by the relay, or at the
+    /// key check against the held list): fetch their list and replay it, at
+    /// most once a minute each. Whether it moved on; an error if the
+    /// directory did not say. The device numbers are fetched again with the
+    /// next send.
+    async fn refetch_refused(&mut self, user: &str) -> Result<bool> {
+        let clk = self.contact_minutes();
+        let due = self
+            .refused_fetched_at
+            .get(user)
+            .is_none_or(|at| clk.saturating_sub(*at) >= LISTED_CHECK_MINUTES);
+        let Some(account) = self
+            .contacts
+            .as_ref()
+            .and_then(|c| c.contact(user))
+            .map(|h| h.held().body.account)
+        else {
+            return Ok(false);
+        };
+        if !due {
+            return Ok(false);
+        }
+        self.device_numbers.remove(user);
+        let moved = self.fetch_and_replay(user, account, clk).await?;
+        self.refused_fetched_at.insert(user.to_owned(), clk);
+        Ok(moved)
+    }
+
+    /// Send what was kept for each person no longer held: a person checked
+    /// them again, or a handover arrived (increment 13). Each goes under
+    /// the id the app was given, oldest first; one that fails stays kept,
+    /// with those after it, for the next poll. Each is saved before it goes,
+    /// like any send. Runs with each poll and after a check is confirmed.
+    #[doc(hidden)]
+    pub async fn send_waiting(&mut self) {
+        let sink = self.state_sink.clone();
+        self.send_waiting_with(|| {
+            sink.clone().map(|sink| {
+                move |state: Vec<u8>| async move { sink.save(&state).map_err(Error::StateSink) }
+            })
+        })
+        .await;
+    }
+
+    /// The same for a host that saves the state itself
+    /// ([`host_saves`](Self::host_saves)), through `save`.
+    #[doc(hidden)]
+    pub async fn send_waiting_saving<F, Fut>(&mut self, save: F)
+    where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.send_waiting_with(|| Some(&save)).await;
+    }
+
+    async fn send_waiting_with<F, Fut, S>(&mut self, save: S)
+    where
+        S: Fn() -> Option<F>,
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let ready: Vec<String> = match &self.contacts {
+            None => return,
+            Some(c) => c
+                .waiting
+                .iter()
+                .filter(|(user, w)| !w.is_empty() && !c.is_held(user) && c.contact(user).is_some())
+                .map(|(user, _)| user.clone())
+                .collect(),
+        };
+        let mut any = false;
+        for user in ready {
+            while let Some(next) = self
+                .contacts
+                .as_ref()
+                .and_then(|c| c.waiting.get(&user))
+                .and_then(|w| w.first().cloned())
+            {
+                // The device numbers come from the directory for the list
+                // held now; this address is used only if it gives none.
+                let to = DeviceAddr::new(&user, 1);
+                let sent = self
+                    .send_to_all(&to, &next.message, Some(next.id), &save)
+                    .await;
+                if sent.is_err() {
+                    break;
+                }
+                self.state_generation = self.state_generation.saturating_add(1);
+                self.save_due = true;
+                any = true;
+            }
+        }
+        // As after a send: their copies, and their receipts, need a poll.
+        if any {
+            self.wake_receive();
+        }
+    }
+
+    /// The devices an app's message to `to` goes to: `to` alone without
+    /// checked contacts; otherwise each device `to`'s person's list names
+    /// that is signed in at this device's clock, by the numbers the
+    /// directory gives for them (fetched once per list version). The
+    /// directory is not trusted for this: each device's session is checked
+    /// against the list, so a wrong number only fails that device's send.
+    /// If the directory gives none, `to` alone, under the same check. If it
+    /// cannot be reached or refuses for too many lookups, that failure,
+    /// unless the numbers known already are enough: without an answer `to`
+    /// is a guess, and somebody with a new phone is not at it.
+    ///
+    /// What stays: a directory that gives numbers for fewer devices than the
+    /// list names leaves the others out, and the sender is not told.
+    async fn recipients(&mut self, to: &DeviceAddr) -> Result<Vec<DeviceAddr>> {
+        self.fetch_if_computer_lapsed(&to.user).await;
+        let clk = self.contact_minutes();
+        let Some(contacts) = &self.contacts else {
+            return Ok(vec![to.clone()]);
+        };
+        let current = contacts
+            .current(&to.user, clk)
+            .filter(|keys| !keys.is_empty())
+            .ok_or_else(|| Error::NotChecked(to.user.clone()))?;
+        let Some((account, version)) = contacts.account_of(&to.user) else {
+            return Ok(vec![to.clone()]);
+        };
+        if self
+            .device_numbers
+            .get(&to.user)
+            .is_none_or(|(v, _)| *v != version)
+        {
+            let asked = self.ask_device_numbers(&to.user, account, version).await;
+            if let Err(e) = asked
+                && self.known_devices(&to.user, &current).len() < current.len()
+            {
+                self.reconnect_after(e).await?;
+                self.ask_device_numbers(&to.user, account, version).await?;
+            }
+        }
+        let known = self.known_devices(&to.user, &current);
+        Ok(match known.is_empty() {
+            true => vec![to.clone()],
+            false => known,
+        })
+    }
+
+    /// A question to the directory failed with `e`: make the connections
+    /// anew, to ask once more. Not if it only took too long, which it would
+    /// again.
+    async fn reconnect_after(&mut self, e: Error) -> Result<()> {
+        match e {
+            Error::Io(io) if io.kind() != std::io::ErrorKind::TimedOut => {
+                self.reconnect_with_patience().await
+            }
+            e => Err(e),
+        }
+    }
+
+    /// Fetch the numbers of `user`'s devices for their list's `version`.
+    /// Fails only if the directory cannot be reached, or refuses for too
+    /// many lookups.
+    async fn ask_device_numbers(
+        &mut self,
+        user: &str,
+        account: [u8; tacenta_devicelist::ACCOUNT_LEN],
+        version: u64,
+    ) -> Result<()> {
+        let party = &self.party;
+        let answer = self
+            .directory
+            .fetch_devices(user, &account, &self.me, |ch| {
+                party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err())
+            })
+            .await?;
+        if answer == DirResponse::RateLimited {
+            return Err(Error::Directory(answer));
+        }
+        if let DirResponse::Devices { devices } = answer {
+            let numbers = devices
+                .into_iter()
+                .filter_map(|(d, identity)| {
+                    let key: [u8; 32] = identity.try_into().ok()?;
+                    let mut ec = [0u8; 33];
+                    ec[0] = 0x05;
+                    ec[1..].copy_from_slice(&key);
+                    Some((d, ec))
+                })
+                .collect();
+            self.device_numbers
+                .insert(user.to_owned(), (version, numbers));
+        }
+        Ok(())
+    }
+
+    /// The devices of `user` with the keys `current` whose numbers are
+    /// known: the directory gave them, or else a session with that key is
+    /// held there.
+    fn known_devices(
+        &self,
+        user: &str,
+        current: &[tacenta_core::crypto::IdentityEc],
+    ) -> Vec<DeviceAddr> {
+        let numbers = self.device_numbers.get(user).map(|(_, n)| n.as_slice());
+        let mut known: Vec<DeviceAddr> = Vec::new();
+        for key in current {
+            let mut at: Vec<DeviceAddr> = numbers
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, ec)| ec == key)
+                .map(|(d, _)| DeviceAddr::new(user, *d))
+                .collect();
+            if at.is_empty() {
+                let held = self.sessions.iter().filter(|a| a.user == user);
+                at.extend(
+                    held.filter(|a| self.session_key(a).as_ref() == Some(key))
+                        .cloned(),
+                );
+            }
+            at.retain(|a| *a != self.me && !known.contains(a));
+            known.append(&mut at);
+        }
+        known
+    }
+
+    /// The key of the device a session is held with at `at`.
+    fn session_key(&self, at: &DeviceAddr) -> Option<tacenta_core::crypto::IdentityEc> {
+        self.party.session_identity_ec(&peer_address(at).ok()?)
+    }
+
+    /// On a computer its phone linked: whether it is signed in, by its own
+    /// clock against the list that names it (decision 0162). At 12 days the
+    /// person is told to open the app on the phone; at 13 days the computer
+    /// stops sending, a day before contacts stop at 14. `None` on a phone,
+    /// or on a device no list names.
+    #[doc(hidden)]
+    pub fn computer_state(&self) -> Option<ComputerState> {
+        if !self.is_linked_computer() {
+            return None;
+        }
+        if self.signed_out {
+            return Some(if self.removed_by_phone {
+                ComputerState::Removed
+            } else {
+                ComputerState::SignedOutHere
+            });
+        }
+        let issued = self.own_list()?.body.issued;
+        let age = self.contact_minutes().saturating_sub(issued);
+        Some(if age >= COMPUTER_STOPS_MINUTES {
+            ComputerState::SignedOut
+        } else if age >= COMPUTER_WARNS_MINUTES {
+            ComputerState::EndingSoon
+        } else {
+            ComputerState::SignedIn
+        })
     }
 
     /// Ping [`mail`](Client::mail) after an app's send. A receive already
@@ -3351,121 +7092,115 @@ impl<P: CryptoProvider> Engine<P> {
         self.mail.notify_one();
     }
 
-    /// `frame`: whether `message` is the app's, framed for a peer that
-    /// understands it. A receipt is already framed and passes `false`.
-    async fn send_inner<F, Fut>(
-        &mut self,
-        to: &DeviceAddr,
-        message: &[u8],
-        frame: bool,
-        save: Option<F>,
-    ) -> Result<Option<delivery::MsgId>>
-    where
-        F: FnOnce(Vec<u8>) -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        // Before any ratchet step or store commit: a message the relay would
-        // refuse is the caller's mistake, and costs nothing here.
-        if message.len() > MAX_MESSAGE_BYTES {
-            return Err(Error::InvalidArgument(
-                "message exceeds the relay's per-message size limit",
-            ));
-        }
-        // Backpressure (decision 0166): a message still being resent is
-        // never dropped to make room, so a full outbox refuses the send here,
-        // before anything advances.
-        if frame && !self.delivery.has_room(to) {
-            return Err(Error::OutboxFull);
-        }
+    /// Open a session with `to` if there is none, with its keys from the
+    /// directory. With checked contacts, only under a key their list names
+    /// now; a session already open must be under one too.
+    async fn open_session(&mut self, to: &DeviceAddr) -> Result<()> {
+        self.open_session_as(to, false).await
+    }
+
+    /// The same; with `renew` a new session, also if there is one.
+    async fn open_session_as(&mut self, to: &DeviceAddr, renew: bool) -> Result<()> {
         self.ensure_signed_in()?;
         let _ = self.republish().await;
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let peer = peer_address(to)?;
-        if !self.sessions.contains(to) {
+        // With checked contacts: only to a checked account that is not held,
+        // and only over a session under a key its list names now. A receipt
+        // goes the same way: it answers a message decrypted under such a key.
+        let listed = match &self.contacts {
+            None => None,
+            Some(contacts) => {
+                let clk = self.contact_minutes();
+                let current = contacts
+                    .current(&to.user, clk)
+                    .filter(|keys| !keys.is_empty())
+                    .ok_or_else(|| Error::NotChecked(to.user.clone()))?;
+                if let Some(held) = self.party.session_identity_ec(&peer)
+                    && !current.contains(&held)
+                {
+                    return Err(Error::UnexpectedIdentity(to.clone()));
+                }
+                Some((current, contacts.retired(&to.user).to_vec()))
+            }
+        };
+        if renew || !self.sessions.contains(to) {
             let peer_bundle = match self.fetch_bundle(to).await {
-                Err(Error::Io(_)) => {
-                    self.reconnect_with_patience().await?;
+                Err(e @ Error::Io(_)) => {
+                    self.reconnect_after(e).await?;
                     self.fetch_bundle(to).await?
                 }
                 other => other?,
             };
-            self.party
-                .establish_session(&peer, &peer_bundle, &mut rng)
-                .await
-                .map_err(|e| match P::classify(&e) {
-                    Failure::UnexpectedIdentity => Error::UnexpectedIdentity(to.clone()),
-                    _ => crypto(e),
-                })?;
-            if self.sessions.insert(to.clone()) {
-                // A new session is a session-affecting event (0078, decision 2).
-                self.state_generation = self.state_generation.saturating_add(1);
-            }
+            let opened = match &listed {
+                None => {
+                    self.party
+                        .establish_session(&peer, &peer_bundle, &mut rng)
+                        .await
+                }
+                Some((current, retired)) => {
+                    self.party
+                        .establish_session_known(&peer, &peer_bundle, current, retired, &mut rng)
+                        .await
+                }
+            };
+            opened.map_err(|e| match P::classify(&e) {
+                Failure::UnexpectedIdentity => Error::UnexpectedIdentity(to.clone()),
+                _ => crypto(e),
+            })?;
+            self.sessions.insert(to.clone());
+            // A new session is a session-affecting event (0078, decision 2).
+            self.state_generation = self.state_generation.saturating_add(1);
         }
-        let frame_id: Option<delivery::MsgId> = frame.then(|| {
-            let mut id = [0u8; 16];
-            rng.try_fill_bytes(&mut id)
-                .expect("the operating system's random source");
-            id
-        });
-        let plaintext = match &frame_id {
-            Some(id) => delivery::message(id, message),
-            None => message.to_vec(),
-        };
-        let framed = self
-            .party
-            .encrypt(&peer, &plaintext, &mut rng)
-            .await
-            .map_err(crypto)?;
-        // Kept before it is saved or sent, so a save holds it and a failure
-        // from here on leaves it to be resent (decision 0156).
-        if let Some(id) = frame_id {
-            self.delivery.keep(to.clone(), id, framed.clone());
+        Ok(())
+    }
+
+    /// Send `to` a frame that is not kept and not sent again: a receipt, or
+    /// the records.
+    async fn send_unkept<F, Fut>(
+        &mut self,
+        to: &DeviceAddr,
+        frame: Vec<u8>,
+        save: Option<F>,
+    ) -> Result<()>
+    where
+        F: FnOnce(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        // Before any ratchet step or store commit: what the relay would
+        // refuse costs nothing here.
+        if frame.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidArgument(
+                "message exceeds the relay's per-message size limit",
+            ));
         }
-        // The sending ratchet advanced; record it in secure storage before the
-        // message goes out, so a restore of any state older than this send is
-        // caught (the per-send window). No-op unless a store is attached.
-        // A receive's advance still owed is recorded first, so the state saved
-        // after that receive is older than this send too.
-        self.settle_receive_advance();
-        // The app's save, when it gave a sink: the state past this message is
-        // durable before the message can be seen (decision 0153). A failure
-        // sends nothing, now or later: the message leaves the outbox too, so
-        // no resend delivers a message whose send was reported as failed.
-        if let Err(e) = self.make_send_durable(save).await {
-            if let Some(id) = &frame_id {
-                self.delivery.forget(to, id);
-            }
-            return Err(e);
-        }
+        self.settle_refused_advance()?;
+        self.open_session(to).await?;
+        let frame = self.padded(frame, 0);
+        let sealed = self.encrypt_for(to, &frame).await?;
+        self.make_send_durable(save).await?;
+        self.transmit(to, sealed).await
+    }
+
+    /// Give the relay `payload` for `to`. If the connection is gone, connect
+    /// again and try once more.
+    async fn transmit(&mut self, to: &DeviceAddr, payload: Vec<u8>) -> Result<()> {
         let request = encode_request(&Request::Send {
             to: to.clone(),
             envelope: Envelope {
                 kind: Kind::Dm,
-                payload: framed,
+                payload,
             },
         });
-        let sent = match self.relay.request(&request).await {
-            Err(_) => match self.reconnect_with_patience().await {
-                Ok(()) => self.relay.request(&request).await.map_err(Error::from),
-                Err(e) => Err(e),
-            },
-            Ok(resp) => Ok(resp),
+        let answer = match self.relay.request(&request).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                self.reconnect_with_patience().await?;
+                self.relay.request(&request).await?
+            }
         };
-        let resp = match sent {
-            Ok(resp) => resp,
-            // Kept in the outbox, and resent until the peer confirms it.
-            Err(Error::Io(_)) if frame_id.is_some() => return Ok(frame_id),
-            Err(e) => return Err(e),
-        };
-        let answer = decode_response(&resp);
-        // Refused outright: never queued, so not kept either.
-        if let Some(id) = &frame_id
-            && !matches!(answer, Some(Response::Ok))
-        {
-            self.delivery.forget(to, id);
-        }
-        match answer {
-            Some(Response::Ok) => Ok(frame_id),
+        match decode_response(&answer) {
+            Some(Response::Ok) => Ok(()),
             // Permanent: the message is over the relay's per-message size limit
             // Distinct from backpressure so a caller does not retry it.
             Some(Response::TooLarge) => Err(Error::Relay(RelayRefusal::TooLarge)),
@@ -3476,20 +7211,38 @@ impl<P: CryptoProvider> Engine<P> {
         }
     }
 
-    /// Record a send's ratchet advance in secure storage, then save through
-    /// `save` if given. Either failing fails the send.
+    /// Save the state past a send through `save` if given, and record the
+    /// send's ratchet advance in secure storage, so that a restore of any
+    /// state older than this send is caught (the per-send window). A
+    /// receive's advance still owed is recorded too, so the state saved after
+    /// that receive is older than this send. Either failing fails the send. A
+    /// save that fails leaves the counter where it was, so the state saved
+    /// before is still good.
     async fn make_send_durable<F, Fut>(&mut self, save: Option<F>) -> Result<()>
     where
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.commit_ratchet_advance()?;
+        self.advances_due += 1;
+        // Until this is through, what is saved is not what is here.
+        self.save_due = true;
         if let Some(save) = save {
-            let state = self.state_for_sink().await?;
-            save(state).await?;
+            let state = self.state_for_sink().await;
+            let saved = match state {
+                Ok(state) => save(state).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = saved {
+                // Nothing went out past the state saved before.
+                self.advances_due = self.advances_due.saturating_sub(1);
+                return Err(e);
+            }
             self.saved();
         }
-        Ok(())
+        let settled = self.settle_advances();
+        // Saved with a message that will not go: save again without it.
+        self.save_due |= settled.is_err();
+        settled
     }
 
     /// Wait for the next non-empty batch of mail, decrypting every pending
@@ -3550,6 +7303,9 @@ impl<P: CryptoProvider> Engine<P> {
     /// attached, otherwise the plain one.
     #[doc(hidden)]
     pub async fn state_for_sink(&self) -> Result<Vec<u8>> {
+        if self.signed_out {
+            return Ok(SIGNED_OUT_STATE.to_vec());
+        }
         if self.secure_store.is_some() {
             self.export_sealed(true).await
         } else {
@@ -3594,14 +7350,6 @@ impl<P: CryptoProvider> Engine<P> {
     /// settles it.
     fn saved(&mut self) {
         self.save_due = !self.unconfirmed.is_empty() || self.delivery.has_handed_notices();
-    }
-
-    /// Whether a send to `to` would be kept, or refused with
-    /// [`Error::OutboxFull`] (decision 0166). For a head that commits
-    /// anything before it sends, so a refusal commits nothing.
-    #[doc(hidden)]
-    pub fn has_room_for(&self, to: &DeviceAddr) -> bool {
-        self.delivery.has_room(to)
     }
 
     /// Take the reports of messages that arrived and could not be decrypted
@@ -3685,14 +7433,30 @@ impl<P: CryptoProvider> Engine<P> {
     /// reconnect. `drain` returns promptly either way, so the caller decides
     /// when to poll again.
     pub async fn drain(&mut self) -> Result<Vec<Received>> {
-        // Messages decrypted before a later rollback verdict are already
-        // plaintext, and their only copy (see `undelivered`): hand them over
-        // once before refusing, or signing in again would lose them.
-        if self.sign_in_required && !self.undelivered.is_empty() {
+        self.drain_by(true).await
+    }
+
+    /// [`drain`](Self::drain) with one try to reconnect, for a caller that
+    /// shares this client: it waits between tries without holding it.
+    pub(crate) async fn drain_once(&mut self) -> Result<Vec<Received>> {
+        self.drain_by(false).await
+    }
+
+    async fn drain_by(&mut self, patient: bool) -> Result<Vec<Received>> {
+        // Held from a poll that did not end: already plaintext, and their
+        // only copy (see `undelivered`). Handed over before anything else, so
+        // that no slow network holds them back again, nor a later rollback
+        // verdict, which would lose them.
+        if !self.undelivered.is_empty() {
+            self.unconfirmed.clear();
+            self.release_notices();
+            self.advances_due = self.advances_due.max(1);
+            self.save_due = true;
+            // Nothing was asked of the server: the next call does that.
+            self.mail.notify_one();
             return Ok(self.hand_over());
         }
         self.ensure_signed_in()?;
-        let _ = self.republish().await;
         // The batch handed over last is stored (the caller asked again): it
         // leaves the saved inbox, and the state past it is saved before the
         // poll acknowledges it (decision 0153). So do the delivered notices
@@ -3706,19 +7470,17 @@ impl<P: CryptoProvider> Engine<P> {
             sink.save(&state).map_err(Error::StateSink)?;
             self.saved();
         }
-        let batch = match self.poll_batch().await {
-            Ok(batch) => batch,
+        match self.poll_batch().await {
             Err(Error::Io(_)) => {
-                self.reconnect_with_patience().await?;
-                self.poll_batch().await?
+                if patient {
+                    self.reconnect_with_patience().await?;
+                } else {
+                    self.redial().await?;
+                }
+                self.poll_batch().await
             }
-            Err(e) => return Err(e),
-        };
-        // A last-resort key this poll rotated is published now rather than
-        // with the next call (decision 0160). Best-effort, like the republish
-        // above: it stays pending and is retried.
-        let _ = self.republish().await;
-        Ok(batch)
+            polled => polled,
+        }
     }
 
     /// One poll: acknowledge the batch the caller was last handed, fetch
@@ -3751,7 +7513,7 @@ impl<P: CryptoProvider> Engine<P> {
         // is dropped, not retried: the poll below redelivers whatever the relay
         // still holds, and what this state already decrypted does not decrypt
         // again.
-        self.settle_receive_advance();
+        let _ = self.settle_advances();
         self.unconfirmed.clear();
         self.release_notices();
         if let Some(up_to) = self.ack_due {
@@ -3773,14 +7535,28 @@ impl<P: CryptoProvider> Engine<P> {
             self.send_receipts().await?;
         }
         self.resend_due().await?;
+        self.register_records().await?;
         let poll = encode_request(&Request::Poll {
             device: self.me.clone(),
         });
-        let Some(Response::Delivered { from, messages }) =
-            decode_response(&self.relay.request(&poll).await?)
-        else {
-            return Err(Error::Protocol("expected a delivery"));
-        };
+        // A message that will not open (`None`) keeps its place, so the
+        // batch's positions and its acknowledgement stay right.
+        let (from, messages): (u64, Vec<Option<StoredMessage>>) =
+            match decode_response(&self.relay.request(&poll).await?) {
+                Some(Response::Delivered { from, messages }) => {
+                    (from, messages.into_iter().map(Some).collect())
+                }
+                // Opened whatever this connection was told: the key is made
+                // from the identity, so it is always at hand.
+                Some(Response::DeliveredSealed { from, items }) => {
+                    let key = self.records_key();
+                    (
+                        from,
+                        items.iter().map(|item| open_stored(&key, item)).collect(),
+                    )
+                }
+                _ => return Err(Error::Protocol("expected a delivery")),
+            };
 
         // Each decrypted message goes straight into `undelivered`: decrypting
         // consumed its key, so from that moment the plaintext exists nowhere
@@ -3789,19 +7565,70 @@ impl<P: CryptoProvider> Engine<P> {
         // state already decrypted, handed over again (its acknowledgement was
         // owed when the process ended, or lost): not a loss. Any other that
         // will not decrypt is reported (decision 0152).
+        // A device waiting for its phone that gets anything but a link
+        // message from its own account: the phone has added it, since it
+        // publishes the list before it sends the records. Take the list now,
+        // checked as `finish_link` checks it, so the records below come from
+        // a phone the list names and are read, not dropped and lost.
+        if self.device_link.is_some()
+            && messages.iter().flatten().any(|m| {
+                m.from.user == self.me.user
+                    && !m.envelope.payload.starts_with(LINK_PREFIX.as_slice())
+            })
+        {
+            let _ = self.finish_link().await;
+        }
         let (handed_from, handed_to) = self.handed;
         let mut failed = 0usize;
         let id_key = message_id_key(&zeroize::Zeroizing::new(self.party.export_identity()));
         let mut decrypted_any = false;
+        // Something from this person's other device: it is there, so what
+        // waits for it goes soon, however long the wait had become.
+        if !messages.is_empty()
+            && let Some(other) = self.own_other()
+            && messages.iter().flatten().any(|m| m.from == other)
+        {
+            self.delivery.copies_soon();
+        }
         for (i, message) in messages.iter().enumerate() {
             let position = from + i as u64;
             let duplicate = (handed_from..handed_to).contains(&position);
+            // Sealed by the server and not opened under this device's key:
+            // it says neither who sent it nor what it is. The sender, never
+            // given a receipt, sends it again (decision 0156).
+            let Some(message) = message else {
+                failed += 1;
+                continue;
+            };
             // A copy of a ciphertext this state already decrypted (a resend
             // whose first copy arrived): dropped, not reported, and its
             // receipt owed again (decision 0156).
             let cid = message_id(&id_key, &message.from, &message.envelope.payload);
             if self.delivery.seen_before(&cid) {
                 failed += 1;
+                continue;
+            }
+            // A call check's message: never decrypted or shown, taken only
+            // for a person this phone's person is checking (decision 0162).
+            if let Some(call) = message
+                .envelope
+                .payload
+                .strip_prefix(CALL_PREFIX.as_slice())
+            {
+                failed += 1;
+                self.take_call(&message.from.user, call);
+                continue;
+            }
+            // A link message: never decrypted or shown, taken only from this
+            // account's own devices while a link runs (decision 0162).
+            if let Some(link) = message
+                .envelope
+                .payload
+                .strip_prefix(LINK_PREFIX.as_slice())
+            {
+                failed += 1;
+                let from = message.from.clone();
+                self.take_link(&from, link);
                 continue;
             }
             let peer = match peer_address(&message.from) {
@@ -3819,11 +7646,29 @@ impl<P: CryptoProvider> Engine<P> {
                     continue;
                 }
             };
-            let plaintext = match self
-                .party
-                .decrypt(&peer, &message.envelope.payload, &mut rng)
-                .await
-            {
+            // With checked contacts, a message from a key no checked list
+            // names is dropped here, before any key is touched: not shown and
+            // not reported (decision 0162). It is not remembered as seen, so
+            // the sender's resend is read once this person checks them.
+            let payload = self.unframe(&message.from.user, &message.envelope.payload);
+            if !self.sender_is_listed(&message.from, &peer, &payload) {
+                failed += 1;
+                if let Some(contacts) = &mut self.contacts {
+                    contacts.dropped = contacts.dropped.saturating_add(1);
+                }
+                // With no session its key cannot be told. From where this
+                // person's other device is, it may be a copy: say so.
+                if self.party.session_identity_ec(&peer).is_none()
+                    && self.own_other().as_ref() == Some(&message.from)
+                {
+                    if !duplicate && self.unreadable_from.insert(message.from.clone()) {
+                        self.copy_missing(&message.from);
+                    }
+                    self.heal_own_session(&message.from);
+                }
+                continue;
+            }
+            let plaintext = match self.party.decrypt(&peer, &payload, &mut rng).await {
                 Ok(plaintext) => plaintext,
                 Err(e) => {
                     failed += 1;
@@ -3843,6 +7688,9 @@ impl<P: CryptoProvider> Engine<P> {
                     // Reported once: the sender, never confirmed, resends the
                     // same ciphertext, and a copy is dropped (decision 0156).
                     self.delivery.saw(cid, None);
+                    if !duplicate {
+                        self.heal_own_session(&message.from);
+                    }
                     continue;
                 }
             };
@@ -3854,6 +7702,11 @@ impl<P: CryptoProvider> Engine<P> {
                 self.state_generation = self.state_generation.saturating_add(1);
             }
             let from_peer = &message.from;
+            if self.is_own_other_at(from_peer)
+                && let Some(key) = self.party.session_identity_ec(&peer)
+            {
+                self.delivery.heard_from(&key, from_peer.device);
+            }
             match delivery::parse(&plaintext) {
                 delivery::Frame::Raw(_) => {
                     self.delivery.saw(cid.clone(), None);
@@ -3861,6 +7714,7 @@ impl<P: CryptoProvider> Engine<P> {
                         from: from_peer.clone(),
                         plaintext,
                         id: cid,
+                        sent_to: None,
                     });
                 }
                 delivery::Frame::Message { id, body } => {
@@ -3872,12 +7726,68 @@ impl<P: CryptoProvider> Engine<P> {
                         from: from_peer.clone(),
                         plaintext: body,
                         id: cid,
+                        sent_to: None,
+                    });
+                }
+                // What this person sent from their other device. Taken only
+                // from the device this one's own list names, and only for a
+                // friend checked here, so that no one, and not that device
+                // either, can make up a conversation.
+                delivery::Frame::Sent {
+                    run,
+                    number,
+                    id,
+                    user,
+                    body,
+                } => {
+                    if !self.is_own_other_at(from_peer) {
+                        self.delivery.saw(cid, None);
+                        continue;
+                    }
+                    let checked = user != self.me.user
+                        && self
+                            .contacts
+                            .as_ref()
+                            .is_some_and(|c| c.contact(user).is_some());
+                    if self.delivery.saw_copy(&run, number) || !checked {
+                        self.copy_missing(from_peer);
+                    }
+                    if !checked {
+                        self.delivery.saw(cid, None);
+                        continue;
+                    }
+                    self.delivery.saw(cid, Some((from_peer.clone(), id)));
+                    self.delivery.owe_receipt(from_peer.clone(), id);
+                    self.undelivered.push(Received {
+                        from: from_peer.clone(),
+                        plaintext: body.to_vec(),
+                        id: id_hex(&id),
+                        sent_to: Some(user.to_owned()),
                     });
                 }
                 delivery::Frame::Receipt(ids) => {
                     self.delivery.saw(cid, None);
+                    // The computer opened a new session, as it could not
+                    // read the old one: the records may be lost with it.
+                    if ids.contains(&delivery::NEW_SESSION) && self.is_own_other_at(from_peer) {
+                        self.forget_records_sent();
+                    }
                     if self.delivery.confirm(from_peer, &ids) {
                         self.save_due = true;
+                    }
+                }
+                // The phone's records, taken only by its own computer from
+                // the phone its own list names (decision 0162, P6).
+                delivery::Frame::Records(bytes) => {
+                    self.delivery.saw(cid, None);
+                    if self.is_linked_computer() && self.is_own_other_at(from_peer) {
+                        let me = self.party.identity_ec();
+                        if let Some(contacts) = self.contacts.as_mut()
+                            && contacts.adopt_records(bytes, &me)
+                        {
+                            self.state_generation = self.state_generation.saturating_add(1);
+                            self.save_due = true;
+                        }
                     }
                 }
                 // A type this client does not know: never shown as text.
@@ -3898,25 +7808,31 @@ impl<P: CryptoProvider> Engine<P> {
 
         // The receiving ratchet advanced for each decrypted message. The
         // counter is bumped for it with the next poll or send, not now (see
-        // `receive_advance_due`). Anything held counts, not only this poll's
+        // `advances_due`). Anything held counts, not only this poll's
         // messages: a poll cancelled after a decrypt never reached here.
         if !self.undelivered.is_empty() || decrypted_any {
-            self.receive_advance_due = true;
+            self.advances_due = self.advances_due.max(1);
             self.save_due = true;
         }
 
         if !messages.is_empty() {
+            // A poll hands over a page of a long queue at a time (the relay's
+            // `POLL_PAGE_BYTES`). There may be more, and no push will come
+            // for it, so a caller waiting on the mail signal polls again.
+            self.mail.notify_one();
             let up_to = from + messages.len() as u64;
             if failed < messages.len() {
                 // Something in this batch decrypted: this range is now handed
                 // over, and its ciphertexts will not decrypt again here.
                 self.handed = (from, up_to);
             }
-            if self.undelivered.is_empty() && !decrypted_any {
+            if self.undelivered.is_empty() && !decrypted_any && !self.delivery.owes_session() {
                 // Nothing to hand over (the batch was ciphertexts this state had
                 // already decrypted, or poison): release it now, since no
                 // later poll may come to do it. A batch that decrypted (only
-                // receipts, say) waits for the state past it to be saved.
+                // receipts, say) waits for the state past it to be saved, and
+                // so does one that showed the session with the other device
+                // is broken: stopped before that, it is handed over again.
                 let ack = encode_request(&Request::Ack {
                     device: self.me.clone(),
                     up_to,
@@ -3927,6 +7843,32 @@ impl<P: CryptoProvider> Engine<P> {
                 }
             } else {
                 self.ack_due = Some(up_to);
+            }
+        }
+        // A phone whose account moved away wipes itself (increment 12).
+        if self.own_list().is_some() {
+            let _ = self.check_moved().await;
+        }
+        // A computer its phone signed out signs itself out, also if the app
+        // never asks (`Devices::profile`).
+        let _ = self.check_still_listed().await;
+        // What was read is handed over before anything else that needs the
+        // network. The mail signal was pinged above, so the next poll does
+        // the rest.
+        if self.undelivered.is_empty() {
+            // A last-resort key this poll rotated, or one still to be
+            // published (decision 0160). Best-effort: it stays pending.
+            let _ = self.republish().await;
+            self.fetch_claimed().await;
+            if !self.host_saves {
+                self.send_waiting().await;
+            }
+            self.send_call_replies().await;
+            self.send_link_replies().await;
+            let _ = self.send_records_if_due().await;
+            if messages.is_empty() {
+                self.encrypt_copies().await;
+                self.send_copies().await;
             }
         }
         Ok(self.hand_over())
@@ -3951,8 +7893,12 @@ impl<P: CryptoProvider> Engine<P> {
             .chain(self.undelivered.iter())
             .cloned()
             .collect();
+        let sent: delivery::SentTo = (0u32..)
+            .zip(&held)
+            .filter_map(|(at, m)| Some((at, m.sent_to.clone()?)))
+            .collect();
         let mut out = encode_inbox(&held);
-        self.delivery.encode(&mut out, unconfirmed);
+        self.delivery.encode(&mut out, unconfirmed, &sent);
         out
     }
 
@@ -4001,6 +7947,116 @@ impl<P: CryptoProvider> Engine<P> {
             self.saved();
         }
         Ok(())
+    }
+
+    /// On the phone: ask the server to wake this app through Apple's or
+    /// Google's push service when a message waits and the app is closed
+    /// (decision 0162, increment 16), or with `None`, to stop. The wake
+    /// carries nothing: not who it is from, not how many, not what it says.
+    /// `Ok(false)` if the server will not wake this device: it is not the
+    /// phone its list names, the token is not one the platform gives, or
+    /// the server has no push service for the platform. A device its account
+    /// no longer has is told that instead, and if that could not be asked,
+    /// the error says why. The token is given again on every reconnect, and a token not given again for 60 days is
+    /// dropped, so the app gives it at each start. A connection found closed
+    /// is made again once; a server that closes that one too, on the request,
+    /// is one from before push.
+    pub async fn set_push(&mut self, push: Option<PushToken>) -> Result<bool> {
+        let accepted = match self.send_push(push.clone()).await {
+            Err(Error::Io(_)) => {
+                self.redial().await?;
+                match self.send_push(push.clone()).await {
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                    other => other?,
+                }
+            }
+            other => other?,
+        };
+        self.push = if accepted { push } else { None };
+        if !accepted && let Some(unasked) = self.refuse_if_signed_out().await? {
+            return Err(unasked);
+        }
+        Ok(accepted)
+    }
+
+    /// This device's records key, made from its identity.
+    fn records_key(&self) -> tacenta_core::records::RecordsKey {
+        tacenta_core::records::RecordsKey::derive(&zeroize::Zeroizing::new(
+            self.party.export_identity(),
+        ))
+    }
+
+    /// Ask the server, once per connection, to seal what it stores for this
+    /// device to its records key. The key is made from the identity, so
+    /// nothing has to be saved before it is given. A server that refuses it
+    /// stores plainly, as before; an older one closes the connection on the
+    /// request. A connection can also end for any other reason just then
+    /// (a server restarting), so the client dials again and asks once more;
+    /// only a second close on a fresh connection is taken as an older
+    /// server, and that connection stays plain (a server that lies about
+    /// this was already able to read every sender live: the threat model's
+    /// residual).
+    async fn register_records(&mut self) -> Result<()> {
+        if self.records != Records::Unasked {
+            return Ok(());
+        }
+        let key = self.records_key().public();
+        let request = encode_request(&Request::SetRecordsKey { key });
+        for attempt in 0..2 {
+            match self.relay.request(&request).await {
+                Ok(answer) => {
+                    return match decode_response(&answer) {
+                        Some(Response::RecordsKeySet { accepted }) => {
+                            self.records = if accepted {
+                                Records::Sealed
+                            } else {
+                                Records::Plain
+                            };
+                            Ok(())
+                        }
+                        _ => Err(Error::Protocol("expected an answer to the records key")),
+                    };
+                }
+                Err(_) => {
+                    self.redial().await?;
+                    if attempt == 1 {
+                        self.records = Records::Plain;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_push(&mut self, push: Option<PushToken>) -> Result<bool> {
+        let request = encode_request(&Request::SetPush { push });
+        match decode_response(&self.relay.request(&request).await?) {
+            Some(Response::PushSet { accepted }) => Ok(accepted),
+            _ => Err(Error::Protocol("expected an answer to the push token")),
+        }
+    }
+
+    /// Close the relay connection, for a client that is stopping: the server
+    /// then counts this device as gone, so a phone with push on is woken
+    /// for its next message. A later call reconnects. Copies for the other
+    /// device go first, for at most two seconds: an app is often closed right
+    /// after a send.
+    pub async fn close_relay(&mut self) {
+        tokio::select! {
+            () = self.send_copies() => {}
+            () = sleep(CLOSE_COPIES_LIMIT) => {}
+        }
+        self.relay.close().await;
+    }
+
+    /// The switch every connection of this client is under.
+    pub(crate) fn net(&self) -> dial::Net {
+        self.endpoints.dialer.net.clone()
+    }
+
+    /// The push token this phone gave and the server took, if any.
+    pub fn push(&self) -> Option<&PushToken> {
+        self.push.as_ref()
     }
 
     /// The delivered-to-all watermark across `devices`: how many messages the
@@ -4147,7 +8203,33 @@ impl<P: CryptoProvider> Engine<P> {
     pub(crate) async fn sign_in_trusting(config: &AccountConfig, dialer: &Dialer) -> Result<Self> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let party = P::generate(&config.identifier, config.device, &mut rng).map_err(crypto)?;
-        Self::sign_in_with_party(config, party, dialer).await
+        Self::sign_in_with_party(config, party, dialer, &SignInBy::Password).await
+    }
+
+    /// Sign a new phone in by the recovery key the secret words make,
+    /// under a new identity (decision 0162, increments 12 and 14): no
+    /// password, a number the server assigns. For tests; an app moves an
+    /// account in through the facade.
+    #[doc(hidden)]
+    pub async fn sign_in_by_words(
+        config: &AccountConfig,
+        key: Arc<tacenta_devicelist::RecoveryKey>,
+    ) -> Result<Self> {
+        let identity = Self::fresh_identity(&config.identifier, 0)?;
+        Self::sign_in_by_words_trusting(config, &Dialer::tcp(None), &identity, key).await
+    }
+
+    /// Sign a new phone in under `identity` by the recovery key the secret
+    /// words make (decision 0162, increments 12 and 14): no password, a
+    /// number the server assigns.
+    pub(crate) async fn sign_in_by_words_trusting(
+        config: &AccountConfig,
+        dialer: &Dialer,
+        identity: &[u8],
+        key: Arc<tacenta_devicelist::RecoveryKey>,
+    ) -> Result<Self> {
+        let party = P::from_identity(&config.identifier, 0, identity).map_err(crypto)?;
+        Self::sign_in_with_party(config, party, dialer, &SignInBy::Words { key }).await
     }
 
     /// A new device identity for `identifier` on `device`, exported, not yet
@@ -4166,7 +8248,7 @@ impl<P: CryptoProvider> Engine<P> {
     ) -> Result<Self> {
         let party =
             P::from_identity(&config.identifier, config.device, identity).map_err(crypto)?;
-        Self::sign_in_with_party(config, party, dialer).await
+        Self::sign_in_with_party(config, party, dialer, &SignInBy::Password).await
     }
 
     /// Sign in and provision under a saved device identity (from
@@ -4175,7 +8257,7 @@ impl<P: CryptoProvider> Engine<P> {
     pub async fn sign_in_with_identity(config: &AccountConfig, identity: &[u8]) -> Result<Self> {
         let party =
             P::from_identity(&config.identifier, config.device, identity).map_err(crypto)?;
-        Self::sign_in_with_party(config, party, &Dialer::tcp(None)).await
+        Self::sign_in_with_party(config, party, &Dialer::tcp(None), &SignInBy::Password).await
     }
 
     /// Sign in under a full saved state (from
@@ -4210,7 +8292,8 @@ impl<P: CryptoProvider> Engine<P> {
         let mut party =
             P::from_identity(&config.identifier, config.device, split.identity).map_err(crypto)?;
         restore_prekeys_into(&mut party, &split)?;
-        let mut client = Self::sign_in_with_party(config, party, dialer).await?;
+        let mut client =
+            Self::sign_in_with_party(config, party, dialer, &SignInBy::Password).await?;
         client
             .restore_sessions(split.provider, split.sessions)
             .await?;
@@ -4284,7 +8367,57 @@ impl<P: CryptoProvider> Engine<P> {
         state: &[u8],
         store: Arc<dyn SecureStore + Send + Sync>,
     ) -> Result<Self> {
+        Self::sign_in_sealed_by(config, dialer, state, store, false).await
+    }
+
+    /// [`sign_in_with_state_sealed_trusting`](Self::sign_in_with_state_sealed_trusting),
+    /// or, with `as_phone`, with no password: bound again as the phone the
+    /// account's list names (decision 0162, increment 12).
+    pub(crate) async fn sign_in_sealed_by(
+        config: &AccountConfig,
+        dialer: &Dialer,
+        state: &[u8],
+        store: Arc<dyn SecureStore + Send + Sync>,
+        as_phone: bool,
+    ) -> Result<Self> {
         let opened = open_sealed(&*store, state)?;
+        // A phone goes on only with the checked-contact rules on. A state
+        // without them is from before its first list, or an older release's:
+        // refused here, before the server is asked.
+        if as_phone && opened.contacts.is_none() {
+            return Err(Error::Account(AccountResponse::SignInRefused));
+        }
+        let by = match (&opened.bound, as_phone) {
+            (_, false) => SignInBy::Password,
+            (Some(bound), true) => SignInBy::Phone(bound.user.clone()),
+            (None, true) => {
+                return Err(Error::InvalidArgument(
+                    "this saved state names no device: sign in with the password",
+                ));
+            }
+        };
+        // Device 0 asks for a new number only on a fresh sign-in (G1): a
+        // saved state goes on under the number it is bound to. So does
+        // device 1, the number a plain sign-in names: a phone whose number
+        // the server assigned restores through it too. A number from 2 up
+        // is the caller's own choice and must match.
+        let bound_config;
+        let config = match (config.device, &opened.bound) {
+            (0 | 1, Some(bound)) => {
+                bound_config = AccountConfig {
+                    device: u8::try_from(bound.device)
+                        .map_err(|_| Error::Protocol("a saved device number out of range"))?,
+                    ..config.clone()
+                };
+                &bound_config
+            }
+            (0, None) => {
+                return Err(Error::InvalidArgument(
+                    "this saved state names no device number: sign in with it",
+                ));
+            }
+            _ => config,
+        };
         // Before sign-in only the username and device are known; the exact
         // address (with its tenant) is checked once the server has said it.
         opened.expect_user(&config.identifier, u32::from(config.device))?;
@@ -4294,19 +8427,11 @@ impl<P: CryptoProvider> Engine<P> {
         split.delivery = opened.delivery.clone();
         let mut party =
             P::from_identity(&config.identifier, config.device, split.identity).map_err(crypto)?;
-        let token = Self::account_token(config, dialer).await?;
-        let mut directory = dialer.directory(config.directory).await?;
+        let token = Self::account_token(config, dialer, &by).await?;
+        let mut directory = Directory::new(dialer, config.directory);
         let mut verdict = match &opened.bound {
             Some(bound) => {
-                witness_generation(
-                    &party,
-                    bound,
-                    opened.generation,
-                    &mut directory,
-                    dialer,
-                    config.directory,
-                )
-                .await?
+                witness_generation(&party, bound, opened.generation, &mut directory).await?
             }
             None => Witnessed::NoVerdict(Some(DirResponse::Unregistered)),
         };
@@ -4314,32 +8439,39 @@ impl<P: CryptoProvider> Engine<P> {
         if !older {
             restore_prekeys_into(&mut party, &split)?;
         }
-        let mut me = Self::provision(config, &mut party, dialer, &token).await?;
+        let mut me = Self::provision(
+            config,
+            &mut party,
+            dialer,
+            token.as_ref().map(|t| t.as_str()),
+            &by,
+        )
+        .await?;
         if matches!(verdict, Witnessed::NoVerdict(Some(_))) {
-            // A new connection, so the witness is its first request (a
+            // A new connection, so the witness is its first question (a
             // directory that predates it closes the connection on it).
-            directory = dialer.directory(config.directory).await?;
-            let late = witness_generation(
-                &party,
-                &me,
-                opened.generation,
-                &mut directory,
-                dialer,
-                config.directory,
-            )
-            .await?;
+            directory.hang_up();
+            let late = witness_generation(&party, &me, opened.generation, &mut directory).await?;
             if late.older().is_some() && !older {
                 // The restored store was provisioned before the answer came:
                 // drop it and provision a new one with the same token. Nothing
                 // has been decrypted yet.
                 party.discard_prekeys();
                 older = true;
-                me = Self::provision(config, &mut party, dialer, &token).await?;
+                me = Self::provision(
+                    config,
+                    &mut party,
+                    dialer,
+                    token.as_ref().map(|t| t.as_str()),
+                    &by,
+                )
+                .await?;
             }
             verdict = late;
         }
         opened.expect_address(&me)?;
         let mut client = Self::account_client(config, party, dialer, directory, me).await?;
+        client.contacts = opened.contacts.clone();
         client
             .adopt_restore(older, &verdict, opened.generation, &split)
             .await?;
@@ -4358,10 +8490,21 @@ impl<P: CryptoProvider> Engine<P> {
         config: &AccountConfig,
         mut party: P,
         dialer: &Dialer,
+        by: &SignInBy,
     ) -> Result<Self> {
-        let token = Self::account_token(config, dialer).await?;
-        let me = Self::provision(config, &mut party, dialer, &token).await?;
-        let mut directory = dialer.directory(config.directory).await?;
+        let token = Self::account_token(config, dialer, by).await?;
+        // Before anything is registered, so a try that fails here can simply
+        // be made again.
+        let mut directory = Directory::new(dialer, config.directory);
+        directory.open().await?;
+        let me = Self::provision(
+            config,
+            &mut party,
+            dialer,
+            token.as_ref().map(|t| t.as_str()),
+            by,
+        )
+        .await?;
         // Stock the one-time pool at enrollment, as `connect` does, so the
         // first contacts get one-time keys. Best-effort, for the reason given
         // there. Not on a sign-in from saved state: each deposit keeps only
@@ -4372,17 +8515,21 @@ impl<P: CryptoProvider> Engine<P> {
         Self::account_client(config, party, dialer, directory, me).await
     }
 
-    /// Sign in for a session token.
+    /// Sign in for a session token; none unless `by` is the password.
     async fn account_token(
         config: &AccountConfig,
         dialer: &Dialer,
-    ) -> Result<zeroize::Zeroizing<String>> {
+        by: &SignInBy,
+    ) -> Result<Option<zeroize::Zeroizing<String>>> {
+        if !matches!(by, SignInBy::Password) {
+            return Ok(None);
+        }
         let mut accounts = dialer.accounts(config.accounts).await?;
         match accounts
             .sign_in(&config.api_key, &config.identifier, &config.password)
             .await?
         {
-            AccountResponse::SignedIn { token, .. } => Ok(zeroize::Zeroizing::new(token)),
+            AccountResponse::SignedIn { token, .. } => Ok(Some(zeroize::Zeroizing::new(token))),
             AccountResponse::TenantCreated { .. } | AccountResponse::UserCreated { .. } => {
                 Err(Error::Protocol("unexpected account response"))
             }
@@ -4391,31 +8538,95 @@ impl<P: CryptoProvider> Engine<P> {
     }
 
     /// Publish `party`'s bundle and provision this device's identity under
-    /// the account handle, returning the device's address.
+    /// the account handle, returning the device's address: with the session
+    /// `token`, or as `by` says.
     async fn provision(
         config: &AccountConfig,
         party: &mut P,
         dialer: &Dialer,
-        token: &str,
+        token: Option<&str>,
+        by: &SignInBy,
     ) -> Result<DeviceAddr> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let bundle_bytes = party.publish_bundle(&mut rng).await.map_err(crypto)?;
         let identity = party.identity_key();
         let mut provisioning = dialer.provisioning(config.provisioning).await?;
-        let handle = match provisioning
-            .provision(
-                token,
-                u32::from(config.device),
-                identity,
-                bundle_bytes,
-                |ch| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err()),
-            )
-            .await?
-        {
-            ProvisionOutcome::Provisioned { handle } => handle,
-            other => return Err(Error::Provision(other)),
+        let party = &*party;
+        let possession = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
+        let (asked, outcome) = match by {
+            SignInBy::Password => {
+                let asked = u32::from(config.device);
+                let token = token.ok_or(Error::Protocol("no session to provision with"))?;
+                (
+                    asked,
+                    provisioning
+                        .provision(token, asked, identity, bundle_bytes, possession)
+                        .await,
+                )
+            }
+            SignInBy::Phone(user) => {
+                let asked = u32::from(config.device);
+                (
+                    asked,
+                    provisioning
+                        .provision_phone(user, asked, identity, bundle_bytes, possession)
+                        .await,
+                )
+            }
+            SignInBy::Words { key } => {
+                use tacenta_devicelist::Signer as _;
+                let mut listed = [0x05; tacenta_devicelist::IDENT_LEN];
+                listed[1..].copy_from_slice(&identity);
+                let card = key.public();
+                let signed = |ch: &[u8]| {
+                    tacenta_devicelist::provision_message(&card, ch, &listed)
+                        .and_then(|m| key.sign(tacenta_devicelist::Label::Provision, &m).ok())
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default()
+                };
+                (
+                    0,
+                    provisioning
+                        .provision_by_recovery(
+                            &config.api_key,
+                            &config.identifier,
+                            identity,
+                            bundle_bytes,
+                            possession,
+                            signed,
+                        )
+                        .await,
+                )
+            }
         };
-        Ok(DeviceAddr::new(handle, u32::from(config.device)))
+        let outcome = outcome.map_err(|e| {
+            // A server from before G1 closes the connection on an
+            // assign request, and so does a network that loses the
+            // answer; the client cannot tell them apart. Say both, as a
+            // network failure to retry, and never fall back to a number
+            // of this device's choosing. A retry under the same identity
+            // gets the same number back; a kept state keeps the identity,
+            // and without one each sign-in on device 0 is a new device.
+            if asked == 0 {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    "no answer to the request for a device number: the network \
+                         failed, or the server is too old to assign one",
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?;
+        match (asked, outcome) {
+            (1.., ProvisionOutcome::Provisioned { handle }) => Ok(DeviceAddr::new(handle, asked)),
+            (0, ProvisionOutcome::Assigned { handle, device }) => {
+                Ok(DeviceAddr::new(handle, device))
+            }
+            (_, ProvisionOutcome::Provisioned { .. } | ProvisionOutcome::Assigned { .. }) => {
+                Err(Error::Protocol("unexpected provisioning answer"))
+            }
+            (_, other) => Err(Error::Provision(other)),
+        }
     }
 
     /// Authenticate to the relay as the provisioned handle and build the
@@ -4424,7 +8635,7 @@ impl<P: CryptoProvider> Engine<P> {
         config: &AccountConfig,
         party: P,
         dialer: &Dialer,
-        directory: DirConnection,
+        directory: Directory,
         me: DeviceAddr,
     ) -> Result<Self> {
         let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
@@ -4445,7 +8656,6 @@ impl<P: CryptoProvider> Engine<P> {
             counter_seen: std::sync::atomic::AtomicU64::new(0),
             undelivered: Vec::new(),
             endpoints: Dialed {
-                directory: config.directory,
                 relay: config.relay,
                 dialer: dialer.clone(),
             },
@@ -4455,17 +8665,55 @@ impl<P: CryptoProvider> Engine<P> {
             unproven_older: 0,
             legacy_lookup: false,
             delivery: delivery::Delivery::default(),
+            contacts: None,
+            contact_clock: None,
             unreadable_from: HashSet::new(),
+            alerts: Vec::new(),
+            next_alert: 1,
+            #[cfg(feature = "test-signer")]
+            tamper: FrameTamper::default(),
+            calls: HashMap::new(),
+            call_replies: Vec::new(),
+            phone_link: None,
+            device_link: None,
+            link_stopped_at: None,
+            link_replies: Vec::new(),
+            records_sent: None,
+            records_refused: None,
+            device_numbers: HashMap::new(),
+            refused_fetched_at: HashMap::new(),
+            signed_out: false,
+            removed_by_phone: false,
+            move_in: None,
+            moving_out: None,
+            moved_away: false,
+            moved_checked_at: None,
+            listed_checked_at: None,
+            healed_at: None,
+            lapse_fetched_at: HashMap::new(),
             host_saves: false,
             ack_due: None,
-            receive_advance_due: false,
+            advances_due: 0,
+            advance_refused: false,
             handed: (0, 0),
             undecryptable: Vec::new(),
             unconfirmed: Vec::new(),
             state_sink: None,
             save_due: false,
+            push: None,
+            records: Records::Unasked,
         })
     }
+}
+
+/// How long to wait before each further try to connect: about 1, 2, 4 and
+/// 8 seconds, each half to one-and-a-half times that, so a fleet cut off by
+/// one restart does not come back in lockstep.
+fn retry_delays() -> impl Iterator<Item = std::time::Duration> {
+    [1, 2, 4, 8].into_iter().map(|secs| {
+        let jitter: u8 = rand::Rng::random(&mut rand::rngs::OsRng.unwrap_err());
+        std::time::Duration::from_secs(secs).mul_f64(0.5 + f64::from(jitter) / 255.0)
+    })
 }
 
 /// Sleep on the runtime this target has: tokio's timer natively, the
@@ -4516,3 +8764,15 @@ mod message_id_tests {
 #[cfg(all(test, unix, not(target_arch = "wasm32")))]
 #[path = "file_state_sink_owner_only_tests.rs"]
 mod file_state_sink_owner_only_tests;
+
+#[cfg(test)]
+mod civil_date_tests {
+    #[test]
+    fn days_become_dates() {
+        assert_eq!(super::civil_date(0), "1970-01-01");
+        assert_eq!(super::civil_date(59), "1970-03-01");
+        assert_eq!(super::civil_date(11_016), "2000-02-29");
+        assert_eq!(super::civil_date(20_437), "2025-12-15");
+        assert_eq!(super::civil_date(20_802), "2026-12-15");
+    }
+}

@@ -35,6 +35,8 @@ wasm-bindgen-futures = "0.4"
 # `Shared`, for the one in-flight receive every caller awaits.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 js-sys = "0.3"
+# The timer tacenta-client waits on here too; dropped, it is cleared.
+gloo-timers = { version = "0.3", features = ["futures"] }
 # Wipes the cached wrapping key when a client is dropped, as natively.
 zeroize = "1"
 serde_json = "1"
@@ -50,4 +52,4 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 [features]
 # Tenant creation through the carriage, for the head's own end-to-end test
 # against a local server; not part of the published package.
-harness = []
+harness = ["tacenta-client/test-signer"]

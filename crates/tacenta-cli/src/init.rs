@@ -3,8 +3,9 @@
 //! one the site's language page shows and the repository tests, so what a
 //! developer runs first is what the documentation promised.
 //!
-//! There is no registry package to install yet (decision 0090), so every scaffold depends on the SDK built from a
-//! checkout, the way the site describes, and says so in its README.
+//! Every scaffold depends on the SDK built from a checkout, the way the site
+//! describes, and says so in its README. It says nothing of packages: they are
+//! uploaded after the tag that ships this program.
 //!
 //! The key is never in source. It goes in `tacenta.env`, written owner-only
 //! and listed in a `.gitignore`, and the sample reads `TACENTA_API_KEY` from
@@ -21,6 +22,9 @@ pub const LANGUAGES: [&str; 4] = ["typescript", "swift", "kotlin", "rust"];
 pub struct File {
     pub path: &'static str,
     pub contents: String,
+    /// Read where files have modes; on Windows the folder's own access list
+    /// decides who reads it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub secret: bool,
 }
 
@@ -98,17 +102,19 @@ fn file(path: &'static str, contents: String) -> File {
 /// test suite runs against a local server, so the scaffold cannot drift
 /// from what is tested.
 const CHAT_TYPESCRIPT: &str = include_str!("../../../sdk/typescript/examples/chat.mjs");
-const CHAT_RUST: &str = include_str!("../../tacenta-client/examples/chat.rs");
 
 /// The README's paragraph on the example that keeps state, for a head that
 /// has one: how to run it.
 fn chat_paragraph(run: &str) -> String {
     format!(
-        "\n`chat` is a small chat that does keep state: each user's device lives in\n\
-         `tacenta-data/<user>`, sealed under a key in your keychain, with the messages\n\
-         it has kept by id. Run it again and it is the same device. Set a password\n\
-         too, then start with the person you will write to:\n\n\
-         ```bash\nexport TACENTA_PASSWORD='a long password'\n{run}\n```\n"
+        "\n`chat` is a small chat that does keep state: this computer lives in\n\
+         `tacenta-data/<you>`, sealed under a key in its security chip: the TPM, opened\n\
+         with a PIN (`TACENTA_PIN`, as many digits as it asks for), or on a Mac the Secure\n\
+         Enclave, used with your finger on Touch ID. It keeps the messages it has had by id.\n\
+         Run it again and it is the same computer, with no new scan. On a computer whose\n\
+         chip can't hold the key (a Mac without Touch ID, say) it keeps nothing.\n\
+         Give your name, then a friend you checked on the phone:\n\n\
+         ```bash\n{run}\n```\n"
     )
 }
 
@@ -125,15 +131,21 @@ fn readme_with(language: &str, build: &str, run: &str, chat: String) -> File {
              `tacenta.env`, readable only by you and listed in `.gitignore`; the sample\n\
              reads it from the environment. The key is a secret: keep it out of your\n\
              app's source and out of version control.\n\n\
-             The SDK is not on a package registry yet, so it is built from a checkout of\n\
-             the `tacenta` repository, as https://tacenta.com/sdk/{language}/ describes:\n\n\
+             It uses the SDK built from a checkout of the `tacenta` repository, as\n\
+             https://tacenta.com/sdk/{language}/ describes:\n\n\
              ```bash\n{build}\n```\n\n\
              Then, from this directory (the first line puts the key in the environment):\n\n\
              ```bash\n{run}\n```\n\n\
-             The sample signs two new users up in your tenant (named afresh each run, so\n\
-             it runs again), sends one message between them, and prints it decrypted on\n\
-             the receiving side. It keeps no state, so each run is a new device: a real\n\
-             app keeps state (see the reference). The generated reference for\n\
+             Your account is your phone's: make it first, in a Tacenta app built with this\n\
+             same API key. There, save your 13 secret words (Me, then Back up your\n\
+             account), since you can add a computer only after that, and check a friend.\n\
+             The sample signs this computer in for your phone to add: it\n\
+             shows a code (drawn by `tacenta qr`), your phone scans it (Me, then\n\
+             Computer, then Add a computer), and you type the six numbers it shows on\n\
+             the phone. It then sends one encrypted message to that friend and prints\n\
+             their reply. It keeps no state, so each run is a new computer that takes\n\
+             the last one's place: a real app keeps state (see the reference). Set\n\
+             TACENTA_SERVER to try it against a server of your own. The generated reference for\n\
              this head is at https://tacenta.com/dl/reference/{language}/ and the whole\n\
              surface, head by head, at https://tacenta.com/dl/sdk/SURFACE.md.\n{chat}",
         ),
@@ -145,32 +157,66 @@ fn typescript() -> Vec<File> {
         file(
             "index.mjs",
             r#"// The Tacenta TypeScript head, from Node. `npm install` the package built
-// from the repository first (see README.md), then `node index.mjs`.
-import { randomUUID } from "node:crypto";
+// from the repository first (see README.md), then `npm start -- <your name>`.
+//
+// Your account is your phone's, made in the Tacenta app. This program signs
+// in as your phone's computer: it shows a code, your phone scans it (Me,
+// then Computer, then Add a computer), and you type the six numbers shown
+// here on the phone. Then it writes to a friend you checked on the phone.
+import { spawnSync } from "node:child_process";
 import { Tenant } from "@tacenta/sdk";
 
 const apiKey = process.env.TACENTA_API_KEY;
-if (!apiKey) throw new Error("set TACENTA_API_KEY (see README.md)");
-const password = "correct-horse-battery-staple";
-const run = randomUUID().slice(0, 8);
-const [aliceName, bobName] = [`alice-${run}`, `bob-${run}`];
+const password = process.env.TACENTA_PASSWORD;
+const name = process.argv[2];
+if (!apiKey || !password || !name) throw new Error("set TACENTA_API_KEY and TACENTA_PASSWORD, and give your name (see README.md)");
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const tenant = await Tenant.connect(apiKey);
-await tenant.signUp(aliceName, password);
-await tenant.signUp(bobName, password);
-
-const alice = await tenant.signIn(aliceName, password);
-const bob = await tenant.signIn(bobName, password);
-
-const toBob = await alice.find(bobName);
-if (toBob) await alice.send(toBob, "hello from node");
-
-for await (const item of bob.messages()) {
-  if (item.kind === "message") console.log(item.message.from, item.message.content);
-  break;
+const tenant = await Tenant.connect(apiKey, process.env.TACENTA_SERVER);
+const signIn = await tenant.signInComputer(name, password);
+let client = signIn.client;
+if (!client) {
+  const { link } = signIn;
+  console.log("On your phone: Me, then Computer, then Add a computer. Scan this:");
+  // `tacenta qr` draws the code; without it, the code is printed as text.
+  if (spawnSync("tacenta", ["qr", link.code], { stdio: "inherit" }).status !== 0) console.log(link.code);
+  let shown = false;
+  while (!client) {
+    const numbers = shown ? null : await link.numbers();
+    if (numbers) {
+      console.log(`Type ${numbers} on your phone.`);
+      shown = true;
+    }
+    client = await link.finish();
+    if (!client) await pause(1000);
+  }
 }
-await alice.shutdown();
-await bob.shutdown();
+
+// Read from the start, before writing: the friends the phone checked arrive
+// only while messages are read. The friend's first answer ends the loop.
+let friend;
+const reading = (async () => {
+  for await (const item of client.messages()) {
+    if (item.kind !== "message" || item.message.from !== friend || item.message.content.kind !== "text") continue;
+    console.log(`${friend}: ${item.message.content.text}`);
+    break;
+  }
+})();
+for (let i = 0; i < 30 && !friend; i++) {
+  friend = (await client.contacts().list()).find((f) => !f.held)?.user;
+  if (!friend) await pause(1000);
+}
+if (friend) {
+  // On a network that went silent a send gets no answer: it has ten seconds.
+  const late = new Promise((r) => setTimeout(r, 10_000).unref());
+  const sent = await Promise.race([client.send(friend, "hello from node"), late]);
+  if (!sent) throw new Error(`the server did not answer, so ${friend} may not get your message: run this again`);
+  console.log(`sent an encrypted message to ${friend}; waiting for a reply`);
+  await reading;
+} else {
+  console.log("Add a friend in the phone app first, then run this again.");
+}
+await client.shutdown();
 "#
             .to_owned(),
         ),
@@ -195,10 +241,8 @@ await bob.shutdown();
         readme_with(
             "typescript",
             "git clone https://github.com/Natuvea/tacenta ../tacenta\ncd ../tacenta/sdk/typescript && npm install && npm run build:wasm && npm run build",
-            "set -a; . ./tacenta.env; set +a\nnpm install\nnpm start",
-            chat_paragraph(
-                "npm run chat -- bob alice\nnpm run chat -- alice bob \"hello\"\nnpm run chat -- bob alice",
-            ),
+            "set -a; . ./tacenta.env; set +a\nread -rs TACENTA_PASSWORD && export TACENTA_PASSWORD\nnpm install\nnpm start -- alice",
+            chat_paragraph("npm run chat -- alice bob \"hello\"\nnpm run chat -- alice bob"),
         ),
     ]
 }
@@ -211,7 +255,7 @@ fn swift() -> Vec<File> {
 import PackageDescription
 
 // The Tacenta Swift head as a local package: build it from the repository
-// first (see README.md), then `swift run`.
+// first (see README.md), then `swift run tacenta-app <your name>`.
 let package = Package(
     name: "tacenta-app",
     platforms: [.macOS(.v12)],
@@ -229,35 +273,81 @@ let package = Package(
         ),
         file(
             "Sources/main.swift",
-            r#"import Foundation
+            r#"// Your account is your phone's, made in the Tacenta app. This program
+// signs in as your phone's computer: it shows a code, your phone scans it
+// (Me, then Computer, then Add a computer), and you type the six numbers
+// shown here on the phone. Then it writes to a friend you checked on the
+// phone.
+import Foundation
 import Tacenta
 
-guard let apiKey = ProcessInfo.processInfo.environment["TACENTA_API_KEY"] else {
-    print("set TACENTA_API_KEY (see README.md)")
+let env = ProcessInfo.processInfo.environment
+guard let apiKey = env["TACENTA_API_KEY"], let password = env["TACENTA_PASSWORD"],
+      CommandLine.arguments.count == 2 else {
+    print("set TACENTA_API_KEY and TACENTA_PASSWORD, and give your name (see README.md)")
     exit(1)
 }
-let password = "correct-horse-battery-staple"
-let run = UUID().uuidString.prefix(8).lowercased()
-let aliceName = "alice-\(run)", bobName = "bob-\(run)"
+let name = CommandLine.arguments[1]
+
+/// `tacenta qr` draws the code; without it, the code is printed as text.
+func show(_ code: String) {
+    let qr = Process()
+    qr.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    qr.arguments = ["tacenta", "qr", code]
+    if (try? qr.run()) != nil { qr.waitUntilExit() }
+    if qr.terminationStatus != 0 { print(code) }
+}
 
 do {
-    let tenant = try await Tenant.connect(apiKey: apiKey)
-    try await tenant.signUp(username: aliceName, password: password)
-    try await tenant.signUp(username: bobName, password: password)
-
-    let alice = try await tenant.signIn(username: aliceName, password: password)
-    let bob = try await tenant.signIn(username: bobName, password: password)
-
-    if let toBob = try await alice.find(username: bobName) {
-        _ = try await alice.send(to: toBob, content: .text(text: "hello from swift"))
-    }
-
-    for try await item in bob.messages() {
-        if case let .message(from, .text(text), _) = item {
-            print(from.user, text)
+    let tenant = try await Tenant.connect(apiKey: apiKey, server: env["TACENTA_SERVER"] ?? "tacenta.com")
+    let client: Client
+    switch try await tenant.signInComputer(username: name, password: password, keep: nil) {
+    case let .ready(c):
+        client = c
+    case let .link(link):
+        print("On your phone: Me, then Computer, then Add a computer. Scan this:")
+        show(link.code())
+        var shown = false
+        while true {
+            if !shown, let numbers = try await link.numbers() {
+                print("Type \(numbers) on your phone.")
+                shown = true
+            }
+            if let c = try await link.finish() { client = c; break }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
         }
-        break
     }
+
+    // The phone sends the friends it checked, as messages: they are taken in
+    // only while messages are read, so start reading now.
+    let (replies, reply) = AsyncStream<(String, String)>.makeStream()
+    Task {
+        do {
+            for try await item in client.messages() {
+                if case let .message(from, .text(text), _) = item { reply.yield((from, text)) }
+            }
+        } catch {
+            // No reply can come any more, so do not wait for one.
+            print("could not read messages: \(error)")
+            exit(1)
+        }
+    }
+    var friends: [Checked] = []
+    for _ in 0..<30 where friends.isEmpty {
+        friends = try await client.contacts().list().filter { !$0.held }
+        if friends.isEmpty { try await Task.sleep(nanoseconds: 1_000_000_000) }
+    }
+    if let friend = friends.first?.user {
+        _ = try await client.send(to: friend, content: .text(text: "hello from swift"))
+        print("sent an encrypted message to \(friend); waiting for a reply")
+        for await (from, text) in replies where from == friend {
+            print("\(friend): \(text)")
+            break
+        }
+    } else {
+        print("Add a friend in the phone app first, then run this again.")
+    }
+    await client.shutdown()
 } catch {
     print("error: \(error)")
     exit(1)
@@ -268,7 +358,7 @@ do {
         readme(
             "swift",
             "git clone https://github.com/Natuvea/tacenta ../tacenta\n(cd ../tacenta && bindings/swift/build-xcframework.sh)",
-            "set -a; . ./tacenta.env; set +a\nswift run",
+            "set -a; . ./tacenta.env; set +a\nread -rs TACENTA_PASSWORD && export TACENTA_PASSWORD\nswift run tacenta-app alice",
         ),
     ]
 }
@@ -279,36 +369,76 @@ fn kotlin() -> Vec<File> {
             "src/main/kotlin/Main.kt",
             r#"// The Tacenta Kotlin head, from the JVM: the same Kotlin the Android .aar
 // carries, bound to the library built for this machine (see README.md).
+//
+// Your account is your phone's, made in the Tacenta app. This program signs
+// in as your phone's computer: it shows a code, your phone scans it (Me,
+// then Computer, then Add a computer), and you type the six numbers shown
+// here on the phone. Then it writes to a friend you checked on the phone.
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import uniffi.tacenta_ffi.Client
+import uniffi.tacenta_ffi.ComputerSignIn
 import uniffi.tacenta_ffi.Content
 import uniffi.tacenta_ffi.Incoming
 import uniffi.tacenta_ffi.Tenant
 import uniffi.tacenta_ffi.asFlow
 
-fun main() = runBlocking {
+/** `tacenta qr` draws the code; without it, the code is printed as text. */
+fun show(code: String) {
+    val drawn = runCatching { ProcessBuilder("tacenta", "qr", code).inheritIO().start().waitFor() == 0 }
+    if (drawn.getOrDefault(false) != true) println(code)
+}
+
+fun main(args: Array<String>) = runBlocking {
     val apiKey = System.getenv("TACENTA_API_KEY")
-        ?: error("set TACENTA_API_KEY (see README.md)")
-    val password = "correct-horse-battery-staple"
-    val run = java.util.UUID.randomUUID().toString().take(8)
-    val aliceName = "alice-$run"
-    val bobName = "bob-$run"
-
-    val tenant = Tenant.connect(apiKey)
-    tenant.signUp(aliceName, password)
-    tenant.signUp(bobName, password)
-
-    val alice = tenant.signIn(aliceName, password)
-    val bob = tenant.signIn(bobName, password)
-
-    alice.find(bobName)?.let { toBob ->
-        alice.send(toBob, Content.Text("hello from kotlin"))
+    val password = System.getenv("TACENTA_PASSWORD")
+    val name = args.singleOrNull()
+    if (apiKey == null || password == null || name == null) {
+        error("set TACENTA_API_KEY and TACENTA_PASSWORD, and give your name (see README.md)")
     }
 
-    val item = bob.messages().asFlow().first()
-    if (item is Incoming.Message) {
-        println("${item.from.user} ${item.content}")
+    val tenant = Tenant.connect(apiKey, System.getenv("TACENTA_SERVER") ?: "tacenta.com")
+    val client: Client = when (val signIn = tenant.signInComputer(name, password, null)) {
+        is ComputerSignIn.Ready -> signIn.client
+        is ComputerSignIn.Link -> {
+            println("On your phone: Me, then Computer, then Add a computer. Scan this:")
+            show(signIn.link.code())
+            var shown = false
+            var added: Client? = null
+            while (added == null) {
+                if (!shown) signIn.link.numbers()?.let { println("Type $it on your phone."); shown = true }
+                added = signIn.link.finish()
+                if (added == null) delay(1000)
+            }
+            added
+        }
     }
+
+    // The phone sends the friends it checked, as messages: they are taken in
+    // only while messages are read, so start reading now.
+    val replies = Channel<Incoming.Message>(Channel.UNLIMITED)
+    val reader = launch { client.messages().asFlow().collect { if (it is Incoming.Message) replies.send(it) } }
+    var friends = emptyList<String>()
+    for (i in 0 until 30) {
+        friends = client.contacts().list().filter { !it.held }.map { it.user }
+        if (friends.isNotEmpty()) break
+        delay(1000)
+    }
+    val friend = friends.firstOrNull()
+    if (friend == null) {
+        println("Add a friend in the phone app first, then run this again.")
+    } else {
+        client.send(friend, Content.Text("hello from kotlin"))
+        println("sent an encrypted message to $friend; waiting for a reply")
+        val reply = replies.receiveAsFlow().first { it.from == friend && it.content is Content.Text }
+        println("$friend: ${(reply.content as Content.Text).text}")
+    }
+    reader.cancel()
+    client.shutdown()
 }
 "#
             .to_owned(),
@@ -342,6 +472,7 @@ application {
 
 tasks.named<JavaExec>("run") {
     systemProperty("jna.library.path", tacenta.resolve("target/release").absolutePath)
+    standardInput = System.`in`
 }
 "#
             .to_owned(),
@@ -353,7 +484,7 @@ tasks.named<JavaExec>("run") {
         readme(
             "kotlin",
             "git clone https://github.com/Natuvea/tacenta ../tacenta\n(cd ../tacenta && bindings/android/generate-kotlin.sh release target/kotlin)\n# For an Android app, bindings/android/build-aar.sh produces the .aar instead.",
-            "set -a; . ./tacenta.env; set +a\ngradle run",
+            "set -a; . ./tacenta.env; set +a\nread -rs TACENTA_PASSWORD && export TACENTA_PASSWORD\ngradle run --args=alice",
         ),
     ]
 }
@@ -366,62 +497,130 @@ fn rust() -> Vec<File> {
 name = "tacenta-app"
 version = "0.1.0"
 edition = "2024"
-default-run = "tacenta-app"
 
 # The Tacenta Rust head, from a checkout beside this directory (see README.md).
 # Copy its Cargo.lock here before the first build, so every dependency is the
 # version the repository is tested with, not the newest one published since.
 [dependencies]
 tacenta-client = { path = "../tacenta/crates/tacenta-client" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+# The protocol code is meant to run with these checks. Cargo takes this
+# setting from your project, not from ours.
+[profile.release]
+overflow-checks = true
+
+# Without optimisation, one call into the ML-KEM code takes up to 600 KB of
+# stack on Intel, and Windows gives a program's first thread 1 MB.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 1
 "#
             .to_owned(),
         ),
         file(
             "src/main.rs",
-            r#"use tacenta_client::{Incoming, Tenant};
+            r#"//! Your account is your phone's, made in the Tacenta app. This program
+//! signs in as your phone's computer: it shows a code, your phone scans it
+//! (Me, then Computer, then Add a computer), and you type the six numbers
+//! shown here on the phone. Then it writes to a friend you checked on the
+//! phone.
+
+use std::time::Duration;
+
+use tacenta_client::{ComputerSignIn, Content, Incoming, Tenant};
 
 #[tokio::main]
 async fn main() -> Result<(), tacenta_client::Error> {
-    let api_key = std::env::var("TACENTA_API_KEY").expect("set TACENTA_API_KEY (see README.md)");
-    let password = "correct-horse-battery-staple";
-    // A fresh suffix each run, so the sample runs again.
-    let run = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .subsec_nanos();
-    let (alice_name, bob_name) = (format!("alice-{run:08x}"), format!("bob-{run:08x}"));
+    let (Ok(api_key), Ok(password), Some(name)) = (
+        std::env::var("TACENTA_API_KEY"),
+        std::env::var("TACENTA_PASSWORD"),
+        std::env::args().nth(1),
+    ) else {
+        eprintln!("set TACENTA_API_KEY and TACENTA_PASSWORD, and give your name (see README.md)");
+        std::process::exit(1);
+    };
+    let server = std::env::var("TACENTA_SERVER").unwrap_or_else(|_| "tacenta.com".into());
 
-    let tenant = Tenant::connect(&api_key).await?;
-    tenant.sign_up(&alice_name, password).await?;
-    tenant.sign_up(&bob_name, password).await?;
+    let tenant = Tenant::connect_to(&api_key, &server).await?;
+    let client = match tenant.sign_in_computer(&name, &password, None).await? {
+        ComputerSignIn::Ready(client) => client,
+        ComputerSignIn::Link(link) => {
+            println!("On your phone: Me, then Computer, then Add a computer. Scan this:");
+            // `tacenta qr` draws the code; without it, the code is printed as text.
+            let drawn = std::process::Command::new("tacenta").args(["qr", &link.code()]).status();
+            if !drawn.is_ok_and(|s| s.success()) {
+                println!("{}", link.code());
+            }
+            let mut shown = false;
+            loop {
+                if !shown && let Some(numbers) = link.numbers().await? {
+                    println!("Type {numbers} on your phone.");
+                    shown = true;
+                }
+                if let Some(client) = link.finish().await? {
+                    break client;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
 
-    let alice = tenant.sign_in(&alice_name, password, None).await?;
-    let bob = tenant.sign_in(&bob_name, password, None).await?;
-
-    if let Some(to_bob) = alice.find(&bob_name).await? {
-        alice.send(&to_bob, "hello from rust").await?;
+    // The phone sends the friends it checked, as messages: they are taken in
+    // only while messages are read, so start reading now.
+    let (reply, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn({
+        let client = client.clone();
+        async move {
+            let mut messages = client.messages();
+            while let Some(item) = messages.next().await {
+                match item {
+                    Ok(Incoming::Message(m)) => {
+                        if let Content::Text(text) = m.content {
+                            let _ = reply.send((m.from, text));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        // No reply can come any more, so do not wait for one.
+                        eprintln!("could not read messages: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    });
+    let mut friends = Vec::new();
+    for _ in 0..30 {
+        friends = client.contacts().list().await?;
+        friends.retain(|f| !f.held);
+        if !friends.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-
-    if let Some(item) = bob.messages().next().await {
-        if let Incoming::Message(m) = item? {
-            println!("{}: {:?}", m.from, m.content);
+    match friends.first() {
+        None => println!("Add a friend in the phone app first, then run this again."),
+        Some(friend) => {
+            client.send(&friend.user, "hello from rust").await?;
+            println!("sent an encrypted message to {}; waiting for a reply", friend.user);
+            while let Some((from, text)) = replies.recv().await {
+                if from == friend.user {
+                    println!("{from}: {text}");
+                    break;
+                }
+            }
         }
     }
+    client.shutdown().await;
     Ok(())
 }
 "#
             .to_owned(),
         ),
-        file("src/bin/chat.rs", CHAT_RUST.to_owned()),
-        readme_with(
+        readme(
             "rust",
             "git clone https://github.com/Natuvea/tacenta ../tacenta\n# The versions the repository is tested with:\ncp ../tacenta/Cargo.lock .",
-            "set -a; . ./tacenta.env; set +a\ncargo run",
-            chat_paragraph(
-                "cargo run --bin chat -- bob alice\ncargo run --bin chat -- alice bob \"hello\"\ncargo run --bin chat -- bob alice",
-            ),
+            "set -a; . ./tacenta.env; set +a\nread -rs TACENTA_PASSWORD && export TACENTA_PASSWORD\ncargo run -- alice",
         ),
     ]
 }

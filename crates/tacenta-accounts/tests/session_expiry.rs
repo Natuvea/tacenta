@@ -9,6 +9,7 @@ use tacenta_accounts::Accounts;
 
 const PASSWORD: &str = "correct-horse-battery";
 const TTL: u64 = 24 * 60 * 60; // matches SESSION_TTL_SECS
+const HOUR: u64 = 60 * 60;
 
 fn signed_in_at(now: u64) -> (Accounts, tacenta_accounts::TenantId, String) {
     let mut accounts = Accounts::new();
@@ -30,18 +31,27 @@ fn a_session_is_valid_until_its_ttl_then_expires() {
     let issued = 1_000_000u64;
     let (accounts, tenant, token) = signed_in_at(issued);
 
-    // Valid at issue time and right up to (but not including) the TTL boundary.
+    // The expiry is the TTL rounded up to the hour (decision 0172).
+    let expiry = (issued + TTL).div_ceil(HOUR) * HOUR;
+    assert!(expiry > issued + TTL && expiry < issued + TTL + HOUR);
+
+    // Valid at issue time, for at least the TTL, and up to (but not
+    // including) the rounded expiry.
     assert_eq!(
         accounts.validate_session_at(issued, &token),
         Some((tenant.clone(), "alice".to_string()))
     );
     assert_eq!(
-        accounts.validate_session_at(issued + TTL - 1, &token),
+        accounts.validate_session_at(issued + TTL, &token),
+        Some((tenant.clone(), "alice".to_string()))
+    );
+    assert_eq!(
+        accounts.validate_session_at(expiry - 1, &token),
         Some((tenant.clone(), "alice".to_string()))
     );
 
-    // At and after the TTL boundary, the token authorises nothing.
-    assert_eq!(accounts.validate_session_at(issued + TTL, &token), None);
+    // At and after the expiry, the token authorises nothing.
+    assert_eq!(accounts.validate_session_at(expiry, &token), None);
     assert_eq!(
         accounts.validate_session_at(issued + TTL + 10_000, &token),
         None
@@ -65,9 +75,15 @@ fn a_fresh_sign_in_issues_a_token_valid_for_the_full_ttl_from_then() {
     let (accounts, tenant, token) = signed_in_at(later);
     assert_eq!(
         accounts.validate_session_at(later + TTL - 1, &token),
+        Some((tenant.clone(), "alice".to_string()))
+    );
+    // Expiry is rounded up to the hour (decision 0172).
+    let expiry = (later + TTL).div_ceil(HOUR) * HOUR;
+    assert_eq!(
+        accounts.validate_session_at(expiry - 1, &token),
         Some((tenant, "alice".to_string()))
     );
-    assert_eq!(accounts.validate_session_at(later + TTL, &token), None);
+    assert_eq!(accounts.validate_session_at(expiry, &token), None);
 }
 
 #[test]
@@ -102,4 +118,19 @@ fn sweeping_drops_only_expired_sessions() {
     assert_eq!(accounts.sweep_expired_sessions_at(TTL + 1), 0);
     // The swept token was already invalid and stays so.
     assert!(accounts.validate_session_at(TTL + 1, a.as_str()).is_none());
+}
+
+#[test]
+fn the_stored_expiry_does_not_say_when_in_the_hour_someone_signed_in() {
+    // Two sign-ins in the same hour store the same expiry, so the session
+    // records say the hour, not the second (decision 0172).
+    let hour_start = 300 * HOUR;
+    let (early, _, _) = signed_in_at(hour_start + 1);
+    let (late, _, _) = signed_in_at(hour_start + HOUR - 1);
+    let expiry_of = |a: &Accounts| {
+        let snap = a.snapshot();
+        u64::from_be_bytes(snap[snap.len() - 8..].try_into().unwrap())
+    };
+    assert_eq!(expiry_of(&early), hour_start + TTL + HOUR);
+    assert_eq!(expiry_of(&early), expiry_of(&late));
 }

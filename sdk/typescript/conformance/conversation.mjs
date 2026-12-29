@@ -19,6 +19,9 @@ const suffix = () => Math.random().toString(16).slice(2, 10);
  */
 export async function conversation(tenant, log = () => {}) {
   const { fileStateSink } = await import("../dist/index.js");
+  // Accounts with no phone are test-only since increment 17 (decision 0162):
+  // the conversation runs on the harness build (`npm run build:wasm:harness`).
+  const { signUpWithoutPhone, signInWithoutPhone, find, changePassword } = await import("../dist/harness.js");
   const a = `conform-a-${suffix()}`;
   const b = `conform-b-${suffix()}`;
   const password = `p-${suffix()}-${suffix()}`;
@@ -27,38 +30,40 @@ export async function conversation(tenant, log = () => {}) {
   const store = memoryStore();
   const keep = { sink: fileStateSink(statePath), store };
   try {
-    await tenant.signUp(a, password);
-    await tenant.signUp(b, password);
+    await signUpWithoutPhone(tenant, a, password);
+    await signUpWithoutPhone(tenant, b, password);
     log(`signed up ${a} and ${b}`);
 
-    let alice = await tenant.signIn(a, password, keep);
-    const bob = await tenant.signIn(b, password);
+    let alice = await signInWithoutPhone(tenant, a, password, keep);
+    const bob = await signInWithoutPhone(tenant, b, password);
     log(`signed in as ${alice.address} and ${bob.address}`);
+    // The two people, as `send` takes them and an item names them.
+    const toAlice = personOf(alice);
 
-    const refused = await kindOf(() => tenant.signIn(a, `${password}-wrong`));
+    const refused = await kindOf(() => signInWithoutPhone(tenant, a, `${password}-wrong`));
     expect(refused === "signInRefused", `a wrong password was refused as ${refused}`);
     log(`a wrong password was refused as ${refused}`);
-    const taken = await kindOf(() => tenant.signUp(a, password));
+    const taken = await kindOf(() => signUpWithoutPhone(tenant, a, password));
     expect(taken === "usernameTaken", `a second sign-up was refused as ${taken}`);
     log(`a second sign-up was refused as ${taken}`);
 
-    const toBob = await alice.find(b);
-    expect(toBob === bob.address, `find(${b}) gave ${toBob}, expected ${bob.address}`);
-    expect((await alice.find(`nobody-${suffix()}`)) === undefined, "find of a stranger was not undefined");
+    const toBob = await find(alice, b);
+    expect(toBob === personOf(bob), `find(${b}) gave ${toBob}, expected ${personOf(bob)}`);
+    expect((await find(alice, `nobody-${suffix()}`)) === undefined, "find of a stranger was not undefined");
     log(`found ${b} at ${toBob}`);
 
     const tenantName = toBob.split("/")[0];
-    const nobody = await kindOf(() => alice.send(`${tenantName}/nobody-${suffix()}/1`, "to no one"));
+    const nobody = await kindOf(() => alice.send(`${tenantName}/nobody-${suffix()}`, "to no one"));
     expect(nobody === "notFound", `a send to an unregistered address was refused as ${nobody}`);
     log(`a send to an unregistered address was refused as ${nobody}`);
 
     const firstId = await alice.send(toBob, "conformance: first contact");
     const first = await nextMessage(bob, `${b} received`);
     expectText(first, "conformance: first contact", `${b} received`);
-    expect(first.from === alice.address, `from was ${first.from}`);
+    expect(first.from === toAlice, `from was ${first.from}`);
     log(`${b} received the first message from ${first.from}`);
 
-    await bob.send(alice.address, "conformance: reply");
+    await bob.send(toAlice, "conformance: reply");
     expectText(await nextMessage(alice, `${a} received`), "conformance: reply", `${a} received`);
     log(`${a} received the reply`);
     await expectDelivered(alice, bob, firstId, `${a} told of delivery`);
@@ -68,11 +73,11 @@ export async function conversation(tenant, log = () => {}) {
     // rule is refused before anything goes out (decision 0159).
     const place = { kind: "location", latitude: 51.5007292, longitude: -0.1246254, accuracyMeters: 12, label: "conformance" };
     const request = { kind: "paymentRequest", amount: 1250, currency: "EUR", memo: "conformance" };
-    const outOfRange = await kindOf(() => bob.send(alice.address, { ...place, latitude: 91 }));
+    const outOfRange = await kindOf(() => bob.send(toAlice, { ...place, latitude: 91 }));
     expect(outOfRange === "invalidArgument", `a location out of range was refused as ${outOfRange}`);
     log(`a location out of range was refused as ${outOfRange}`);
-    await bob.send(alice.address, place);
-    await bob.send(alice.address, request);
+    await bob.send(toAlice, place);
+    await bob.send(toAlice, request);
     for (const want of [place, request]) {
       const got = (await nextMessage(alice, `${a} received`)).content;
       expect(isDeepStrictEqual(got, want), `${a} received ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
@@ -84,14 +89,14 @@ export async function conversation(tenant, log = () => {}) {
     const waiting = nextMessage(alice, `the waiting receive of ${a}`);
     await alice.send(toBob, "conformance: while receiving");
     expectText(await nextMessage(bob, `${b} received while ${a} was receiving`), "conformance: while receiving", `${b} received while ${a} was receiving`);
-    await bob.send(alice.address, "conformance: to the waiting receive");
+    await bob.send(toAlice, "conformance: to the waiting receive");
     expectText(await waiting, "conformance: to the waiting receive", `the waiting receive of ${a}`);
     log(`${a} sent while its own receive was waiting, and that receive got the reply`);
 
     // Kept state: a new sign-in resumes the same device and its sessions.
     await alice.shutdown();
-    alice = await tenant.signIn(a, password, keep);
-    await bob.send(alice.address, "conformance: after resume");
+    alice = await signInWithoutPhone(tenant, a, password, keep);
+    await bob.send(toAlice, "conformance: after resume");
     expectText(await nextMessage(alice, `resumed ${a} received`), "conformance: after resume", `resumed ${a} received`);
     const kept = (await readFile(statePath)).length;
     log(`${a} resumed from ${kept} bytes of state and received again`);
@@ -104,30 +109,30 @@ export async function conversation(tenant, log = () => {}) {
     expectText(await nextMessage(bob, `${b} received from ${a}`), "conformance: kept", `${b} received from ${a}`);
     await alice.shutdown();
     await writeFile(statePath, older);
-    alice = await tenant.signIn(a, password, keep);
-    await bob.send(alice.address, "conformance: to the older copy");
+    alice = await signInWithoutPhone(tenant, a, password, keep);
+    await bob.send(toAlice, "conformance: to the older copy");
     const reset = await next(alice, `${a} after the older copy`);
     expect(reset.kind === "sessionsReset", `${a} after the older copy took ${JSON.stringify(reset)} first`);
     log("an older copy reported its sessions reset before anything else");
     const notice = await next(alice, `${a} after the older copy`);
-    expect(notice.kind === "unreadable" && notice.from === bob.address, `${a} after the older copy took ${JSON.stringify(notice)}`);
+    expect(notice.kind === "unreadable" && notice.from === toBob, `${a} after the older copy took ${JSON.stringify(notice)}`);
     log(`an older copy was recovered from, and the message lost with it was reported as unreadable from ${notice.from}`);
     await alice.send(toBob, "conformance: after recovery");
     expectText(await nextMessage(bob, `${b} after recovery`), "conformance: after recovery", `${b} after recovery`);
-    await bob.send(alice.address, "conformance: healed");
+    await bob.send(toAlice, "conformance: healed");
     expectText(await nextMessage(alice, `${a} after recovery`), "conformance: healed", `${a} after recovery`);
     log(`the conversation continued both ways after recovery`);
 
     // A password change needs the current password, and the old one then
     // stops signing in; the client carries on (decision 0169).
-    const wrongCurrent = await kindOf(() => bob.changePassword(`${password}-wrong`, `${password}-new`));
+    const wrongCurrent = await kindOf(() => changePassword(bob, `${password}-wrong`, `${password}-new`));
     expect(wrongCurrent === "signInRefused", `a password change with a wrong current one was refused as ${wrongCurrent}`);
-    const weakNew = await kindOf(() => bob.changePassword(password, "short"));
+    const weakNew = await kindOf(() => changePassword(bob, password, "short"));
     expect(weakNew === "weakPassword", `a password change to a weak one was refused as ${weakNew}`);
-    await bob.changePassword(password, `${password}-new`);
-    const oldPassword = await kindOf(() => tenant.signIn(b, password));
+    await changePassword(bob, password, `${password}-new`);
+    const oldPassword = await kindOf(() => signInWithoutPhone(tenant, b, password));
     expect(oldPassword === "signInRefused", `the old password after a change was refused as ${oldPassword}`);
-    await bob.send(alice.address, "conformance: after a password change");
+    await bob.send(toAlice, "conformance: after a password change");
     expectText(await nextMessage(alice, `${a} after the password change`), "conformance: after a password change", `${a} after the password change`);
     log(`a password change with a wrong current one was refused as ${wrongCurrent}, to a weak one as ${weakNew}, and after the change the old one was refused as ${oldPassword}`);
 
@@ -146,6 +151,9 @@ export async function conversation(tenant, log = () => {}) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+/** Who is signed in on `client`, `tenant/name`: its address without the device. */
+const personOf = (client) => client.address.slice(0, client.address.lastIndexOf("/"));
 
 /**
  * The ids of the messages taken so far, as an app that stores by id keeps

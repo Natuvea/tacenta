@@ -86,8 +86,8 @@ cargo test --workspace
 
 # The open-provider feature is retained as a no-op.
 # Run its conformance suite and the client seam with it on:
-cargo clippy -p tacenta-core@0.1.0 --features open-provider --all-targets -- -D warnings
-cargo test  -p tacenta-core@0.1.0 --features open-provider crypto::
+cargo clippy --manifest-path crates/tacenta-core/Cargo.toml --features open-provider --all-targets -- -D warnings
+cargo test  --manifest-path crates/tacenta-core/Cargo.toml --features open-provider crypto::
 cargo test  -p tacenta-client --features open-provider --test provider_seam
 
 # The Postgres store is behind a feature; compile-check it (its integration
@@ -106,6 +106,8 @@ for s in tooling/tests/run-*-cases.sh; do echo "== $s =="; bash "$s"; done
 # checkout of tacenta-core at the pinned revision:
 OPEN_TACENTA_DIR=/path/to/tacenta-core bash tooling/check-docs-match.sh
 ```
+
+`tooling/check-crates-private.sh` fails if `cargo publish` would take any crate.
 
 Each gate below has a runner in `tooling/tests/` that feeds it the inputs it
 must refuse (a copy of the real files with one change each) and fails if one is

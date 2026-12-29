@@ -53,7 +53,8 @@ key, and messages are end to end encrypted.
   landed (on PostgreSQL a session is written only while the password it was
   checked against is still the stored one).
 - **A device they already bound stays bound.** Changing the password does
-  not remove it. Removing a device is later work.
+  not remove it. Removing a device is the multi-device work (decision 0162),
+  in which an account with a phone signs its computer out with the change.
 - **Guessing gains nothing.** The check shares sign-in's throttle and gives
   sign-in's coarse answer, so it is not a second way to guess, and it does
   not tell a caller whether an account exists any more than sign-in does.
@@ -62,6 +63,10 @@ key, and messages are end to end encrypted.
   which this does not touch.
 - **A forgotten password cannot be reset.** Users have no email, and a reset
   needs a way to prove it is the same person. That is its own decision.
+  Decision 0162 (increment 15) makes it for an account
+  with a phone: the phone's account key and the 13 secret words together
+  set it, and the change described here is then the phone's alone, with
+  its account key as well as the current password.
 
 ## When the answer is lost
 

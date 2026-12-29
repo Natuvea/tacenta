@@ -52,6 +52,24 @@ fn server_outcomes_land_in_the_kind_an_app_expects() {
             Error::Directory(DirResponse::PossessionFailed),
             ErrorKind::Internal,
         ),
+        // This device, after its account moved.
+        (
+            Error::Directory(DirResponse::Unregistered),
+            ErrorKind::SignInRefused,
+        ),
+        (
+            Error::Directory(DirResponse::ListRefused(6)),
+            ErrorKind::SignInRefused,
+        ),
+        // An account that has a phone.
+        (
+            Error::Directory(DirResponse::ListRefused(1)),
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            Error::Directory(DirResponse::ListRefused(4)),
+            ErrorKind::Internal,
+        ),
         (
             Error::Provision(ProvisionOutcome::Rejected),
             ErrorKind::IdentityMismatch,
@@ -73,6 +91,12 @@ fn server_outcomes_land_in_the_kind_an_app_expects() {
             Error::StoreUnavailable("locked".into()),
             ErrorKind::StoreUnavailable,
         ),
+        (Error::NotChecked("acme/bob".into()), ErrorKind::NotChecked),
+        (
+            Error::DeviceNotSecureEnough("no-strong-biometrics".into()),
+            ErrorKind::DeviceNotSecureEnough,
+        ),
+        (Error::DeviceLockChanged, ErrorKind::DeviceLockChanged),
         (
             Error::StateMismatch {
                 state: DeviceAddr::new("acme/bob", 1),
@@ -144,4 +168,59 @@ fn the_account_config_prints_no_secret() {
     assert!(!shown.contains("tct_secret"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
     assert!(shown.contains("alice"));
+}
+
+/// People print an error's message, so a refusal says what is wrong, not
+/// only what the server's answer is called; and it names people, not their
+/// devices.
+#[test]
+fn a_refusal_says_in_words_what_is_wrong() {
+    use tacenta_accounts::{AccountResponse, SignupReason};
+    let (bob, carol) = (
+        DeviceAddr::new("acme/bob", 1),
+        DeviceAddr::new("acme/carol", 1),
+    );
+    for (error, says) in [
+        (
+            Error::Account(AccountResponse::UnknownTenant),
+            "this API key is wrong",
+        ),
+        (
+            Error::Account(AccountResponse::SignupRefused {
+                reason: SignupReason::InvalidUsername,
+            }),
+            "a username is 3 to 32 letters",
+        ),
+        (
+            Error::Provision(ProvisionOutcome::BadSession),
+            "sign-in was refused",
+        ),
+        (
+            Error::Directory(DirResponse::ListRefused(1)),
+            "this account already has a phone",
+        ),
+        (
+            Error::Directory(DirResponse::ListRefused(6)),
+            "this device is not one of the account's any more",
+        ),
+        (Error::UnexpectedIdentity(bob.clone()), "the server's key"),
+        (
+            Error::StateMismatch {
+                state: bob.clone(),
+                client: carol,
+            },
+            "the saved state belongs to acme/bob, not acme/carol",
+        ),
+        (
+            Error::StateMismatch {
+                state: bob.clone(),
+                client: DeviceAddr::new("acme/bob", 2),
+            },
+            "the saved state belongs to another device of acme/bob",
+        ),
+    ] {
+        let text = error.to_string();
+        assert!(text.starts_with(says), "{text}");
+        assert!(!text.contains("/1"), "{text}");
+    }
 }

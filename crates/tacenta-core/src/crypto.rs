@@ -61,7 +61,8 @@ pub mod durable_open;
 pub mod open;
 pub mod provider;
 pub use provider::{
-    Address, CryptoProvider, Failure, GENERATION_RECORD_LABEL, RESERVED_PREFIX, generation_record,
+    Address, CryptoProvider, Failure, GENERATION_RECORD_LABEL, IDENTITY_EC_LEN, IdentityEc,
+    PASSWORD_STATEMENT_LABEL, RESERVED_PREFIX, generation_record, password_statement,
 };
 
 /// The behavioural bar a provider must clear, generic over the provider.

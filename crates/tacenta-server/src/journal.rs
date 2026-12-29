@@ -14,7 +14,8 @@
 //! records: `u32 len | u64 seq | u8 kind | payload | u32 crc32`, where `len`
 //! counts `seq..payload` and the CRC covers the same bytes. Kind 1 is a relay
 //! request (`lp user | u32 device | request frame`); kind 2 is a directory
-//! [`Change`].
+//! [`Change`]; kind 3 is a sealed item stored for a device with a records
+//! key (`lp user | u32 device | item`, the recipient's address; M1).
 //!
 //! **A bad record.** One that runs past the end of the last segment, or fails
 //! its CRC with nothing after it, is a write the crash cut short: its reply
@@ -34,6 +35,10 @@ use tokio::sync::watch;
 
 const KIND_RELAY: u8 = 1;
 const KIND_DIRECTORY: u8 = 2;
+/// A sealed item stored for a device with a records key: `lp user |
+/// u32 device | item`, where the address is the **recipient's**. The sender
+/// is not in it.
+const KIND_SEALED: u8 = 3;
 
 /// A replayed record.
 pub(crate) enum Record {
@@ -42,6 +47,11 @@ pub(crate) enum Record {
         request: Vec<u8>,
     },
     Directory(Change),
+    /// A sealed item stored for `to`.
+    Sealed {
+        to: DeviceAddr,
+        item: Vec<u8>,
+    },
 }
 
 struct Inner {
@@ -171,6 +181,13 @@ pub(crate) fn replay(dir: &Path, from: u64) -> std::io::Result<(Vec<(u64, Record
             let record = match body[8] {
                 KIND_RELAY => decode_relay(payload),
                 KIND_DIRECTORY => Change::decode(payload).map(Record::Directory),
+                KIND_SEALED => decode_relay(payload).map(|r| match r {
+                    Record::Relay { device, request } => Record::Sealed {
+                        to: device,
+                        item: request,
+                    },
+                    other => other,
+                }),
                 _ => None,
             }
             .ok_or_else(|| corrupt(format!("an unreadable record {seq} in {}", path.display())))?;
@@ -354,12 +371,16 @@ impl FileJournal {
             return Err(std::io::Error::other("the journal has failed"));
         }
         let cut = inner.next_seq;
-        let (file, path) = open_segment(&self.dir, cut)?;
-        let old: Vec<PathBuf> = segments(&self.dir)?
-            .into_iter()
-            .map(|(_, p)| p)
-            .filter(|p| *p != path)
-            .collect();
+        let mut old: Vec<PathBuf> = segments(&self.dir)?.into_iter().map(|(_, p)| p).collect();
+        let (file, path) = open_segment(&self.dir, cut).inspect_err(|_| {
+            // The server may go on with the segment it has, and that one must
+            // then stay the last: a record cut short is dropped only there.
+            let new = self.dir.join(segment_name(cut));
+            if new != inner.path {
+                let _ = std::fs::remove_file(new);
+            }
+        })?;
+        old.retain(|p| *p != path);
         inner.file = file;
         inner.path = path;
         Ok((cut, old))
@@ -374,6 +395,15 @@ impl Journal for FileJournal {
         payload.extend_from_slice(&device.device.to_be_bytes());
         payload.extend_from_slice(request);
         self.append(KIND_RELAY, &payload)
+    }
+
+    fn record_sealed(&self, to: &DeviceAddr, item: &[u8]) -> u64 {
+        let mut payload = Vec::with_capacity(8 + to.user.len() + item.len());
+        payload.extend_from_slice(&(to.user.len() as u32).to_be_bytes());
+        payload.extend_from_slice(to.user.as_bytes());
+        payload.extend_from_slice(&to.device.to_be_bytes());
+        payload.extend_from_slice(item);
+        self.append(KIND_SEALED, &payload)
     }
 
     fn recorded(&self) -> Option<u64> {
@@ -466,6 +496,55 @@ mod tests {
         let path = dir.join(segment_name(first));
         std::fs::write(&path, &bytes).unwrap();
         path
+    }
+
+    /// A cut that runs out of files leaves no new segment behind, and the
+    /// journal goes on with the one it has. In a process of its own: the
+    /// tests beside it need files too.
+    #[cfg(unix)]
+    #[test]
+    fn a_cut_out_of_files_leaves_no_segment() {
+        const ALONE: &str = "TACENTA_TEST_CUT_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let ran = std::process::Command::new("sh")
+                .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("journal::tests::a_cut_out_of_files_leaves_no_segment")
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&ran.stdout);
+            let err = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "{out}{err}");
+            assert!(out.contains("1 passed"), "the test ran: {out}");
+            return;
+        }
+        let dir = temp();
+        let journal = FileJournal::start(&dir, 1).unwrap();
+        let to = DeviceAddr::new("u", 1);
+        journal.record_sealed(&to, b"one");
+        let mut held = Vec::new();
+        let full = loop {
+            match File::open("/dev/null") {
+                Ok(file) => held.push(file),
+                Err(e) => break e,
+            }
+        };
+        assert!(crate::out_of_files(&full), "{full}");
+        // Room for the new segment, and none to sync its directory.
+        held.pop();
+        let refused = journal.cut().unwrap_err();
+        assert!(crate::out_of_files(&refused), "{refused}");
+        drop(held);
+        let left: Vec<u64> = segments(&dir).unwrap().into_iter().map(|s| s.0).collect();
+        assert_eq!(left, [1], "no new segment");
+        journal.record_sealed(&to, b"two");
+        let (cut, old) = journal.cut().unwrap();
+        assert_eq!((cut, old.len()), (3, 1));
+        let (records, dropped) = replay(&dir, 1).unwrap();
+        assert_eq!((records.len(), dropped), (2, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
