@@ -21,7 +21,7 @@
 // phone adds again.
 //
 // It is examples/chat.mjs in the SDK, and chat.mjs in a project made by
-// `tacenta init typescript`. Build the SDK first (see the README).
+// `tacenta init typescript`. See the README.
 
 import { spawnSync } from "node:child_process";
 import { mkdir, open, readFile, rename } from "node:fs/promises";

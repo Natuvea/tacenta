@@ -1,7 +1,7 @@
 // A development server for the reference apps: tacenta-server and its
 // gateway on this machine, with one tenant whose API key the apps read.
 //
-// You need Rust, Node, wasm-pack and wasm-bindgen (sdk/typescript/README.md
+// You need Rust, Node, wasm-pack and wasm-bindgen (sdk/typescript/BUILDING.md
 // says which versions). From the top of the repository:
 //
 //   cargo build -p tacenta-server -p tacenta-gateway

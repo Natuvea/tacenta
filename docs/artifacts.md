@@ -99,7 +99,7 @@ inspects the result. The project's CI runs all four.
 
 | Script | What it does | What it does not show |
 |---|---|---|
-| `npm.sh` | installs the tarball, type-checks the README's first chat, runs a program | a sign-in |
+| `npm.sh` | installs the tarball, type-checks the README's example, runs a program | a sign-in |
 | `android.sh` | builds a release app shrunk by R8, checks that every native call kept its name | the app running on a phone |
 | `swift.sh` | installs by address and version, checks the checksum, runs a program | the download itself, or an iPhone |
 | `rust.sh` | builds and starts `examples/chat.rs` from a git address | a sign-in |
@@ -116,4 +116,4 @@ uploaded.
 
 Uploaded so far: `@tacenta/sdk` 2.0.0 on npm and
 `com.tacenta:tacenta-android` 2.0.0 on Maven Central (29 December 2026). The
-Swift package is not.
+Swift package 2.0.0 is at `Natuvea/tacenta-swift`, the same day.

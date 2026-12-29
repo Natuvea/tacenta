@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Use the npm package the way a developer outside this repository does:
-# install the tarball in an empty folder, type-check the README's first chat
+# install the tarball in an empty folder, type-check the README's example
 # against it, and run a small program that reaches the WebAssembly module.
 #
 #   tooling/outside/npm.sh <tacenta-sdk-x.y.z.tgz>
@@ -31,10 +31,12 @@ cd "$work"
 npm init -y >/dev/null
 npm install --silent --no-audit --no-fund "$tgz" typescript@5 @types/node@22
 
-# The README's first chat, as a developer copies it.
-awk '/^```ts$/ && !done { on=1; next } /^```$/ && on { on=0; done=1 } on' \
-  "$root/sdk/typescript/README.md" > chat.mts
-grep -q signInComputer chat.mts || { echo "outside npm: the README's first chat was not found" >&2; exit 1; }
+# The README's example, as a developer copies it. The key and the password are
+# the two things it leaves to them.
+{ echo 'declare const apiKey: string, password: string;'
+  awk '/^```ts$/ && !done { on=1; next } /^```$/ && on { on=0; done=1 } on' "$root/sdk/typescript/README.md"
+} > chat.mts
+grep -q signInComputer chat.mts || { echo "outside npm: the README's example was not found" >&2; exit 1; }
 
 cat > program.mts <<'TS'
 import { createServer } from "node:http";
@@ -63,7 +65,7 @@ TS
 # No skipLibCheck: the package's own types are checked too.
 npx --no-install tsc --noEmit --strict --target es2022 \
   --module nodenext --types node chat.mts program.mts
-echo "outside npm: the README's chat and the program type-check"
+echo "outside npm: the README's example and the program type-check"
 npx --no-install tsc --strict --target es2022 \
   --module nodenext --types node program.mts
 node program.mjs

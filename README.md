@@ -41,10 +41,11 @@ the account there: [apps/README.md](apps/README.md) has the steps.
 
 Every head is tested against one surface manifest, so the heads stay at parity;
 [sdk/SURFACE.md](sdk/SURFACE.md) is the rendered grid. TypeScript is on
-npm (`@tacenta/sdk`) and Kotlin is on Maven Central
-(`com.tacenta:tacenta-android`). Swift and Rust build from this source: their
-linked READMEs above have the steps, or run the Rust end-to-end demo
-(**Running the demo** below).
+npm (`@tacenta/sdk`), Kotlin is on Maven Central
+(`com.tacenta:tacenta-android`), and Swift is a package at
+[Natuvea/tacenta-swift](https://github.com/Natuvea/tacenta-swift). Rust is used
+from this repository. To see it run, start the Rust end-to-end demo (**Running
+the demo** below).
 
 ## Assurance
 
