@@ -277,8 +277,15 @@ func signIn() async {
 }
 ```
 
-## The package on the web
+## Install the package
 
-The package is not on the web yet: today an app names this folder as a local
-package, after `build-xcframework.sh`. `make-package.sh` writes the one an app
-will install by address (`docs/artifacts.md`).
+In Xcode, choose File, then Add Package Dependencies, and paste
+`https://github.com/Natuvea/tacenta-swift`. Or in a `Package.swift`:
+
+```swift
+.package(url: "https://github.com/Natuvea/tacenta-swift", from: "2.0.0")
+```
+
+It has iPhone, and Apple silicon Mac and simulator: no Intel. `make-package.sh`
+writes it (`docs/artifacts.md`). To use one you built, name this folder as a
+local package, after `build-xcframework.sh`.

@@ -2,6 +2,18 @@
   "name": "@tacenta/sdk",
   "version": "2.0.0",
   "description": "End-to-end encrypted messaging for your app: the Tacenta client for Node.",
+  "keywords": [
+    "encryption",
+    "end-to-end-encryption",
+    "e2ee",
+    "messaging",
+    "chat",
+    "secure-messaging",
+    "post-quantum",
+    "double-ratchet",
+    "sdk",
+    "typescript"
+  ],
   "license": "Apache-2.0",
   "homepage": "https://tacenta.com/sdk/typescript/",
   "repository": {

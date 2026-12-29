@@ -19,7 +19,7 @@ x86_64, x86), generates the Kotlin bindings, and assembles
 
 ## State
 
-Built and checked. `build-aar.sh` produces a `dist/tacenta.aar` of about 7.8 MB
+Built and checked. `build-aar.sh` produces a `dist/tacenta.aar` of about 10 MB
 containing the compiled Kotlin (`classes.jar`) and `libtacenta_ffi.so` for all
 four ABIs. The `android-package` job in the project's private CI builds it on
 every push and asserts each

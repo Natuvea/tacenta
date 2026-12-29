@@ -113,7 +113,7 @@ apps/ios/test.sh
 ## A server on your own computer
 
 You also need Node, `wasm-pack` and `wasm-bindgen`
-([which versions](../sdk/typescript/README.md)). Build it, once:
+([which versions](../sdk/typescript/BUILDING.md)). Build it, once:
 
 ```bash
 cargo build -p tacenta-server -p tacenta-gateway

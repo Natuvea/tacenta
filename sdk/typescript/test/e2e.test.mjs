@@ -388,6 +388,27 @@ test("send takes a person, by name or as an item names them; a device's address 
   assert.equal(got.message.content.text, "an answer");
 }, { timeout: 120_000 });
 
+test("the README's example shows a hello and answers it", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  const loop = readme.match(/```ts\n[\s\S]*?^(for await [\s\S]*?^})\n```/m)?.[1];
+  assert.ok(loop, "the README's loop was not found");
+  const { tenant, pw, alice, bob } = await pair("readme");
+  const a = await h.signInWithoutPhone(tenant, alice, pw);
+  const b = await h.signInWithoutPhone(tenant, bob, pw);
+  const shown = [];
+  const AsyncFunction = (async () => {}).constructor;
+  const running = new AsyncFunction("alice", "console", loop)(a, { log: (line) => shown.push(line) });
+  await b.send(alice, "hello");
+  let got;
+  do got = await next(b); while (got.kind !== "message");
+  assert.equal(got.message.content.text, "hi there");
+  assert.deepEqual(shown, ["readme/readme-bob wrote: hello"]);
+  await a.shutdown();
+  await running;
+  await b.shutdown();
+}, { timeout: 120_000 });
+
 test("keeping state takes both a sink and a store", async () => {
   const { tenant, pw, alice } = await pair("half");
   await assert.rejects(h.signInWithoutPhone(tenant, alice, pw, { sink: memorySink() }), (e) => e.kind === "invalidArgument");
