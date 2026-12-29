@@ -32,11 +32,27 @@ tacenta-accounts = { workspace = true }
 tacenta-discovery = { workspace = true }
 tacenta-transport = { workspace = true }
 rand = "0.9"
+# The records seal: the stored item is the wire envelope with its
+# sender; the resend-tag key is zeroized on drop.
+tacenta-wire = { workspace = true }
+zeroize = "1"
+tacenta-devicelist = { path = "../tacenta-devicelist" }
+# Content-free wake push (decision 0162, increment 16): HTTP/2 to Apple's
+# and Google's push services (Apple takes nothing else), their JWTs signed
+# with ring (ES256 for Apple, RS256 for Google's OAuth), and the JSON of
+# Google's answers and service-account file.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+ring = "0.17"
+base64 = "0.22"
+serde_json = "1"
 # "signal" for graceful shutdown (Ctrl-C → persist → exit); "time" for the
 # periodic snapshot interval.
 tokio = { version = "1", features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "macros", "signal", "time"] }
 
 [dev-dependencies]
 tacenta-wire = { workspace = true }
+tacenta-devicelist = { path = "../tacenta-devicelist", features = ["test-signer"] }
 futures-util = "0.3"
 rcgen = "0.13"
+# A local HTTP/2 push service for the push sinks' test (h2c).
+axum = { version = "0.8", features = ["http2"] }

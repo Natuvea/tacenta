@@ -17,10 +17,9 @@ lines = [
     "# The SDK surface",
     "",
     "Generated from `sdk/surface.json` by `tooling/surface-grid.py`; do not edit.",
-    "A cell is the symbol that head exposes for the call, or a dash where the head",
-    "does not have it yet, with the gap named beneath the table. Each head's test",
-    "suite checks itself against the manifest, so this grid cannot drift from the",
-    "code without a test failing (decision 0090).",
+    "One column per language. A cell is the name of the call there; a dash means",
+    "that language does not have it, and the line under the table says why. Each",
+    "language's tests check this list against its code.",
     "",
 ]
 for obj in manifest["objects"]:

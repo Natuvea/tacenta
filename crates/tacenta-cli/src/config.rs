@@ -36,12 +36,22 @@ impl Config {
 
 /// `~/.config/tacenta/config.toml`, honouring `XDG_CONFIG_HOME`.
 pub fn path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    base.join("tacenta").join("config.toml")
+    base().join("config.toml")
+}
+
+/// The CLI's own folder: `~/.config/tacenta`, honouring `XDG_CONFIG_HOME`,
+/// and on Windows (which sets no `HOME`) `%APPDATA%\tacenta`.
+pub fn base() -> PathBuf {
+    let set = |v: &str| {
+        std::env::var_os(v)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    };
+    set("XDG_CONFIG_HOME")
+        .or_else(|| set("HOME").map(|h| h.join(".config")))
+        .or_else(|| set("APPDATA"))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("tacenta")
 }
 
 /// Load the config, or a default if it is missing or unreadable. A malformed

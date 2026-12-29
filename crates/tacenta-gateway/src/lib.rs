@@ -21,6 +21,11 @@
 //!
 //! Bad credentials return `401 { "error": "invalid_credentials" }`.
 //!
+//! A gateway whose account store is not the server's answers all four with
+//! `503 { "error": "no_shared_accounts" }`
+//! ([`GatewayState::without_accounts`]): a key it made would be one the server
+//! has never heard of.
+//!
 //! Outside `v1`, and unauthenticated: `GET /.well-known/tacenta` is the
 //! service document (decision 0090), saying where this deployment's
 //! four services are and how to trust them. See [`ServiceDocument`].
@@ -51,6 +56,7 @@
 //! bucket; deploy it behind a TLS-terminating proxy that sets that header.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -79,7 +85,16 @@ pub struct GatewayState {
     directory_limiter: Arc<Mutex<IpRateLimiter>>,
     service: Arc<ServiceDocument>,
     upstream: Arc<Upstream>,
+    /// Whether `store` is the one the server uses; see
+    /// [`without_accounts`](GatewayState::without_accounts).
+    shares_accounts: bool,
+    /// How long a carriage client may take nothing of what is sent to it.
+    stall: Duration,
 }
+
+/// A carriage client that takes nothing for this long is let go, as the
+/// services do with a client of their own (`ServeLimits::idle`).
+const CLIENT_STALL: Duration = Duration::from_secs(300);
 
 /// Directory upgrades allowed per client IP per hour over the carriage: a
 /// client opens one per sign-in and one per reconnect, so this bounds an
@@ -188,7 +203,16 @@ impl GatewayState {
             ))),
             service: Arc::new(service),
             upstream: Arc::new(upstream),
+            shares_accounts: true,
+            stall: CLIENT_STALL,
         })
+    }
+
+    /// Refuse to create tenants and to manage their keys: for a gateway whose
+    /// store the server does not share, where a tenant would exist only here.
+    pub fn without_accounts(mut self) -> GatewayState {
+        self.shares_accounts = false;
+        self
     }
 }
 
@@ -245,7 +269,7 @@ async fn ws_service(
     ws.on_upgrade(move |socket| async move {
         // A dropped peer ends the socket; there is no one to report to but
         // the client, who sees the close.
-        let _ = relay_bytes(socket, upstream).await;
+        let _ = relay_bytes(socket, upstream, state.stall).await;
     })
 }
 
@@ -312,10 +336,12 @@ async fn dial(addr: &str, trust: Option<&(String, ClientTls)>) -> std::io::Resul
 /// binary messages. When the client closes, the upstream's write side is
 /// shut so the service sees end of stream and answers what it still has;
 /// the socket closes when the upstream ends. When the upstream ends first,
-/// the socket is closed with a close frame the client can read.
+/// the socket is closed with a close frame the client can read. A client that
+/// takes nothing for `stall` is let go, so it cannot hold the connection.
 async fn relay_bytes<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocket,
     upstream: S,
+    stall: Duration,
 ) -> std::io::Result<()> {
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -340,15 +366,24 @@ async fn relay_bytes<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Ok(0) => break Ok(()),
             Ok(_) => {
                 let chunk = buf.split().freeze();
-                if let Err(e) = ws_tx.send(Message::Binary(chunk)).await {
-                    break Err(std::io::Error::other(e));
+                match tokio::time::timeout(stall, ws_tx.send(Message::Binary(chunk))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break Err(std::io::Error::other(e)),
+                    // It would not take a close frame either: no second wait.
+                    Err(late) => {
+                        to_upstream.abort();
+                        return Err(late.into());
+                    }
                 }
             }
             Err(e) => break Err(e),
         }
     };
-    let _ = ws_tx.close().await;
     to_upstream.abort();
+    // The upstream has ended or is being left: nothing more is read from it
+    // while the client is told.
+    drop(up_read);
+    let _ = tokio::time::timeout(stall, ws_tx.close()).await;
     outcome
 }
 
@@ -412,8 +447,25 @@ pub fn app(state: GatewayState, origins: &[String]) -> Router {
         .route("/v1/tenants/keys/create", post(create_key))
         .route("/v1/tenants/keys/list", post(list_keys))
         .route("/v1/tenants/keys/revoke", post(revoke_key))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            tenants_need_shared_accounts,
+        ))
         .layer(cors)
         .with_state(state)
+}
+
+/// Every request about tenants is refused by a gateway whose accounts the
+/// server does not share ([`GatewayState::without_accounts`]).
+async fn tenants_need_shared_accounts(
+    State(state): State<GatewayState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.shares_accounts && request.uri().path().starts_with("/v1/tenants") {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no_shared_accounts");
+    }
+    next.run(request).await
 }
 
 /// Record a request against the per-IP throttle; `true` means over the ceiling
@@ -785,6 +837,148 @@ mod tests {
         assert_eq!(up.address("directory"), Some("[::1]:4720"));
     }
 
+    /// A service that answers without end; resolves once its connection ends.
+    async fn endless_service() -> (u16, tokio::task::JoinHandle<()>) {
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        let released = tokio::spawn(async move {
+            let (mut stream, _) = service.accept().await.unwrap();
+            while stream.write_all(&[7; 16 * 1024]).await.is_ok() {}
+        });
+        (port, released)
+    }
+
+    /// Serve `app`, and upgrade at `path` as a client that then reads nothing.
+    /// Its receive buffer has a fixed size: one the system lets grow would go
+    /// on taking a little.
+    async fn deaf_client(app: Router, path: &str) -> TcpStream {
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = gateway.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(gateway, app).await });
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let mut deaf = socket.connect(addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        deaf.write_all(request.as_bytes()).await.unwrap();
+        let mut status = [0; 12];
+        deaf.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 101");
+        deaf
+    }
+
+    /// A client that upgrades and then reads nothing is let go, so the
+    /// service behind the carriage gets its connection back.
+    #[tokio::test]
+    async fn a_carriage_client_that_reads_nothing_is_let_go() {
+        let (port, released) = endless_service().await;
+        let doc = ServiceDocument::on("127.0.0.1", "127.0.0.1", [port; 4], Tls::None)
+            .with_ws("ws://127.0.0.1/v1/ws");
+        let store = AccountStore::memory(tacenta_accounts::Accounts::new());
+        let mut st = GatewayState::with_service(Arc::new(store), doc).unwrap();
+        st.stall = Duration::from_millis(500);
+        let _deaf = deaf_client(app(st, &[]), "/v1/ws/accounts").await;
+        tokio::time::timeout(Duration::from_secs(30), released)
+            .await
+            .expect("the gateway kept the service's connection for a client that reads nothing")
+            .unwrap();
+    }
+
+    /// Its own connection goes at the same time: no second wait, for a close
+    /// frame it would not take either.
+    #[tokio::test]
+    async fn a_client_that_reads_nothing_is_not_waited_for_twice() {
+        let stall = Duration::from_secs(4);
+        let (port, released) = endless_service().await;
+        let (done, over) = tokio::sync::oneshot::channel();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let carriage = get(move |ws: WebSocketUpgrade| async move {
+            let upstream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            ws.on_upgrade(move |socket| async move {
+                let outcome = relay_bytes(socket, upstream, stall).await;
+                let done = done.lock().unwrap().take().unwrap();
+                done.send(outcome).unwrap();
+            })
+        });
+        let _deaf = deaf_client(Router::new().route("/ws", carriage), "/ws").await;
+        released.await.unwrap();
+        // Both end together. A second wait shows as a second or more: the
+        // system may take the close frame before the whole bound is over.
+        let outcome = tokio::time::timeout(Duration::from_millis(500), over)
+            .await
+            .expect("the gateway waited again for a client that reads nothing")
+            .unwrap();
+        assert_eq!(
+            outcome.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "the client was let go for another reason"
+        );
+    }
+
+    /// A service whose connection timed out, as when its host is gone.
+    struct TimedOutService;
+    impl AsyncRead for TimedOutService {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+        }
+    }
+    impl AsyncWrite for TimedOutService {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The service's timeout is not the client's: a client that reads is still
+    /// told, with a close frame.
+    #[tokio::test]
+    async fn a_client_is_told_when_the_service_times_out() {
+        let carriage = get(|ws: WebSocketUpgrade| async {
+            ws.on_upgrade(|socket| async {
+                let _ = relay_bytes(socket, TimedOutService, Duration::from_secs(4)).await;
+            })
+        });
+        let mut client = deaf_client(Router::new().route("/ws", carriage), "/ws").await;
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut byte = [0; 1];
+            // The answer's headers, then the first byte of a frame.
+            while !rest.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut byte).await.unwrap();
+                rest.push(byte[0]);
+            }
+            client
+                .read_exact(&mut byte)
+                .await
+                .expect("the connection ended with no close frame");
+            assert_eq!(byte[0], 0x88, "not a close frame");
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn the_default_state_publishes_a_plaintext_loopback_server() {
         let st = state();
@@ -957,6 +1151,40 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
         assert_eq!(json["error"], "invalid_credentials");
+    }
+}
+
+/// No tenant route sets a user's password (decision 0162, increment 15): a
+/// user's password is set only by the user, through the account service
+/// (the current one) or the phone (its keys). Axum cannot list a router's
+/// routes, so this is a tripwire on the source, not a proof: it fails when
+/// a route is added or changed, so the new route is read against that rule
+/// before this list is updated. It does not see a route added by other
+/// means than `.route(` in `router`.
+#[cfg(test)]
+mod route_tests {
+    #[test]
+    fn the_routes_are_the_six_reviewed_ones() {
+        let source = include_str!("lib.rs");
+        let start = source.find("    Router::new()\n").expect("the router");
+        let end = start + source[start..].find(".with_state(state)").expect("its end");
+        let routes: Vec<&str> = source[start..end]
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix(".route("))
+            .map(|l| l.split(',').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            routes,
+            [
+                "tacenta_discovery::WELL_KNOWN_PATH",
+                "\"/v1/ws/{service}\"",
+                "\"/v1/tenants\"",
+                "\"/v1/tenants/keys/create\"",
+                "\"/v1/tenants/keys/list\"",
+                "\"/v1/tenants/keys/revoke\"",
+            ],
+            "a route changed: check it lets no tenant set a user's password"
+        );
     }
 }
 

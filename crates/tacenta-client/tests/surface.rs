@@ -62,6 +62,8 @@ fn the_rust_facade_and_the_manifest_agree_both_ways() {
         ("Tenant", methods_of(&facade, "impl Tenant {")),
         ("Client", methods_of(&facade, "impl Client {")),
         ("Messages", methods_of(&facade, "impl Messages {")),
+        ("ContactChecks", methods_of(&facade, "impl ContactChecks {")),
+        ("Devices", methods_of(&facade, "impl Devices {")),
     ];
     assert!(
         pools.iter().all(|(_, p)| !p.is_empty()),
@@ -151,6 +153,25 @@ fn variants_of(source: &str, name: &str) -> BTreeSet<String> {
     names
 }
 
+/// The apps look for these words in an `invalidArgument`'s message, so that
+/// they can tell the person where to go first: all say the same.
+#[test]
+fn the_apps_know_the_words_for_back_up_first() {
+    let rust = read("src/backup.rs");
+    let words = rust
+        .split_once("const BACK_UP_FIRST: &str = \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("the words")
+        .0;
+    for app in [
+        "../../apps/ios/TacentaChat/AppModel.swift",
+        "../../apps/android/app/src/main/kotlin/com/natuvea/tacenta/chat/AppModel.kt",
+        "../../crates/tacenta-wasm/src/lib.rs",
+    ] {
+        assert!(read(app).contains(&format!("\"{words}\"")), "{app}");
+    }
+}
+
 #[test]
 fn the_error_kinds_and_the_manifest_agree_both_ways() {
     let manifest: serde_json::Value =
@@ -198,6 +219,10 @@ fn the_kind_names_are_the_manifests_typescript_column() {
         ErrorKind::ServerFailure,
         ErrorKind::State,
         ErrorKind::StoreUnavailable,
+        ErrorKind::NotChecked,
+        ErrorKind::NeedsPhone,
+        ErrorKind::DeviceNotSecureEnough,
+        ErrorKind::DeviceLockChanged,
         ErrorKind::UnsupportedPlatform,
         ErrorKind::InvalidArgument,
         ErrorKind::Internal,

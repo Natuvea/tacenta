@@ -100,7 +100,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<Vec<u8>> {
     stream.write_all(request).await?;
     let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = vec![0u8; 4096];
     // Scan for the end of the head from where the last scan stopped, less the
     // three bytes a terminator could have started in.
     let mut scanned = 0;

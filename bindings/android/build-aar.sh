@@ -40,6 +40,7 @@ echo "==> Ensuring rustup targets"
 for t in "${targets[@]}"; do rustup target add "$t" >/dev/null; done
 
 echo "==> Building the shared library for each ABI"
+. tooling/plain-paths.sh
 rm -rf "$staging" "$out"
 for i in "${!targets[@]}"; do
   t="${targets[$i]}"
@@ -48,10 +49,12 @@ for i in "${!targets[@]}"; do
   # clang wrapper is what knows the sysroot and API level.
   upper=$(echo "$t" | tr 'a-z-' 'A-Z_')
   under=$(echo "$t" | tr '-' '_')
+  rm -f "target/$t/release/$lib" # never an old one, if this writes no new one
   env "CARGO_TARGET_${upper}_LINKER=$clang" \
       "CC_${under}=$clang" \
       "AR_${under}=$bin/llvm-ar" \
       cargo build --quiet --release -p "$crate" --target "$t"
+  refuse_home_paths "target/$t/release/$lib"
   mkdir -p "$staging/jniLibs/${abis[$i]}"
   cp "target/$t/release/$lib" "$staging/jniLibs/${abis[$i]}/$lib"
 done
@@ -72,17 +75,13 @@ cp -R "$staging/jniLibs" bindings/android/lib/src/main/jniLibs
 
 mkdir -p "$out"
 cp bindings/android/lib/build/outputs/aar/lib-release.aar "$out/tacenta.aar"
-# The licence and third-party notices travel INSIDE the artifact, not only beside
-# it: MPL-2.0 requires the notice and a source-availability offer to reach a
-# recipient of the executable form. Inject them into the .aar (a zip) before the
-# checksum, and also leave copies beside it for convenience.
+# The licence and third-party notices are inside the .aar already (Gradle puts
+# them there, lib/build.gradle.kts); these copies beside it are for convenience.
 root="$(git rev-parse --show-toplevel)"
-zip -qj "$out/tacenta.aar" \
-  "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES" "$root/tooling/notices/MPL-SOURCE-OFFER.txt"
 cp "$root/LICENSE" "$root/NOTICE" "$root/THIRD_PARTY_NOTICES" "$root/tooling/notices/MPL-SOURCE-OFFER.txt" "$out/"
 # The checksum a consumer verifies and, with the key in the environment, the
 # signature Maven Central requires (decision 0090). Computed
-# after the notices are embedded so the checksum covers the final artifact.
+# over the final artifact, notices included.
 (cd "$out" && shasum -a 256 tacenta.aar | tee SHA256SUMS)
 bash tooling/sign-artifacts.sh "$out/tacenta.aar"
 rm -rf "$staging"

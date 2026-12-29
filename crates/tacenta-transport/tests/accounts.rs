@@ -11,6 +11,7 @@ async fn start() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = account_server(Arc::new(AccountStore::memory(Accounts::new())));
+    server.open_tenant_signup();
     tokio::spawn(serve_accounts(listener, server));
     addr
 }

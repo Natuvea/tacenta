@@ -29,7 +29,7 @@ class Mismatch(message: String) : Exception(message)
 
 private fun suffix() = UUID.randomUUID().toString().replace("-", "").take(8)
 
-fun show(address: Address) = "${address.user}/${address.device}"
+private fun show(address: Address) = "${address.user}/${address.device}"
 
 private fun expect(ok: Boolean, message: () -> String) {
     if (!ok) throw Mismatch(message())
@@ -113,38 +113,40 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
         val statePath = File(dir, "alice.state")
         val keep = KeepState(fileStateSink(statePath.path), MemoryStore())
 
-        tenant.signUp(a, password)
-        tenant.signUp(b, password)
+        signUpWithoutPhone(tenant, a, password)
+        signUpWithoutPhone(tenant, b, password)
         log("signed up $a and $b")
 
-        var alice = tenant.signIn(a, password, keep)
-        val bob = tenant.signIn(b, password)
+        var alice = signInWithoutPhone(tenant, a, password, keep)
+        val bob = signInWithoutPhone(tenant, b, password)
         log("signed in as ${show(alice.address())} and ${show(bob.address())}")
 
-        val refused = kindOf { tenant.signIn(a, "$password-wrong") }
+        val refused = kindOf { signInWithoutPhone(tenant, a, "$password-wrong") }
         expect(refused == "signInRefused") { "a wrong password was refused as $refused" }
         log("a wrong password was refused as $refused")
-        val taken = kindOf { tenant.signUp(a, password) }
+        val taken = kindOf { signUpWithoutPhone(tenant, a, password) }
         expect(taken == "usernameTaken") { "a second sign-up was refused as $taken" }
         log("a second sign-up was refused as $taken")
 
-        val toBob = alice.find(b) ?: throw Mismatch("find($b) gave null, expected ${show(bob.address())}")
-        expect(toBob == bob.address()) { "find($b) gave ${show(toBob)}, expected ${show(bob.address())}" }
-        expect(alice.find("nobody-${suffix()}") == null) { "find of a stranger was not null" }
-        log("found $b at ${show(toBob)}")
+        // People, not devices: what `send` takes, and what an item names.
+        val toAlice = alice.address().user
+        val toBob = find(alice, b) ?: throw Mismatch("find($b) gave null, expected ${bob.address().user}")
+        expect(toBob == bob.address().user) { "find($b) gave $toBob, expected ${bob.address().user}" }
+        expect(find(alice, "nobody-${suffix()}") == null) { "find of a stranger was not null" }
+        log("found $b at $toBob")
 
-        val tenantName = toBob.user.substringBefore("/")
-        val nobody = kindOf { alice.send(Address("$tenantName/nobody-${suffix()}", 1u), Content.Text("to no one")) }
+        val tenantName = toBob.substringBefore("/")
+        val nobody = kindOf { alice.send("$tenantName/nobody-${suffix()}", Content.Text("to no one")) }
         expect(nobody == "notFound") { "a send to an unregistered address was refused as $nobody" }
         log("a send to an unregistered address was refused as $nobody")
 
         val firstId = alice.send(toBob, Content.Text("conformance: first contact"))
         val first = nextMessage(bob, "$b received")
         expectText(first, "conformance: first contact", "$b received")
-        expect(first.from == alice.address()) { "from was ${show(first.from)}" }
-        log("$b received the first message from ${show(first.from)}")
+        expect(first.from == toAlice) { "from was ${first.from}" }
+        log("$b received the first message from ${first.from}")
 
-        bob.send(alice.address(), Content.Text("conformance: reply"))
+        bob.send(toAlice, Content.Text("conformance: reply"))
         expectText(nextMessage(alice, "$a received"), "conformance: reply", "$a received")
         expectDelivered(alice, bob, firstId, "$a told of delivery")
         log("$a was told the first message was delivered ($firstId)")
@@ -154,11 +156,11 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
         // rule is refused before anything goes out (decision 0159).
         val place = Content.Location(51.5007292, -0.1246254, 12u, "conformance")
         val request = Content.PaymentRequest(1250uL, "EUR", "conformance", null)
-        val outOfRange = kindOf { bob.send(alice.address(), Content.Location(91.0, -0.1246254, 12u, "conformance")) }
+        val outOfRange = kindOf { bob.send(toAlice, Content.Location(91.0, -0.1246254, 12u, "conformance")) }
         expect(outOfRange == "invalidArgument") { "a location out of range was refused as $outOfRange" }
         log("a location out of range was refused as $outOfRange")
-        bob.send(alice.address(), place)
-        bob.send(alice.address(), request)
+        bob.send(toAlice, place)
+        bob.send(toAlice, request)
         for (want in listOf(place, request)) {
             val got = nextMessage(alice, "$a received").content
             expect(got == want) { "$a received $got, expected $want" }
@@ -173,15 +175,15 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
             alice.send(toBob, Content.Text("conformance: while receiving"))
             expectText(nextMessage(bob, "$b received while $a was receiving"), "conformance: while receiving",
                 "$b received while $a was receiving")
-            bob.send(alice.address(), Content.Text("conformance: to the waiting receive"))
+            bob.send(toAlice, Content.Text("conformance: to the waiting receive"))
             expectText(waiting.await(), "conformance: to the waiting receive", "the waiting receive of $a")
         }
         log("$a sent while its own receive was waiting, and that receive got the reply")
 
         // Kept state: a new sign-in resumes the same device and its sessions.
         alice.shutdown()
-        alice = tenant.signIn(a, password, keep)
-        bob.send(alice.address(), Content.Text("conformance: after resume"))
+        alice = signInWithoutPhone(tenant, a, password, keep)
+        bob.send(toAlice, Content.Text("conformance: after resume"))
         expectText(nextMessage(alice, "resumed $a received"), "conformance: after resume", "resumed $a received")
         log("$a resumed from ${statePath.length()} bytes of state and received again")
 
@@ -193,30 +195,30 @@ suspend fun conversation(tenant: Tenant, log: (String) -> Unit) {
         expectText(nextMessage(bob, "$b received from $a"), "conformance: kept", "$b received from $a")
         alice.shutdown()
         statePath.writeBytes(older)
-        alice = tenant.signIn(a, password, keep)
-        bob.send(alice.address(), Content.Text("conformance: to the older copy"))
+        alice = signInWithoutPhone(tenant, a, password, keep)
+        bob.send(toAlice, Content.Text("conformance: to the older copy"))
         val reset = next(alice, "$a after the older copy")
         expect(reset is Incoming.SessionsReset) { "$a after the older copy took $reset first" }
         log("an older copy reported its sessions reset before anything else")
         val notice = next(alice, "$a after the older copy")
-        expect(notice is Incoming.Unreadable && notice.from == bob.address()) { "$a after the older copy took $notice" }
-        log("an older copy was recovered from, and the message lost with it was reported as unreadable from ${show((notice as Incoming.Unreadable).from)}")
+        expect(notice is Incoming.Unreadable && notice.from == toBob) { "$a after the older copy took $notice" }
+        log("an older copy was recovered from, and the message lost with it was reported as unreadable from ${(notice as Incoming.Unreadable).from}")
         alice.send(toBob, Content.Text("conformance: after recovery"))
         expectText(nextMessage(bob, "$b after recovery"), "conformance: after recovery", "$b after recovery")
-        bob.send(alice.address(), Content.Text("conformance: healed"))
+        bob.send(toAlice, Content.Text("conformance: healed"))
         expectText(nextMessage(alice, "$a after recovery"), "conformance: healed", "$a after recovery")
         log("the conversation continued both ways after recovery")
 
         // A password change needs the current password, and the old one then
         // stops signing in; the client carries on (decision 0169).
-        val wrongCurrent = kindOf { bob.changePassword("$password-wrong", "$password-new") }
+        val wrongCurrent = kindOf { changePassword(bob, "$password-wrong", "$password-new") }
         expect(wrongCurrent == "signInRefused") { "a password change with a wrong current one was refused as $wrongCurrent" }
-        val weakNew = kindOf { bob.changePassword(password, "short") }
+        val weakNew = kindOf { changePassword(bob, password, "short") }
         expect(weakNew == "weakPassword") { "a password change to a weak one was refused as $weakNew" }
-        bob.changePassword(password, "$password-new")
-        val oldPassword = kindOf { tenant.signIn(b, password) }
+        changePassword(bob, password, "$password-new")
+        val oldPassword = kindOf { signInWithoutPhone(tenant, b, password) }
         expect(oldPassword == "signInRefused") { "the old password after a change was refused as $oldPassword" }
-        bob.send(alice.address(), Content.Text("conformance: after a password change"))
+        bob.send(toAlice, Content.Text("conformance: after a password change"))
         expectText(nextMessage(alice, "$a after the password change"), "conformance: after a password change", "$a after the password change")
         log("a password change with a wrong current one was refused as $wrongCurrent, to a weak one as $weakNew, and after the change the old one was refused as $oldPassword")
 

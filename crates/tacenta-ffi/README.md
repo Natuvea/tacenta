@@ -3,11 +3,8 @@
 Foreign-language bindings for the Tacenta client, via
 [UniFFI](https://mozilla.github.io/uniffi-rs/). Exposes the
 [`tacenta-client`](../tacenta-client) facade to Swift and Kotlin from one Rust
-surface: the eight calls of decision 0157 (`Tenant.connect`, `signUp`,
-`signIn`; `address`, `find`, `send`, `messages`, `shutdown` on the client)
-and `changePassword` (decision 0169),
-the `KeepState` that `signIn` takes, and the `SecureStore` and `StateSink`
-protocols an app may implement.
+surface. Every call, and what it is named in each language, is in
+[`sdk/SURFACE.md`](../../sdk/SURFACE.md).
 
 Every call is **async**: Swift sees `async` methods and Kotlin `suspend
 fun`s. Each call spawns its work on the crate's own two-worker runtime and
@@ -20,24 +17,30 @@ threads, from inside a call.
 
 ```swift
 let tenant = try await Tenant.connect(apiKey: apiKey)
-try await tenant.signUp(username: "alice", password: "…")
 let keep = KeepState(sink: fileStateSink(path: statePath),
                      store: KeychainSecureStore(service: "com.example.alice"))
-let client = try await tenant.signIn(username: "alice", password: "…", keep: keep)
+let key = try SecureEnclaveAccountSigner.create(tag: "com.example.account", prompt: "Sign in")
+let client = try await tenant.signUp(username: "alice", password: computerPassword,
+                                     keep: keep, accountKey: key)
 
-if let bob = try await client.find(username: "bob") {
-    _ = try await client.send(to: bob, content: .text(text: "hello"))
-}
+let check = try await client.contacts().check(username: "bob")
+showQrCode(check.code())
+try await check.scan(text: try await scanQrCode())
+try await check.confirm(met: .inPerson)
+_ = try await client.send(to: check.user(), content: .text(text: "hello"))
 for try await item in client.messages() {
     if case let .message(from, content, _) = item {
-        print("\(from.user): \(content)")
+        print("\(from): \(content)")
     }
 }
 ```
 
-The Kotlin surface mirrors this: `Tenant.connect(apiKey)`,
-`tenant.signIn("alice", password, keep)`, `client.find("bob")`,
-`client.messages().asFlow()`.
+Every account is a phone's (decision 0162); a computer signs in with
+`signInComputer` for the phone to add. The Kotlin surface mirrors this:
+`Tenant.connect(apiKey)`, `tenant.signUp("alice", password, keep, key)`,
+`client.contacts().check("bob")`, `client.messages().asFlow()`. The accounts without a phone that the
+tests use (`signUpWithoutPhone`, `signInWithoutPhone`, `find`,
+`changePassword` on the client) are built only with the `harness` feature.
 
 ## Generating the bindings
 
@@ -62,17 +65,16 @@ crate as a Swift Package. `build-xcframework.sh` builds the static library
 for macOS, iOS device, and the iOS simulator, generates the bindings once,
 and assembles `dist/TacentaFFI.xcframework`; `Package.swift` wraps that
 framework plus the generated Swift as the `Tacenta` library, and
-`examples/quickstart` is a runnable app that reaches **hosted Tacenta**
-through the `Tenant` handle (`connect` / `signUp` / `signIn`, decision
-record 0090: no host or port in the app). The
+`examples/quickstart` is a runnable program that signs a Mac in as a
+person's computer on **hosted Tacenta** (`Tenant.connect`, then
+`signInComputer`), for their phone to add. The
 `swift-package` job in the project's private CI builds the xcframework and
 compiles the package and
-example on every push, so the packaging cannot rot. The built xcframework
-is a large binary artifact (~140 MB) — it is git-ignored and, for a
-release, zipped and hosted like the CLI binaries, with `Package.swift`'s
-`binaryTarget` switched from `path:` to `url:` + `checksum:`.
+example on every push, so the packaging cannot rot. The built xcframework is
+git-ignored; `make-package.sh` there writes the package an app installs by
+address, for a zip hosted elsewhere (`docs/artifacts.md`).
 
 The Android `.aar` is the Kotlin-side equivalent: `bindings/android/build-aar.sh`
 builds it, and the `android-package` CI job checks it on every push (see
 `bindings/android/README.md`). Neither is on a package registry yet
-(`docs/publishing.md`).
+(`docs/artifacts.md`).

@@ -51,6 +51,7 @@ fn config(data_dir: &Path) -> Config {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     }
 }
 
@@ -107,9 +108,10 @@ fn run_server_under_open_umask(data_dir: &Path, probe: &Path) {
     assert_eq!(mode(probe), 0o666, "the umask was not relaxed to 000");
 }
 
-const SNAPSHOTS: [&str; 4] = [
+const SNAPSHOTS: [&str; 5] = [
     "accounts.snapshot",
     "directory.snapshot",
+    "push.snapshot",
     "relay.snapshot",
     "state.snapshot",
 ];

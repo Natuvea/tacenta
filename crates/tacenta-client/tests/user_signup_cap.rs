@@ -19,6 +19,7 @@ async fn a_signup_past_the_configured_cap_is_rate_limited() {
         accounts_port: 0,
         provisioning_port: 0,
         user_signups_per_tenant_hour: Some(2),
+        open_tenant_signup: true,
         ..Config::default()
     })
     .await

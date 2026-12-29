@@ -1,0 +1,47 @@
+# The Tacenta app for iPhone (decision 0162).
+# Generate the Xcode project with `xcodegen` in this folder; the project
+# itself is not kept in git.
+name: TacentaChat
+options:
+  bundleIdPrefix: com.natuvea.tacenta
+  deploymentTarget:
+    iOS: "16.0"
+packages:
+  Tacenta:
+    path: ../../bindings/swift
+targets:
+  TacentaChat:
+    type: application
+    platform: iOS
+    sources: [TacentaChat]
+    dependencies:
+      - package: Tacenta
+        product: Tacenta
+    # Push: the wake that says a message waits. xcodegen writes both files.
+    # A free Apple team has no push: take this entitlements block out for one.
+    entitlements:
+      path: TacentaChat/TacentaChat.entitlements
+      properties:
+        aps-environment: development
+    info:
+      path: TacentaChat/Info.plist
+      properties:
+        UIBackgroundModes: [remote-notification]
+        # From the environment when xcodegen runs. Without a key the app asks
+        # for the organisation's code; without a server it uses tacenta.com.
+        TacentaAPIKey: ${TACENTA_API_KEY}
+        TacentaServer: ${TACENTA_SERVER}
+    settings:
+      base:
+        # For a real iPhone, change this to a name of your own.
+        PRODUCT_BUNDLE_IDENTIFIER: com.natuvea.tacenta.chat
+        DEVELOPMENT_TEAM: ${TACENTA_TEAM}
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Your face unlocks your account key, which never leaves this phone."
+        INFOPLIST_KEY_NSCameraUsageDescription: "The camera reads codes, and takes a picture for behind a chat if you ask."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Tacenta
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"

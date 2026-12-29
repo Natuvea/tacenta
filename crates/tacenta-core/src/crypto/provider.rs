@@ -36,6 +36,19 @@ pub const RESERVED_PREFIX: &[u8] = b"Tacenta:";
 /// UTF-8 text contains, so no other label is a prefix of it or extends it.
 pub const GENERATION_RECORD_LABEL: &[u8] = b"Tacenta:directory:generation-record:v1\xff";
 
+/// The label of a password statement (decision 0162, 26 Dec), ended as
+/// [`GENERATION_RECORD_LABEL`] is.
+pub const PASSWORD_STATEMENT_LABEL: &[u8] = b"Tacenta:account:password:v1\xff";
+
+/// What the phone's identity key signs to set a new password when the same
+/// request signs the computer out: `PASSWORD_STATEMENT_LABEL || message`,
+/// where `message` names the account, the connection and the password
+/// (`tacenta_devicelist::password_message`). A server, or someone between,
+/// cannot obtain it by sending it as a challenge.
+pub fn password_statement(message: &[u8]) -> Vec<u8> {
+    [PASSWORD_STATEMENT_LABEL, message].concat()
+}
+
 /// The message a device signs to say that its state reached `generation`
 /// at the directory address `user`/`device` (decision 0163):
 /// `GENERATION_RECORD_LABEL || len(user) u32 || user || device u32 ||
@@ -55,6 +68,13 @@ pub fn generation_record(user: &str, device: u32, generation: u64) -> Vec<u8> {
     m.extend_from_slice(&generation.to_be_bytes());
     m
 }
+
+/// Bytes in a device identity in the device-list form (decision 0162):
+/// EncodeEC, `0x05` then the 32-byte curve key.
+pub const IDENTITY_EC_LEN: usize = 33;
+
+/// A device identity in the device-list form.
+pub type IdentityEc = [u8; IDENTITY_EC_LEN];
 
 /// Where a party is: who, and which of their devices.
 ///
@@ -149,6 +169,16 @@ pub trait CryptoProvider: Sized {
         self.sign_challenge(&generation_record(user, device, generation), csprng)
     }
 
+    /// Sign the [`password_statement`] over `message`. Defaults, and is
+    /// overridden, as [`sign_generation_record`](Self::sign_generation_record).
+    fn sign_password_statement<R: Rng + CryptoRng>(
+        &self,
+        message: &[u8],
+        csprng: &mut R,
+    ) -> Vec<u8> {
+        self.sign_challenge(&password_statement(message), csprng)
+    }
+
     /// Verify a challenge signature against a serialized identity key.
     ///
     /// **The server side of the seam, and it was missed the first time.**
@@ -204,6 +234,40 @@ pub trait CryptoProvider: Sized {
         &mut self,
         peer: &Address,
         bundle: &[u8],
+        csprng: &mut R,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// This party's identity in the device-list form (decision 0162), the
+    /// key a signed device list names for this device.
+    fn identity_ec(&self) -> IdentityEc;
+
+    /// The identity a published bundle names, in the device-list form, or
+    /// `None` if `bundle` is not one this provider reads.
+    fn bundle_identity_ec(bundle: &[u8]) -> Option<IdentityEc>;
+
+    /// The identity of the session held for `peer`, in the device-list form,
+    /// or `None` with no session held.
+    fn session_identity_ec(&self, peer: &Address) -> Option<IdentityEc>;
+
+    /// The identity `framed` from `peer` would be decrypted under, in the
+    /// device-list form: the sender identity an initial message carries, or
+    /// else the held session's (`None` for a message that is neither). A
+    /// caller that drops a message whose identity it does not list, before
+    /// [`decrypt`](Self::decrypt), leaves every key untouched.
+    fn sender_identity_ec(&self, peer: &Address, framed: &[u8]) -> Option<IdentityEc>;
+
+    /// Open a session toward `peer` from its bundle only if the bundle names
+    /// one of `current` (decision 0162: the keys a checked contact's device
+    /// list names). A key in `retired`, or any other, is refused, classified
+    /// [`Failure::UnexpectedIdentity`], and no session state changes. Unlike
+    /// [`establish_session`](Self::establish_session) this takes no key on
+    /// first use: the caller says which keys it expects.
+    fn establish_session_known<R: Rng + CryptoRng>(
+        &mut self,
+        peer: &Address,
+        bundle: &[u8],
+        current: &[IdentityEc],
+        retired: &[IdentityEc],
         csprng: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>>;
 

@@ -6,8 +6,10 @@
 //!   `https://tacenta.com`). Empty = no browser origin allowed (API still
 //!   answers non-browser clients).
 //! - `DATABASE_URL` — with the `postgres` feature, run on the shared durable
-//!   store; otherwise (or without the feature) an in-memory store is used, which
-//!   is process-local and for development only.
+//!   store, the one the server's `TACENTA_DATABASE_URL` names; otherwise (or
+//!   without the feature) the gateway shares no accounts with the server, and
+//!   refuses to create tenants or manage their keys (`503`,
+//!   `no_shared_accounts`). The rest works, for development.
 //! - `GATEWAY_SERVICE_HOST` — the host the service document names for the four
 //!   TCP services. Unset means a development gateway publishing loopback
 //!   without TLS. `GATEWAY_SERVICE_TLS` — `web-pki` (the default once a host
@@ -50,11 +52,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = service_document(|name| std::env::var(name).ok())?;
 
     let store = build_store().await?;
+    let shares_accounts = !matches!(store, AccountStore::Memory(_));
     let upstream_host = std::env::var("GATEWAY_UPSTREAM_HOST")
         .ok()
         .filter(|h| !h.trim().is_empty());
     let state =
         GatewayState::with_upstream(Arc::new(store), service.clone(), upstream_host.as_deref())?;
+    let state = if shares_accounts {
+        state
+    } else {
+        state.without_accounts()
+    };
     let router = app(state, &origins);
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -168,14 +176,16 @@ async fn build_store() -> Result<AccountStore, Box<dyn std::error::Error>> {
         eprintln!("tacenta-gateway: using the PostgreSQL account store");
         return Ok(AccountStore::postgres(pg));
     }
-    eprintln!("tacenta-gateway: DATABASE_URL unset — using the in-memory store (development only)");
+    eprintln!(
+        "tacenta-gateway: DATABASE_URL unset: tenants and API keys can't be managed here (development only)"
+    );
     Ok(AccountStore::memory(Accounts::new()))
 }
 
 #[cfg(not(feature = "postgres"))]
 async fn build_store() -> Result<AccountStore, Box<dyn std::error::Error>> {
     eprintln!(
-        "tacenta-gateway: built without the postgres feature — using the in-memory store (development only)"
+        "tacenta-gateway: built without the postgres feature: tenants and API keys can't be managed here (development only)"
     );
     Ok(AccountStore::memory(Accounts::new()))
 }

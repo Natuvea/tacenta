@@ -1,33 +1,86 @@
 # The SDK surface
 
 Generated from `sdk/surface.json` by `tooling/surface-grid.py`; do not edit.
-A cell is the symbol that head exposes for the call, or a dash where the head
-does not have it yet, with the gap named beneath the table. Each head's test
-suite checks itself against the manifest, so this grid cannot drift from the
-code without a test failing (decision 0090).
+One column per language. A cell is the name of the call there; a dash means
+that language does not have it, and the line under the table says why. Each
+language's tests check this list against its code.
 
 ## Tenant
 
-One tenant: connected with its API key (and the server's name, hosted Tacenta by default), it signs users up and in.
+One tenant: connected with its API key (and the server's name, hosted Tacenta by default). Every account is a phone's: the phone signs up, and a computer signs in for its phone to add.
 
 | Call | rust | typescript | swift | kotlin |
 |---|---|---|---|---|
 | connect | `Tenant::connect` | `Tenant.connect` | `Tenant.connect` | `Tenant.connect` |
-| signUp | `Tenant::sign_up` | `Tenant.signUp` | `Tenant.signUp` | `Tenant.signUp` |
-| signIn | `Tenant::sign_in` | `Tenant.signIn` | `Tenant.signIn` | `Tenant.signIn` |
+| signUp | `Tenant::sign_up` | - | `Tenant.signUp` | `Tenant.signUp` |
+| resumeSignUp | `Tenant::resume_sign_up` | - | `Tenant.resumeSignUp` | `Tenant.resumeSignUp` |
+| signIn | `Tenant::sign_in` | - | `Tenant.signIn` | `Tenant.signIn` |
+| signInComputer | `Tenant::sign_in_computer` | `Tenant.signInComputer` | `Tenant.signInComputer` | `Tenant.signInComputer` |
+| moveToThisPhone | `Tenant::move_to_this_phone` | - | `Tenant.moveToThisPhone` | `Tenant.moveToThisPhone` |
+| recoverOnThisPhone | `Tenant::recover_on_this_phone` | - | `Tenant.recoverOnThisPhone` | `Tenant.recoverOnThisPhone` |
+
+- **signUp**: Phone only.
+- **resumeSignUp**: Phone only.
+- **signIn**: Phone only.
+- **moveToThisPhone**: Phone only.
+- **recoverOnThisPhone**: Phone only.
 
 ## Client
 
-One signed-in user on one device.
+One signed-in user on one device, a phone or a computer.
 
 | Call | rust | typescript | swift | kotlin |
 |---|---|---|---|---|
 | address | `Client::address` | `Client.address` | `Client.address` | `Client.address` |
-| find | `Client::find` | `Client.find` | `Client.find` | `Client.find` |
 | send | `Client::send` | `Client.send` | `Client.send` | `Client.send` |
-| changePassword | `Client::change_password` | `Client.changePassword` | `Client.changePassword` | `Client.changePassword` |
 | messages | `Client::messages` | `Client.messages` | `Client.messages` | `Client.messages` |
+| pause | `Client::pause` | - | `Client.pause` | `Client.pause` |
+| resume | `Client::resume` | - | `Client.resume` | `Client.resume` |
 | shutdown | `Client::shutdown` | `Client.shutdown` | `Client.shutdown` | `Client.shutdown` |
+| alerts | `Client::alerts` | `Client.alerts` | `Client.alerts` | `Client.alerts` |
+| acknowledgeAlert | `Client::acknowledge_alert` | `Client.acknowledgeAlert` | `Client.acknowledgeAlert` | `Client.acknowledgeAlert` |
+| setPush | `Client::set_push` | - | `Client.setPush` | `Client.setPush` |
+
+- **pause**: Phone only: a computer app is not put to sleep.
+- **resume**: Phone only: a computer app is not put to sleep.
+- **setPush**: Phone only.
+
+## ContactChecks
+
+The people this user has checked (`client.contacts()`). A message goes only to someone checked; checking happens on the phone, by scanning each other's codes or by numbers read aloud on a video call.
+
+| Call | rust | typescript | swift | kotlin |
+|---|---|---|---|---|
+| check | `ContactChecks::check` | - | `ContactChecks.check` | `ContactChecks.check` |
+| checkByCall | `ContactChecks::check_by_call` | - | `ContactChecks.checkByCall` | `ContactChecks.checkByCall` |
+| list | `ContactChecks::list` | `Contacts.list` | `ContactChecks.list` | `ContactChecks.list` |
+
+- **check**: Phone only.
+- **checkByCall**: Phone only.
+
+## Devices
+
+This account's devices (`client.devices()`): the phone and at most one computer.
+
+| Call | rust | typescript | swift | kotlin |
+|---|---|---|---|---|
+| profile | `Devices::profile` | `Devices.profile` | `Devices.profile` | `Devices.profile` |
+| add | `Devices::add` | - | `Devices.add` | `Devices.add` |
+| moveTo | `Devices::move_to` | - | `Devices.moveTo` | `Devices.moveTo` |
+| keepSignedIn | `Devices::keep_signed_in` | - | `Devices.keepSignedIn` | `Devices.keepSignedIn` |
+| remove | `Devices::remove` | - | `Devices.remove` | `Devices.remove` |
+| signOut | `Devices::sign_out` | `Devices.signOut` | `Devices.signOut` | `Devices.signOut` |
+| backUp | `Devices::back_up` | - | `Devices.backUp` | `Devices.backUp` |
+| changePassword | `Devices::change_password` | - | `Devices.changePassword` | `Devices.changePassword` |
+| newWords | `Devices::new_words` | - | `Devices.newWords` | `Devices.newWords` |
+
+- **add**: Phone only.
+- **moveTo**: Phone only.
+- **keepSignedIn**: Phone only.
+- **remove**: Phone only.
+- **backUp**: Phone only.
+- **changePassword**: Phone only.
+- **newWords**: Phone only.
 
 ## Messages
 
@@ -41,7 +94,7 @@ What `messages` returns. Swift iterates it with `for try await`, Kotlin collects
 
 ## Errors
 
-Every head raises one error type whose kind an app branches on: Rust `Error::kind()` gives an `ErrorKind` (and `as_str()` its name as the other heads spell it); TypeScript throws `TacentaError` with a `kind` and the detail in `message`; Swift throws `ClientError` with one case per kind and the detail in `reason`; Kotlin throws `ClientException` with one subclass per kind and the detail in `reason`. The kind is the contract and may gain members, so handle the ones you branch on and let the rest fall through; the detail is a string for a log line, not for matching on. Checked by the same tests as the calls.
+Every SDK has one error type, and your app looks at its kind. Rust: `Error::kind()` gives an `ErrorKind`, and `as_str()` gives its name as TypeScript spells it. TypeScript: `TacentaError` with a `kind`, the detail in `message`, and for `deviceNotSecureEnough` and `storeUnavailable` a short `reason`. Swift: `ClientError`, one case per kind, with a `reason`. Kotlin: `ClientException`, one subclass per kind, with a `reason`. A kind may be added, so handle the ones you need and let the rest fall through. The detail is for a log line, not for your code to match on, but the reason of `deviceNotSecureEnough` starts with a short code that says why, and that of `storeUnavailable` may start with one too, such as `keyringLocked`.
 
 | Kind | rust | typescript | swift | kotlin |
 |---|---|---|---|---|
@@ -59,24 +112,32 @@ Every head raises one error type whose kind an app branches on: Rust `Error::kin
 | ServerFailure | `ErrorKind::ServerFailure` | `"serverFailure"` | `ClientError.ServerFailure` | `ClientException.ServerFailure` |
 | State | `ErrorKind::State` | `"state"` | `ClientError.State` | `ClientException.State` |
 | StoreUnavailable | `ErrorKind::StoreUnavailable` | `"storeUnavailable"` | `ClientError.StoreUnavailable` | `ClientException.StoreUnavailable` |
+| NotChecked | `ErrorKind::NotChecked` | `"notChecked"` | `ClientError.NotChecked` | `ClientException.NotChecked` |
+| NeedsPhone | `ErrorKind::NeedsPhone` | `"needsPhone"` | `ClientError.NeedsPhone` | `ClientException.NeedsPhone` |
+| DeviceNotSecureEnough | `ErrorKind::DeviceNotSecureEnough` | `"deviceNotSecureEnough"` | `ClientError.DeviceNotSecureEnough` | `ClientException.DeviceNotSecureEnough` |
+| DeviceLockChanged | `ErrorKind::DeviceLockChanged` | `"deviceLockChanged"` | `ClientError.DeviceLockChanged` | `ClientException.DeviceLockChanged` |
 | UnsupportedPlatform | `ErrorKind::UnsupportedPlatform` | `"unsupportedPlatform"` | `ClientError.UnsupportedPlatform` | `ClientException.UnsupportedPlatform` |
 | InvalidArgument | `ErrorKind::InvalidArgument` | `"invalidArgument"` | `ClientError.InvalidArgument` | `ClientException.InvalidArgument` |
 | Internal | `ErrorKind::Internal` | `"internal"` | `ClientError.Internal` | `ClientException.Internal` |
 
-- **Network**: The network or the transport failed; retry later.
-- **Discovery**: The service document could not be fetched or read.
-- **UnknownTenant**: The API key selects no tenant.
-- **UsernameTaken**: The username is already taken in this tenant.
-- **InvalidUsername**: The username is not one the server accepts.
-- **WeakPassword**: The password is too weak.
-- **SignUpRefused**: A sign-up was refused for another reason: registration is closed, or the handle is reserved.
-- **SignInRefused**: The credentials were refused, or the session expired; coarse by design.
-- **IdentityMismatch**: The address is bound to a different device identity (trust on first use); also a sealed state offered to a user or device it was not sealed for.
-- **NotFound**: The address is not registered.
-- **RateLimited**: The server asked for a slower pace: too many failed sign-ins, too many directory lookups, or the recipient's queue is full. Back off and retry.
-- **ServerFailure**: The server could not process the request; nothing was applied. Retry.
-- **State**: The persisted state was refused: altered, older than the last send, or its secure-storage key is wrong; whatever else a SecureStore raises surfaces here. Do not delete the blob.
-- **StoreUnavailable**: The platform's secure store could not be reached (a Keychain before first unlock, a Keystore that needs the user). Nothing was refused: retry after unlock and keep the blob.
-- **UnsupportedPlatform**: This head does not run on this platform: the TypeScript head in a browser or a browser extension, where keys and the rollback counter cannot be kept safe (decision 0150). Not retryable; no native head raises it.
-- **InvalidArgument**: The caller's own input was wrong: a malformed address or config, a message over the size limit.
-- **Internal**: A protocol or cryptographic failure, or a bug: worth reporting.
+- **Network**: The network failed. Try again.
+- **Discovery**: The SDK could not get the server's details. Check the server name and the connection.
+- **UnknownTenant**: This API key is wrong or was revoked. Use a current key.
+- **UsernameTaken**: Someone in this tenant already has that username. Ask for another.
+- **InvalidUsername**: The server does not allow that username. Ask for another: 3 to 32 letters, digits, '.', '_' or '-'.
+- **WeakPassword**: The password is too weak. Ask for a stronger one.
+- **SignUpRefused**: Sign-up was refused: it is closed, or the username is reserved.
+- **SignInRefused**: Sign-in was refused, or the session ended. On a phone, the account may be on a new phone now. The error does not say which detail was wrong, on purpose. With the 13 words or a password change, it can also mean the API key was revoked.
+- **IdentityMismatch**: This address belongs to a different device, or the saved state belongs to another person or device.
+- **NotFound**: Nobody is registered at this address.
+- **RateLimited**: Too many requests, or too many messages are still on their way. If `send` gave this, the message was not sent. Wait, then try again.
+- **ServerFailure**: The server failed. Try again. `signUp` may have made the account already: go on with `resumeSignUp`. For a password change, see `Devices.changePassword`.
+- **State**: The saved state could not be saved, or was refused: it was changed, it is too old, or its key is wrong. Do not delete it. If you wrote your own store or sink, look at the error it threw.
+- **StoreUnavailable**: The device's secure storage is locked or can't be reached, or the person cancelled. Try again, and keep the saved state.
+- **NotChecked**: This person has not been checked. Nothing was sent. Scan their code or check on a call.
+- **NeedsPhone**: Only the person's phone can do this, or this computer was signed out. Nothing changed. Use the phone.
+- **DeviceNotSecureEnough**: This device can't keep the key safe the way it is now. The reason says why, so your app can say what to turn on or install.
+- **DeviceLockChanged**: The faces or fingers on this device changed, or its screen lock was turned off, so its key no longer works. On a phone, the 13 words bring the account back. On a computer, add it again from the phone.
+- **UnsupportedPlatform**: The TypeScript SDK does not run in a browser or a browser extension, because keys can't be kept safe there. Use Node.
+- **InvalidArgument**: Something your app passed in was wrong: a badly written name, a message that is too long, or a scanned code that is old or of another kind. Or the call can't be made now, for example after `shutdown`.
+- **Internal**: Something went wrong that should not happen, in the SDK or in the server's answer. Please report it.

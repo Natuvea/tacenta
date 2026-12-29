@@ -46,6 +46,12 @@ VECTORS = os.path.join(ROOT, "contracts", "vectors")
 #   items        {field: fewest items in total, over all cases}
 #   kinds        {value: fewest cases} for the `kind` field
 FLOORS = {
+    "contact-v1.json": {
+        "list": "traces", "min": 10,
+        "fields": ("name", "start", "events", "final"),
+        "some_filled": ("events",),
+        "items": {"events": 25},
+    },
     "envelope-v1.json": {
         "list": "vectors", "min": 5,
         "fields": ("kind", "payload", "encoded"),

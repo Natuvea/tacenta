@@ -31,6 +31,28 @@ test("the package carries no harness file", { skip: !shipped }, () => {
 test("the shipped module has no harness-only client call", { skip: !shipped }, async () => {
   const { Client } = await import("../wasm/tacenta.js");
   assert.equal(Client.prototype.awaitingReceipt, undefined, "awaitingReceipt is the harness's, not the package's");
+  assert.equal(Client.prototype.find, undefined, "find is the harness's since increment 17");
+  assert.equal(Client.prototype.changePassword, undefined, "a password changes on the phone");
+  assert.equal(Client.prototype.setPush, undefined, "push wakes a phone, never a Node app");
+  const { ContactChecks, Devices } = await import("../wasm/tacenta.js");
+  assert.equal(ContactChecks.prototype.check, undefined, "checking contacts happens on the phone");
+  assert.equal(ContactChecks.prototype.checkByCall, undefined, "a call check too");
+  assert.equal(typeof ContactChecks.prototype.list, "function", "a computer lists who was checked");
+  for (const m of ["add", "moveTo", "keepSignedIn", "remove", "backUp", "changePassword", "newWords"]) {
+    assert.equal(Devices.prototype[m], undefined, `Devices.${m} is the phone's`);
+  }
+  for (const m of ["profile", "signOut"]) assert.equal(typeof Devices.prototype[m], "function", `a computer has Devices.${m}`);
+});
+
+test("the shipped module signs a computer in and nothing else", { skip: !shipped }, async () => {
+  const { TacentaHandle } = await import("../wasm/tacenta.js");
+  for (const m of ["signUp", "resumeSignUp", "signIn", "moveToThisPhone", "recoverOnThisPhone"]) {
+    assert.equal(TacentaHandle.prototype[m], undefined, `${m}: a Node app is never a phone (decision 0162)`);
+  }
+  for (const m of ["signUpWithoutPhone", "signInWithoutPhone"]) {
+    assert.equal(TacentaHandle.prototype[m], undefined, `${m}: every account is a phone's (increment 17)`);
+  }
+  assert.equal(typeof TacentaHandle.prototype.signInComputer, "function", "a computer signs in for its phone to add");
 });
 
 test("every module the package imports is in the package", { skip: !shipped }, async () => {

@@ -10,3 +10,5 @@ import Tacenta.Ratchet
 import Tacenta.Accounts
 import Tacenta.RelayAuth
 import Tacenta.Assurance
+import Tacenta.MultiDevice
+import Tacenta.MultiDeviceProperties

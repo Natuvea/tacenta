@@ -10,11 +10,19 @@
 # absence a failure instead of a sentence.
 #
 # The gates are every tooling/check-* script, tooling/run-*demo* script and
-# tooling/tests/run-*-cases.sh runner. Each must be named in the `run:` of a
+# tooling/tests/run-*-cases.sh runner, and the phone apps' own tests:
+# apps/ios/test.sh, and the Gradle task :app:testDebugUnitTest while
+# apps/android has tests. Each must be named in the `run:` of a
 # step in a workflow under .github/workflows, where the step
-#   - is not marked `continue-on-error`, and is not switched off by an `if:`
-#     that is the literal false, and
-#   - sits in a job that is not `continue-on-error` and not switched off.
+#   - has no `continue-on-error` but the literal false, and is not switched off
+#     by an `if:` that is the literal false, and
+#   - sits in a job of which the same is true, and
+#   - runs the gate and nothing else: the whole `run:` is one command, the gate
+#     (or `bash`, `sh` or `python3` and then it) with its arguments, or
+#     `./gradlew` with tasks and `-q` alone. No `${{ }}` in it, no `shell:` but
+#     `bash`, no `BASH_ENV`, and for a script no `working-directory:`, which
+#     could name another file. Honest steps written another way are refused
+#     too; give the gate a step of its own.
 # A gate that no workflow here runs is listed in tooling/gates-excused.txt, one
 # per line: the script's path, then the reason. An excuse for a script that
 # does not exist, or for one a workflow does run, is also a failure, so the
@@ -26,7 +34,8 @@
 # replaces the list along with the workflow (tooling/public-snapshot/overlay/).
 #
 # What this does not establish: that the step runs on the events that matter,
-# that its result decides anything, or that the script does what its name says.
+# that its result decides anything, or that the script does what its name says;
+# nor that an earlier step has not changed what it runs; nor that an `if:` which is not the word false is ever true (`${{ 1 == 2 }}` passes).
 # It checks that the step exists. It cannot defend against a change that
 # removes the step and adds an excuse in the same commit.
 #
@@ -102,10 +111,33 @@ def off(node):
     """A job or step that is allowed to fail, or is switched off."""
     if not isinstance(node, dict):
         return True
-    coe = node.get("continue-on-error")
-    if coe is True or (isinstance(coe, str) and coe.strip().lower() in ("true", "${{ true }}")):
+    if not literal_false(node.get("continue-on-error", False)):
         return True
     return "if" in node and literal_false(node["if"])
+
+
+def plain_shell(*nodes):
+    """Whether no shell is named, by the step or by its job's or workflow's
+    defaults, or it is plain bash."""
+    for node in nodes:
+        shell = node.get("shell")
+        if shell is None:
+            shell = ((node.get("defaults") or {}).get("run") or {}).get("shell")
+        if shell is not None:
+            return shell == "bash"
+    return True
+
+
+def with_bash_env(*nodes):
+    """Whether a step's shell first runs a file that could end it."""
+    return any("BASH_ENV" in str(node.get("env") or "") for node in nodes)
+
+
+def elsewhere(*nodes):
+    """Whether a step runs in another folder than the repository's."""
+    return any(node.get("working-directory")
+               or ((node.get("defaults") or {}).get("run") or {}).get("working-directory")
+               for node in nodes)
 
 
 def gates():
@@ -115,11 +147,17 @@ def gates():
         for path in glob.glob(os.path.join(ROOT, pattern)):
             if os.path.isfile(path):
                 found.add(os.path.relpath(path, ROOT))
+    # The phone apps' own tests: a job can build an app and never run them.
+    for gate, tests in (("apps/ios/test.sh", "apps/ios/test.sh"),
+                        (":app:testDebugUnitTest", "apps/android/app/src/test")):
+        if os.path.exists(os.path.join(ROOT, tests)):
+            found.add(gate)
     return found
 
 
 def wired_commands():
-    """Every `run:` text of a step that is in force."""
+    """Every `run:` text of a step that is in force, and whether it runs in
+    another folder."""
     commands = []
     files = sorted(glob.glob(os.path.join(ROOT, ".github", "workflows", "*.yml")) +
                    glob.glob(os.path.join(ROOT, ".github", "workflows", "*.yaml")))
@@ -142,20 +180,24 @@ def wired_commands():
             if off(job):
                 continue
             for step in job.get("steps") or []:
-                if off(step):
+                if off(step) or not plain_shell(step, job, doc) \
+                        or with_bash_env(step, job, doc):
                     continue
                 run = step.get("run")
                 if isinstance(run, str):
-                    commands.append(run)
+                    commands.append((run, elsewhere(step, job, doc)))
     return commands
 
 
 def named_in(script, commands):
-    """The script's path, as a whole word: not the tail of another path, not the
-    head of a longer file name. `./tooling/x` is `tooling/x`."""
-    pattern = re.compile(r"(?<![\w./-])" + re.escape(script) + r"(?![\w.-])")
-    return any(pattern.search(command.replace("./tooling/", "tooling/"))
-               for command in commands)
+    """Whether a step's whole command is the script (or the Gradle task): see
+    the header."""
+    if script.startswith(":"):
+        runs = r"\./gradlew(?: -q| :[\w:]+)* " + re.escape(script) + r"(?: -q| :[\w:]+)*"
+    else:
+        runs = r"(?:(?:bash|sh|python3) )?(?:\./)?" + re.escape(script) + r"(?: (?:(?!\$\{\{)[^|&;#\n])*)?"
+    return any(re.fullmatch(runs, re.sub(r"[ \t]+", " ", command.replace("\\\n", " ").strip()))
+               for command, moved in commands if script.startswith(":") or not moved)
 
 
 problems = []

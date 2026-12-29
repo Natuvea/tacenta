@@ -10,11 +10,11 @@
   "objects": [
     {
       "name": "Tenant",
-      "about": "One tenant: connected with its API key (and the server's name, hosted Tacenta by default), it signs users up and in.",
+      "about": "One tenant: connected with its API key (and the server's name, hosted Tacenta by default). Every account is a phone's: the phone signs up, and a computer signs in for its phone to add.",
       "calls": [
         {
           "name": "connect",
-          "about": "Connect to the tenant: fetch the server's service document once.",
+          "about": "Connect to the tenant: fetch the server's service document once. A wrong API key is noticed at the first sign-up, or when a computer signs in.",
           "rust": "Tenant::connect",
           "typescript": "Tenant.connect",
           "swift": "Tenant.connect",
@@ -22,65 +22,104 @@
         },
         {
           "name": "signUp",
-          "about": "Create a user in the tenant.",
+          "about": "Create a user with this phone as their device: the account key in the phone's security chip signs the first list. The secret words are backed up later (Devices.backUp).",
           "rust": "Tenant::sign_up",
-          "typescript": "Tenant.signUp",
+          "typescript": null,
           "swift": "Tenant.signUp",
-          "kotlin": "Tenant.signUp"
+          "kotlin": "Tenant.signUp",
+          "gap": "Phone only."
+        },
+        {
+          "name": "resumeSignUp",
+          "about": "Carry on a sign-up the app stopped part way through: the first list is published and the client returned.",
+          "rust": "Tenant::resume_sign_up",
+          "typescript": null,
+          "swift": "Tenant.resumeSignUp",
+          "kotlin": "Tenant.resumeSignUp",
+          "gap": "Phone only."
         },
         {
           "name": "signIn",
-          "about": "Sign a user in on this device. With a KeepState (a sink for the state and a secure store for its key), the device and its sessions are kept and resumed; without one, they last as long as the client.",
+          "about": "Sign this phone in again from what it kept, with no password.",
           "rust": "Tenant::sign_in",
-          "typescript": "Tenant.signIn",
+          "typescript": null,
           "swift": "Tenant.signIn",
-          "kotlin": "Tenant.signIn"
+          "kotlin": "Tenant.signIn",
+          "gap": "Phone only."
+        },
+        {
+          "name": "signInComputer",
+          "about": "Sign a computer in for its phone to add: a code for the phone to scan and six numbers to compare, or the client if the phone added it before and its state was kept.",
+          "rust": "Tenant::sign_in_computer",
+          "typescript": "Tenant.signInComputer",
+          "swift": "Tenant.signInComputer",
+          "kotlin": "Tenant.signInComputer"
+        },
+        {
+          "name": "moveToThisPhone",
+          "about": "\"I have a new phone\": bind this phone by the username and the secret words, for the old phone to hand the account over.",
+          "rust": "Tenant::move_to_this_phone",
+          "typescript": null,
+          "swift": "Tenant.moveToThisPhone",
+          "kotlin": "Tenant.moveToThisPhone",
+          "gap": "Phone only."
+        },
+        {
+          "name": "recoverOnThisPhone",
+          "about": "\"I have a new phone\", the old one lost: move the account here with the secret words alone. Friends check again.",
+          "rust": "Tenant::recover_on_this_phone",
+          "typescript": null,
+          "swift": "Tenant.recoverOnThisPhone",
+          "kotlin": "Tenant.recoverOnThisPhone",
+          "gap": "Phone only."
         }
       ]
     },
     {
       "name": "Client",
-      "about": "One signed-in user on one device.",
+      "about": "One signed-in user on one device, a phone or a computer.",
       "calls": [
         {
           "name": "address",
-          "about": "This device's address.",
+          "about": "This device's address: who is signed in, and on which of their devices.",
           "rust": "Client::address",
           "typescript": "Client.address",
           "swift": "Client.address",
           "kotlin": "Client.address"
         },
         {
-          "name": "find",
-          "about": "Look a username up in the tenant: its address, or nothing.",
-          "rust": "Client::find",
-          "typescript": "Client.find",
-          "swift": "Client.find",
-          "kotlin": "Client.find"
-        },
-        {
           "name": "send",
-          "about": "Send a message. Kept and resent until the recipient's device confirms it.",
+          "about": "Send a message to a person: `bob`, or `acme/bob` as `contacts.list` and a message's `from` give them. It goes to every device they have, and is kept and sent again until it arrives. A device's address (`acme/bob/1`) and the user's own name are refused as invalidArgument. If the person has a new phone and must be checked again, the message is kept and goes once they are checked: `contacts.list` shows them as held.",
           "rust": "Client::send",
           "typescript": "Client.send",
           "swift": "Client.send",
           "kotlin": "Client.send"
         },
         {
-          "name": "changePassword",
-          "about": "Change this user's password, given the current one. Every other session ends; this device carries on.",
-          "rust": "Client::change_password",
-          "typescript": "Client.changePassword",
-          "swift": "Client.changePassword",
-          "kotlin": "Client.changePassword"
-        },
-        {
           "name": "messages",
-          "about": "What arrives, in order: messages, each with a stable id, and a notice when a message from someone could not be read.",
+          "about": "What arrives, in order. `message`: someone wrote to you. `sent`: you wrote it on your other device. `delivered`: it arrived. Each has an id to store or mark it by. Also a notice when a message could not be read, and one when this device's sessions were discarded. People are named `tenant/name`.",
           "rust": "Client::messages",
           "typescript": "Client.messages",
           "swift": "Client.messages",
           "kotlin": "Client.messages"
+        },
+        {
+          "name": "pause",
+          "about": "The app went to the background: close the connection, so the phone is woken by push for its next message. Every unfinished step stays.",
+          "rust": "Client::pause",
+          "typescript": null,
+          "swift": "Client.pause",
+          "kotlin": "Client.pause",
+          "gap": "Phone only: a computer app is not put to sleep."
+        },
+        {
+          "name": "resume",
+          "about": "The app is back, or was woken: connect again and go on.",
+          "rust": "Client::resume",
+          "typescript": null,
+          "swift": "Client.resume",
+          "kotlin": "Client.resume",
+          "gap": "Phone only: a computer app is not put to sleep."
         },
         {
           "name": "shutdown",
@@ -89,6 +128,148 @@
           "typescript": "Client.shutdown",
           "swift": "Client.shutdown",
           "kotlin": "Client.shutdown"
+        },
+        {
+          "name": "alerts",
+          "about": "What to tell the person, oldest first, until each is acknowledged: a friend's devices changed and could not be fetched, a friend added a computer, or a friend moved to a new phone.",
+          "rust": "Client::alerts",
+          "typescript": "Client.alerts",
+          "swift": "Client.alerts",
+          "kotlin": "Client.alerts"
+        },
+        {
+          "name": "acknowledgeAlert",
+          "about": "The person saw an alert: it is not returned again.",
+          "rust": "Client::acknowledge_alert",
+          "typescript": "Client.acknowledgeAlert",
+          "swift": "Client.acknowledgeAlert",
+          "kotlin": "Client.acknowledgeAlert"
+        },
+        {
+          "name": "setPush",
+          "about": "On the phone: be woken by Apple's or Google's push service when a message waits and the app is closed. The wake says only that something waits.",
+          "rust": "Client::set_push",
+          "typescript": null,
+          "swift": "Client.setPush",
+          "kotlin": "Client.setPush",
+          "gap": "Phone only."
+        }
+      ]
+    },
+    {
+      "name": "ContactChecks",
+      "about": "The people this user has checked (`client.contacts()`). A message goes only to someone checked; checking happens on the phone, by scanning each other's codes or by numbers read aloud on a video call.",
+      "calls": [
+        {
+          "name": "check",
+          "about": "Start checking someone: this user's code to show, and their code to scan.",
+          "rust": "ContactChecks::check",
+          "typescript": null,
+          "swift": "ContactChecks.check",
+          "kotlin": "ContactChecks.check",
+          "gap": "Phone only."
+        },
+        {
+          "name": "checkByCall",
+          "about": "Start checking someone on a video call: six numbers each reads aloud.",
+          "rust": "ContactChecks::check_by_call",
+          "typescript": null,
+          "swift": "ContactChecks.checkByCall",
+          "kotlin": "ContactChecks.checkByCall",
+          "gap": "Phone only."
+        },
+        {
+          "name": "list",
+          "about": "Everyone checked, with how, where (as the person said) and when.",
+          "rust": "ContactChecks::list",
+          "typescript": "Contacts.list",
+          "swift": "ContactChecks.list",
+          "kotlin": "ContactChecks.list"
+        }
+      ]
+    },
+    {
+      "name": "Devices",
+      "about": "This account's devices (`client.devices()`): the phone and at most one computer.",
+      "calls": [
+        {
+          "name": "profile",
+          "about": "What a Devices screen shows, in one read: the computer and whether it is signed in, whether to ask to keep it signed in, where the backup of the words stands, whether push is on, and whether the account moved away.",
+          "rust": "Devices::profile",
+          "typescript": "Devices.profile",
+          "swift": "Devices.profile",
+          "kotlin": "Devices.profile"
+        },
+        {
+          "name": "add",
+          "about": "On the phone: add the computer whose code was scanned, once the person has compared the numbers.",
+          "rust": "Devices::add",
+          "typescript": null,
+          "swift": "Devices.add",
+          "kotlin": "Devices.add",
+          "gap": "Phone only."
+        },
+        {
+          "name": "moveTo",
+          "about": "On the old phone: hand the account to the new phone whose code was scanned.",
+          "rust": "Devices::move_to",
+          "typescript": null,
+          "swift": "Devices.moveTo",
+          "kotlin": "Devices.moveTo",
+          "gap": "Phone only."
+        },
+        {
+          "name": "keepSignedIn",
+          "about": "On the phone: keep the computer signed in for another period.",
+          "rust": "Devices::keep_signed_in",
+          "typescript": null,
+          "swift": "Devices.keepSignedIn",
+          "kotlin": "Devices.keepSignedIn",
+          "gap": "Phone only."
+        },
+        {
+          "name": "remove",
+          "about": "On the phone: remove the computer.",
+          "rust": "Devices::remove",
+          "typescript": null,
+          "swift": "Devices.remove",
+          "kotlin": "Devices.remove",
+          "gap": "Phone only."
+        },
+        {
+          "name": "signOut",
+          "about": "On the computer: sign out here. The phone sees it.",
+          "rust": "Devices::sign_out",
+          "typescript": "Devices.signOut",
+          "swift": "Devices.signOut",
+          "kotlin": "Devices.signOut"
+        },
+        {
+          "name": "backUp",
+          "about": "On the phone: show the secret words kept since sign-up, to write down and type back.",
+          "rust": "Devices::back_up",
+          "typescript": null,
+          "swift": "Devices.backUp",
+          "kotlin": "Devices.backUp",
+          "gap": "Phone only."
+        },
+        {
+          "name": "changePassword",
+          "about": "On the phone: set the password a computer signs in with, given the current one or the secret words, and sign the computer out.",
+          "rust": "Devices::change_password",
+          "typescript": null,
+          "swift": "Devices.changePassword",
+          "kotlin": "Devices.changePassword",
+          "gap": "Phone only."
+        },
+        {
+          "name": "newWords",
+          "about": "On the phone: make a new secret words card, given the old one.",
+          "rust": "Devices::new_words",
+          "typescript": null,
+          "swift": "Devices.newWords",
+          "kotlin": "Devices.newWords",
+          "gap": "Phone only."
         }
       ]
     },
@@ -113,10 +294,18 @@
     "rust": {
       "Tenant": {
         "connect_to": "connect with a server name: in the other heads a parameter of connect, in Rust a second call because Rust has no default arguments",
-        "from_handle": "build from a handle the caller made: tests and the harness; hidden"
+        "from_handle": "build from a handle the caller made: tests and the harness; hidden",
+        "sign_up_without_phone": "test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list; built only with test-signer",
+        "sign_in_without_phone": "test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list; built only with test-signer"
       },
       "Client": {
-        "engine": "the engine under the client, for the other heads' bindings and the harness; hidden"
+        "engine": "the engine under the client, for the other heads' bindings and the harness; hidden",
+        "contacts": "the accessor for ContactChecks, whose calls are rows",
+        "devices": "the accessor for Devices, whose calls are rows",
+        "publish_next_list": "publishes the phone's list again at the next version: the harness's way to make a contact's copy fall behind until linking does (decision 0162); hidden, not for apps",
+        "advance_clock": "moves the client's clock for the contact rules on: the harness's lapse scenario (decision 0162, increment 10); built only with test-signer, not for apps",
+        "find": "looks a username up: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list; built only with test-signer",
+        "change_password": "changes an account-with-no-phone's password: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list; built only with test-signer"
       },
       "Messages": {}
     },
@@ -124,15 +313,52 @@
       "about": "Keyed by export: `Object.method` for a method or constructor, a bare name for a free function.",
       "KeepState.new": "builds signIn's keep argument from a sink and a store; not a call on the client",
       "file_state_sink": "the ready-made file sink a KeepState takes; a helper, not a client call",
-      "Client.awaiting_receipt": "built only with the harness feature, for the cross-language harness; never in a release"
+      "touch_id_store": "the Mac computer's store a KeepState takes (the Rust head's TouchIdStore, finger on Touch ID); a helper, not a client call; deviceNotSecureEnough on any other platform",
+      "Client.awaiting_receipt": "built only with the harness feature, for the cross-language harness; never in a release",
+      "Client.publish_next_list": "built only with the harness feature, for the cross-language harness; never in a release (decision 0162)",
+      "software_account_signer": "an account key held in memory: built only with the harness feature, for the cross-language harness; never in a release (decision 0162)",
+      "Client.advance_clock": "built only with the harness feature, for the cross-language harness; never in a release (decision 0162, increment 10)",
+      "Client.contacts": "the accessor for ContactChecks, whose calls are rows",
+      "Client.devices": "the accessor for Devices, whose calls are rows",
+      "Backup.words": "the handle Devices.backUp returns",
+      "Backup.confirm": "the handle Devices.backUp returns",
+      "CallCheck.user": "the handle ContactChecks.checkByCall returns",
+      "CallCheck.numbers": "the handle ContactChecks.checkByCall returns",
+      "CallCheck.confirm": "the handle ContactChecks.checkByCall returns",
+      "PendingCheck.code": "the handle ContactChecks.check returns",
+      "PendingCheck.user": "the handle ContactChecks.check returns",
+      "PendingCheck.scan": "the handle ContactChecks.check returns",
+      "PendingCheck.confirm": "the handle ContactChecks.check returns",
+      "ComputerLink.code": "the handle Tenant.signInComputer returns",
+      "ComputerLink.new_code": "the handle Tenant.signInComputer returns",
+      "ComputerLink.numbers": "the handle Tenant.signInComputer returns",
+      "ComputerLink.finish": "the handle Tenant.signInComputer returns",
+      "PhoneMove.code": "the handle Tenant.moveToThisPhone returns",
+      "PhoneMove.new_code": "the handle Tenant.moveToThisPhone returns",
+      "PhoneMove.numbers": "the handle Tenant.moveToThisPhone returns",
+      "PhoneMove.finish": "the handle Tenant.moveToThisPhone returns",
+      "PhoneMove.stop": "the handle Tenant.moveToThisPhone returns",
+      "NewWords.words": "the handle Devices.newWords returns",
+      "NewWords.confirm": "the handle Devices.newWords returns",
+      "PendingLink.ready": "the handle Devices.add and Devices.moveTo return",
+      "PendingLink.confirm": "the handle Devices.add and Devices.moveTo return",
+      "Tenant.sign_up_without_phone": "built only with the harness feature: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list",
+      "Tenant.sign_in_without_phone": "built only with the harness feature: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list",
+      "Client.find": "built only with the harness feature: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list",
+      "Client.change_password": "built only with the harness feature: test builds only since increment 17 (decision 0162): an account with no phone, which cannot reach a phone account, since a phone account sends only to people it checked and a check needs a signed list"
+    },
+    "typescript": {
+      "about": "Members of the package's classes that are not rows.",
+      "Client.contacts": "the accessor for ContactChecks, whose calls are rows",
+      "Client.devices": "the accessor for Devices, whose calls are rows"
     }
   },
   "errors": {
-    "about": "Every head raises one error type whose kind an app branches on: Rust `Error::kind()` gives an `ErrorKind` (and `as_str()` its name as the other heads spell it); TypeScript throws `TacentaError` with a `kind` and the detail in `message`; Swift throws `ClientError` with one case per kind and the detail in `reason`; Kotlin throws `ClientException` with one subclass per kind and the detail in `reason`. The kind is the contract and may gain members, so handle the ones you branch on and let the rest fall through; the detail is a string for a log line, not for matching on. Checked by the same tests as the calls.",
+    "about": "Every SDK has one error type, and your app looks at its kind. Rust: `Error::kind()` gives an `ErrorKind`, and `as_str()` gives its name as TypeScript spells it. TypeScript: `TacentaError` with a `kind`, the detail in `message`, and for `deviceNotSecureEnough` and `storeUnavailable` a short `reason`. Swift: `ClientError`, one case per kind, with a `reason`. Kotlin: `ClientException`, one subclass per kind, with a `reason`. A kind may be added, so handle the ones you need and let the rest fall through. The detail is for a log line, not for your code to match on, but the reason of `deviceNotSecureEnough` starts with a short code that says why, and that of `storeUnavailable` may start with one too, such as `keyringLocked`.",
     "kinds": [
       {
         "name": "Network",
-        "about": "The network or the transport failed; retry later.",
+        "about": "The network failed. Try again.",
         "rust": "ErrorKind::Network",
         "typescript": "\"network\"",
         "swift": "ClientError.Network",
@@ -140,7 +366,7 @@
       },
       {
         "name": "Discovery",
-        "about": "The service document could not be fetched or read.",
+        "about": "The SDK could not get the server's details. Check the server name and the connection.",
         "rust": "ErrorKind::Discovery",
         "typescript": "\"discovery\"",
         "swift": "ClientError.Discovery",
@@ -148,7 +374,7 @@
       },
       {
         "name": "UnknownTenant",
-        "about": "The API key selects no tenant.",
+        "about": "This API key is wrong or was revoked. Use a current key.",
         "rust": "ErrorKind::UnknownTenant",
         "typescript": "\"unknownTenant\"",
         "swift": "ClientError.UnknownTenant",
@@ -156,7 +382,7 @@
       },
       {
         "name": "UsernameTaken",
-        "about": "The username is already taken in this tenant.",
+        "about": "Someone in this tenant already has that username. Ask for another.",
         "rust": "ErrorKind::UsernameTaken",
         "typescript": "\"usernameTaken\"",
         "swift": "ClientError.UsernameTaken",
@@ -164,7 +390,7 @@
       },
       {
         "name": "InvalidUsername",
-        "about": "The username is not one the server accepts.",
+        "about": "The server does not allow that username. Ask for another: 3 to 32 letters, digits, '.', '_' or '-'.",
         "rust": "ErrorKind::InvalidUsername",
         "typescript": "\"invalidUsername\"",
         "swift": "ClientError.InvalidUsername",
@@ -172,7 +398,7 @@
       },
       {
         "name": "WeakPassword",
-        "about": "The password is too weak.",
+        "about": "The password is too weak. Ask for a stronger one.",
         "rust": "ErrorKind::WeakPassword",
         "typescript": "\"weakPassword\"",
         "swift": "ClientError.WeakPassword",
@@ -180,7 +406,7 @@
       },
       {
         "name": "SignUpRefused",
-        "about": "A sign-up was refused for another reason: registration is closed, or the handle is reserved.",
+        "about": "Sign-up was refused: it is closed, or the username is reserved.",
         "rust": "ErrorKind::SignUpRefused",
         "typescript": "\"signUpRefused\"",
         "swift": "ClientError.SignUpRefused",
@@ -188,7 +414,7 @@
       },
       {
         "name": "SignInRefused",
-        "about": "The credentials were refused, or the session expired; coarse by design.",
+        "about": "Sign-in was refused, or the session ended. On a phone, the account may be on a new phone now. The error does not say which detail was wrong, on purpose. With the 13 words or a password change, it can also mean the API key was revoked.",
         "rust": "ErrorKind::SignInRefused",
         "typescript": "\"signInRefused\"",
         "swift": "ClientError.SignInRefused",
@@ -196,7 +422,7 @@
       },
       {
         "name": "IdentityMismatch",
-        "about": "The address is bound to a different device identity (trust on first use); also a sealed state offered to a user or device it was not sealed for.",
+        "about": "This address belongs to a different device, or the saved state belongs to another person or device.",
         "rust": "ErrorKind::IdentityMismatch",
         "typescript": "\"identityMismatch\"",
         "swift": "ClientError.IdentityMismatch",
@@ -204,7 +430,7 @@
       },
       {
         "name": "NotFound",
-        "about": "The address is not registered.",
+        "about": "Nobody is registered at this address.",
         "rust": "ErrorKind::NotFound",
         "typescript": "\"notFound\"",
         "swift": "ClientError.NotFound",
@@ -212,7 +438,7 @@
       },
       {
         "name": "RateLimited",
-        "about": "The server asked for a slower pace: too many failed sign-ins, too many directory lookups, or the recipient's queue is full. Back off and retry.",
+        "about": "Too many requests, or too many messages are still on their way. If `send` gave this, the message was not sent. Wait, then try again.",
         "rust": "ErrorKind::RateLimited",
         "typescript": "\"rateLimited\"",
         "swift": "ClientError.RateLimited",
@@ -220,7 +446,7 @@
       },
       {
         "name": "ServerFailure",
-        "about": "The server could not process the request; nothing was applied. Retry.",
+        "about": "The server failed. Try again. `signUp` may have made the account already: go on with `resumeSignUp`. For a password change, see `Devices.changePassword`.",
         "rust": "ErrorKind::ServerFailure",
         "typescript": "\"serverFailure\"",
         "swift": "ClientError.ServerFailure",
@@ -228,7 +454,7 @@
       },
       {
         "name": "State",
-        "about": "The persisted state was refused: altered, older than the last send, or its secure-storage key is wrong; whatever else a SecureStore raises surfaces here. Do not delete the blob.",
+        "about": "The saved state could not be saved, or was refused: it was changed, it is too old, or its key is wrong. Do not delete it. If you wrote your own store or sink, look at the error it threw.",
         "rust": "ErrorKind::State",
         "typescript": "\"state\"",
         "swift": "ClientError.State",
@@ -236,15 +462,47 @@
       },
       {
         "name": "StoreUnavailable",
-        "about": "The platform's secure store could not be reached (a Keychain before first unlock, a Keystore that needs the user). Nothing was refused: retry after unlock and keep the blob.",
+        "about": "The device's secure storage is locked or can't be reached, or the person cancelled. Try again, and keep the saved state.",
         "rust": "ErrorKind::StoreUnavailable",
         "typescript": "\"storeUnavailable\"",
         "swift": "ClientError.StoreUnavailable",
         "kotlin": "ClientException.StoreUnavailable"
       },
       {
+        "name": "NotChecked",
+        "about": "This person has not been checked. Nothing was sent. Scan their code or check on a call.",
+        "rust": "ErrorKind::NotChecked",
+        "typescript": "\"notChecked\"",
+        "swift": "ClientError.NotChecked",
+        "kotlin": "ClientException.NotChecked"
+      },
+      {
+        "name": "NeedsPhone",
+        "about": "Only the person's phone can do this, or this computer was signed out. Nothing changed. Use the phone.",
+        "rust": "ErrorKind::NeedsPhone",
+        "typescript": "\"needsPhone\"",
+        "swift": "ClientError.NeedsPhone",
+        "kotlin": "ClientException.NeedsPhone"
+      },
+      {
+        "name": "DeviceNotSecureEnough",
+        "about": "This device can't keep the key safe the way it is now. The reason says why, so your app can say what to turn on or install.",
+        "rust": "ErrorKind::DeviceNotSecureEnough",
+        "typescript": "\"deviceNotSecureEnough\"",
+        "swift": "ClientError.DeviceNotSecureEnough",
+        "kotlin": "ClientException.DeviceNotSecureEnough"
+      },
+      {
+        "name": "DeviceLockChanged",
+        "about": "The faces or fingers on this device changed, or its screen lock was turned off, so its key no longer works. On a phone, the 13 words bring the account back. On a computer, add it again from the phone.",
+        "rust": "ErrorKind::DeviceLockChanged",
+        "typescript": "\"deviceLockChanged\"",
+        "swift": "ClientError.DeviceLockChanged",
+        "kotlin": "ClientException.DeviceLockChanged"
+      },
+      {
         "name": "UnsupportedPlatform",
-        "about": "This head does not run on this platform: the TypeScript head in a browser or a browser extension, where keys and the rollback counter cannot be kept safe (decision 0150). Not retryable; no native head raises it.",
+        "about": "The TypeScript SDK does not run in a browser or a browser extension, because keys can't be kept safe there. Use Node.",
         "rust": "ErrorKind::UnsupportedPlatform",
         "typescript": "\"unsupportedPlatform\"",
         "swift": "ClientError.UnsupportedPlatform",
@@ -252,7 +510,7 @@
       },
       {
         "name": "InvalidArgument",
-        "about": "The caller's own input was wrong: a malformed address or config, a message over the size limit.",
+        "about": "Something your app passed in was wrong: a badly written name, a message that is too long, or a scanned code that is old or of another kind. Or the call can't be made now, for example after `shutdown`.",
         "rust": "ErrorKind::InvalidArgument",
         "typescript": "\"invalidArgument\"",
         "swift": "ClientError.InvalidArgument",
@@ -260,7 +518,7 @@
       },
       {
         "name": "Internal",
-        "about": "A protocol or cryptographic failure, or a bug: worth reporting.",
+        "about": "Something went wrong that should not happen, in the SDK or in the server's answer. Please report it.",
         "rust": "ErrorKind::Internal",
         "typescript": "\"internal\"",
         "swift": "ClientError.Internal",

@@ -175,6 +175,57 @@ impl AccountStore {
         }
     }
 
+    /// Check a user's password under the sign-in throttle and change
+    /// nothing (increment 15). A wrong one is `Auth`, as at sign-in.
+    pub async fn check_password(
+        &self,
+        tenant: &TenantId,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .check_password_at(crate::current_unix(), tenant, identifier, password)
+                .map_err(StoreError::Auth),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .check_password(tenant, identifier, password)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Set a user's password without the current one (decision 0162,
+    /// increment 15): only for a caller that has checked the phone's account
+    /// key and recovery key. A weak new one is `Signup(WeakPassword)`; an
+    /// unknown user `Auth`.
+    pub async fn reset_password(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+        new: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .reset_password(tenant, username, new)
+                .map_err(|e| match e {
+                    PasswordChangeError::Auth(a) => StoreError::Auth(a),
+                    PasswordChangeError::WeakPassword => {
+                        StoreError::Signup(SignupError::WeakPassword)
+                    }
+                }),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .reset_password(tenant, username, new)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
     /// The tenant an API key belongs to, if any.
     pub async fn tenant_by_api_key(&self, api_key: &str) -> Result<Option<TenantId>, StoreError> {
         match self {

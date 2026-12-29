@@ -18,6 +18,10 @@ pub trait Journal: Send + Sync {
     /// acknowledgement it applied), as the request's frame, from `device`.
     /// Called under the relay's lock. Returns the record's sequence number.
     fn record_relay(&self, device: &DeviceAddr, request: &[u8]) -> u64;
+    /// Record a sealed item stored for `to` (metadata protection, M1): the
+    /// recipient and the item, never the sender. Called under the relay's
+    /// lock. Returns the record's sequence number.
+    fn record_sealed(&self, to: &DeviceAddr, item: &[u8]) -> u64;
     /// Resolve once every record up to `seq` is durable.
     fn durable(&self, seq: u64) -> Durable<'_>;
     /// The sequence number of the latest record made, of any kind, if any

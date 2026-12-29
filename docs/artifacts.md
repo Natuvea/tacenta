@@ -35,7 +35,8 @@ iOS and the iOS simulator, generates the Swift, assembles
    binary of the FFI crate, and the Cargo feature it needs pulled the whole
    generator (clap, goblin, the UDL parser, the templates) into the library
    an app links, about a fifth of it. It is `crates/uniffi-bindgen` now.
-4. **Zipped as SwiftPM wants a `binaryTarget`** (`ditto -c -k --keepParent`),
+4. **Zipped as SwiftPM wants a `binaryTarget`**, in a fixed order and with a
+   fixed date, so the same built files give the same zip and checksum,
    with `swift package compute-checksum` written beside it as
    `TacentaFFI.xcframework.zip.checksum`, a `SHA256SUMS`, and, when the
    signing key is in the environment, `TacentaFFI.xcframework.zip.asc`.
@@ -45,24 +46,20 @@ before, the xcframework 28 MB against 140 MB, and its zip 10 MB. The project's C
 workflow artifact, so the zip and its checksum exist for every commit;
 publishing them is the gated step below.
 
-Once hosted, `Package.swift` switches its `binaryTarget` from `path:` to
-
-```swift
-.binaryTarget(
-    name: "TacentaFFI",
-    url: "https://tacenta.com/dl/sdk/TacentaFFI-<version>.xcframework.zip",
-    checksum: "<the .checksum file's contents>"
-)
-```
-
-and SwiftPM refuses a download whose checksum differs.
+`bindings/swift/make-package.sh <version>` then writes the package an app
+installs from a web address, in `dist/package`: a `Package.swift` that names
+the zip's address and checksum, the Swift source and the notices. SwiftPM
+refuses a download whose checksum differs. The address of the package's own
+repository is one setting, `TACENTA_SWIFT_PACKAGE_URL`; the zip is a file of
+that repository's release for the version. `Package.swift` in `bindings/swift`
+stays as it is, for building from this repository.
 
 ## The `.aar`
 
 `bindings/android/build-aar.sh` builds the four ABIs' shared libraries
 (stripped by the profile), generates the Kotlin (which carries the one
 hand-written source, the inbound Flow, from `bindings/android/sugar`), and
-assembles `dist/tacenta.aar`, then writes
+assembles `dist/tacenta.aar` with the licence and notices inside, then writes
 `SHA256SUMS` and, with the key, `tacenta.aar.asc`. The CI `android-package`
 job keeps `dist/` as a workflow artifact.
 
@@ -86,21 +83,35 @@ Creating the key, once, by a person, is a manual release step.
 
 ## Maven Central
 
-Publishing the `.aar` there needs, beyond the signature, a Central Portal
-account, a verified namespace, a user token, and a POM carrying the licence
-Central requires — none of which is engineering, and all of which wait on the
-licensing decision. The step-by-step is kept in an internal release runbook; the Gradle side
-(the `maven-publish` and signing plugins on `lib`) is a small change made only
-once those exist, so that nothing here suggests a package that cannot yet be
-published.
+`bindings/android/lib/build.gradle.kts` describes the package,
+`com.tacenta:tacenta-android`, with Gradle's own `maven-publish` and `signing`
+plugins. `./gradlew :lib:publishReleasePublicationToFolderRepository` writes it
+to `lib/build/maven`, a folder on this computer: the `.aar`, the sources, a
+documentation jar and the POM, signed when the key above is in the
+environment. The `.aar` carries the rules an app's shrinker (R8) needs
+(`consumer-rules.pro`), so an app adds none.
 
-## What stays gated
+## Tried from outside
 
-Everything above is built by the project's CI. Hosting the zip and the `.aar`, and
-pushing to Maven Central, are publications and wait on the licensing
-decision (decision 0090). The day it opens, the release
-workflow gains an upload of `dist/` beside the CLI binaries, `Package.swift`
-takes the URL and checksum, and the Gradle publication is added. The
-human-gated steps that open it — the licensing decision, the Maven Central
-account and namespace, and the GPG key — are handled as manual release
-steps.
+`tooling/outside/` has one script for each package. Each makes a new project
+in an empty folder, uses the package as a developer would, and runs or
+inspects the result. The project's CI runs all four.
+
+| Script | What it does | What it does not show |
+|---|---|---|
+| `npm.sh` | installs the tarball, type-checks the README's first chat, runs a program | a sign-in |
+| `android.sh` | builds a release app shrunk by R8, checks that every native call kept its name | the app running on a phone |
+| `swift.sh` | installs by address and version, checks the checksum, runs a program | the download itself, or an iPhone |
+| `rust.sh` | builds and starts `examples/chat.rs` from a git address | a sign-in |
+
+## Uploading
+
+`tooling/publish-package.sh npm|android|swift <version>` builds one package,
+tries it from outside and stops. With `--upload` it uploads it too. A person
+starts it; no workflow does, and the server's deploy does not touch it. It
+refuses a version that is not the tree's and a nightly compiler, and before an
+upload also a tree that is not clean and at the tag. Its first lines say what
+each upload needs. The Rust crate is used from the git repository, and is not
+uploaded.
+
+Nothing has been uploaded yet.

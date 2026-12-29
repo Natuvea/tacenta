@@ -2,7 +2,10 @@
 // and gateway from target/debug: `tacenta try KEY`, then `tacenta chat KEY`
 // with one typed line, over TCP and over the WebSocket carriage, for each CLI
 // named. Name the CLI being released and the one users already have
-// installed: both must pass against this server.
+// installed: both must pass against this server. Since increment 17 a
+// published CLI signs in only as a phone's computer, which needs a person
+// and a phone; build the one named here with `--features test-accounts`,
+// which makes throwaway accounts with no phone (test builds only).
 //
 //   node harness/quickstart.mjs [<cli> ...]     (default target/debug/tacenta)
 //
@@ -26,7 +29,7 @@ const freePort = () => new Promise((r) => { const s = net.createServer().listen(
 const ports = {};
 for (const k of ["DIRECTORY", "RELAY", "ACCOUNTS", "PROVISIONING"]) ports[`TACENTA_${k}_PORT`] = String(await freePort());
 const gw = await freePort();
-const env = { ...process.env, ...ports, TACENTA_BIND: "127.0.0.1" };
+const env = { ...process.env, ...ports, TACENTA_BIND: "127.0.0.1", TACENTA_TENANT_SIGNUP: "open" };
 children.push(spawn(path.join(repo, "target/debug/tacenta-server"), [], { env, stdio: "ignore" }));
 children.push(spawn(path.join(repo, "target/debug/tacenta-gateway"), [], { env: { ...env, GATEWAY_BIND: `127.0.0.1:${gw}`, GATEWAY_DIRECTORY_UPGRADES_PER_HOUR: "1000000" }, stdio: "ignore" }));
 const server = `127.0.0.1:${gw}`;

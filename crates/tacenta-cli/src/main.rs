@@ -1,20 +1,27 @@
 //! The `tacenta` CLI.
 //!
 //! ```text
-//!   tacenta try [<api-key>]              send a test message round trip
-//!   tacenta chat [<api-key>]             echo chat, each step shown
-//!   tacenta chat --as <name> [--to <n>]  two-terminal chat between two users
+//!   tacenta try [<api-key>] [--to <friend>]   sign this terminal in as your phone's computer, then chat
+//!   tacenta chat [<api-key>] [--to <friend>]  the same, from the "chat" step of the guide
 //!   tacenta context create <name>        save an API key and make it active
 //!   tacenta context list|use|active|delete
 //!   tacenta keys create [--label <text>] mint a tenant API key
 //!   tacenta keys list|revoke <prefix>
+//!   tacenta init <language> [dir]        scaffold an app with the key in place
+//!   tacenta qr [<code>]                  draw an app's code for a phone to scan
 //! ```
 //!
-//! `try` signs up two throwaway users in your tenant, sends an end-to-end
-//! encrypted message from one to the other, and echoes it back — a full round
-//! trip between two of your own users, with the encryption on your machine.
+//! Every account is a phone's (decision 0162, G6), so `try` and `chat` never
+//! make one: you make your account in the phone app, and this terminal signs
+//! in as its computer. It shows a code for the phone to scan and six numbers
+//! to type on it, then chats with a friend the phone has checked (`phone.rs`).
+//! On a computer whose security chip can hold the key, it stays signed in,
+//! opened with a PIN (Linux and Windows, the TPM) or a finger (a Mac with
+//! Touch ID) (`keep.rs`); `--fresh` forgets that.
+//! A test build (`--features test-accounts`) keeps the old round trip
+//! between two accounts with no phone, for the conformance run only.
 //!
-//! It resolves the tenant API key from, in order: the inline argument, the
+//! `try` and `chat` resolve the tenant API key from, in order: the inline argument, the
 //! `TACENTA_API_KEY` environment variable, then the active context saved with
 //! `tacenta context create`.
 //!
@@ -34,7 +41,9 @@
 //!   `keys` posts there, and `try`/`chat` fetch the service document from
 //!   there. A gateway run with no `GATEWAY_SERVICE_HOST` publishes a loopback
 //!   document, so `cargo run -p tacenta-server` and `cargo run -p
-//!   tacenta-gateway` are the whole local setup.
+//!   tacenta-gateway` are the whole local setup for `try` and `chat` (with
+//!   `TACENTA_TENANT_SIGNUP=open` on the server, to make a tenant). `keys`
+//!   needs both built with the `postgres` feature, on one database.
 //!
 //! `TACENTA_TRANSPORT=websocket` makes `try` and `chat` reach the services
 //! over the document's WebSocket carriage (`/v1/ws/...` on the gateway)
@@ -48,14 +57,17 @@ mod cache;
 mod config;
 mod gateway;
 mod init;
+mod keep;
+#[cfg(not(feature = "test-accounts"))]
+mod phone;
+mod qr;
+#[cfg(feature = "test-accounts")]
+mod test_accounts;
+// The test build has no phone journey, so draws no codes.
 
-use std::collections::VecDeque;
 use std::io::Write as _;
 
-use rand::{RngCore as _, TryRngCore as _};
-use tacenta_client::{ClientTls, Engine as Client, TenantHandle as Tacenta};
-
-const MESSAGE: &[u8] = b"hello from tacenta";
+use tacenta_client::{ClientTls, TenantHandle as Tacenta};
 
 #[tokio::main]
 async fn main() {
@@ -68,115 +80,23 @@ async fn main() {
 async fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
-        Some("try") => try_cmd(args.next()).await,
-        Some("chat") => chat_cmd(args).await,
+        #[cfg(not(feature = "test-accounts"))]
+        Some("try") => phone::link_cmd(args, 3).await,
+        #[cfg(not(feature = "test-accounts"))]
+        Some("chat") => phone::link_cmd(args, 4).await,
+        #[cfg(feature = "test-accounts")]
+        Some("try") => test_accounts::try_cmd(args.next()).await,
+        #[cfg(feature = "test-accounts")]
+        Some("chat") => test_accounts::chat_cmd(args).await,
         Some("context") | Some("ctx") => context_cmd(args),
         Some("keys") => keys_cmd(args).await,
         Some("init") => init_cmd(args),
+        Some("qr") => qr::qr_cmd(args),
         None | Some("help") | Some("-h") | Some("--help") => {
             print_help();
             Ok(())
         }
         Some(other) => Err(format!("unknown command '{other}'. run `tacenta help`")),
-    }
-}
-
-// --- try: the round trip -----------------------------------------------------
-
-async fn try_cmd(explicit_key: Option<String>) -> Result<(), String> {
-    let api_key = resolve_key(explicit_key)?;
-    let tenant = tenant(&api_key).await?;
-
-    print_journey(3);
-
-    // Two fresh throwaway users each run, so re-running never collides with a
-    // device already bound under trust-on-first-use.
-    let sender = Cred::random("you");
-    let responder = Cred::random("echo");
-
-    eprintln!(
-        "  signing up two users in your tenant: {} and {}...",
-        sender.name, responder.name
-    );
-    let mut you = provision(&tenant, &sender).await?;
-    let mut echo = provision(&tenant, &responder).await?;
-    let (mut you_pending, mut echo_pending) = (VecDeque::new(), VecDeque::new());
-
-    // The sender finds the responder in the tenant directory and sends. `find`
-    // returns the responder's device address and primes the session.
-    eprintln!(
-        "  {} is sending an encrypted message to {}...",
-        sender.name, responder.name
-    );
-    let target = you
-        .find(&responder.name)
-        .await
-        .map_err(friendly)?
-        .ok_or_else(|| format!("could not find {} in your tenant", responder.name))?;
-    you.send(&target.address, MESSAGE).await.map_err(friendly)?;
-    println!("  → {} sent \"{}\"", sender.name, text(MESSAGE));
-
-    // The responder receives it and echoes it straight back on the same session.
-    let incoming = wait_for_message(&mut echo, &mut echo_pending).await?;
-    echo.send(&incoming.from, &incoming.plaintext)
-        .await
-        .map_err(friendly)?;
-    println!("  ↔ {} received it and echoed it back", responder.name);
-
-    // The sender reads the reply — decrypted locally.
-    let reply = wait_for_message(&mut you, &mut you_pending).await?;
-    println!(
-        "  ← {} got \"{}\" back, decrypted on your device",
-        sender.name,
-        text(&reply.plaintext),
-    );
-    println!("\n  end to end: both users are yours, and the server only ever saw ciphertext.");
-    // Lead with an action, not links: the round trip is the moment of most
-    // intent, and `tacenta chat` lets you keep using it with your own words
-    // before the harder step of writing app code.
-    println!("\n  next:");
-    println!("    chat with your own words   tacenta chat");
-    println!("    build it into an app       https://tacenta.com/sdk/");
-    println!("    what is proven             https://tacenta.com/assurance/");
-    println!("    tell us what broke         https://tacenta.com/sdk/#feedback");
-    Ok(())
-}
-
-// --- chat: interactive, the rung between `try` and an SDK integration --------
-
-/// `tacenta chat` in two shapes:
-///
-/// - no `--as`: an echo chat that narrates each step (entered, encrypted, sent,
-///   received, decrypted) so the encryption is *visible* — the teaching demo.
-/// - `--as <name> [--to <name>]`: a real two-terminal chat between two of your
-///   own users. One side names the other with `--to`; the other learns its peer
-///   from the first message it receives.
-///
-/// Either way *you* type the messages, which is the "now what?" that `try`'s
-/// canned round trip leaves unanswered.
-async fn chat_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut as_name: Option<String> = None;
-    let mut to_name: Option<String> = None;
-    let mut key: Option<String> = None;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--as" => as_name = Some(args.next().ok_or("--as needs a name")?),
-            "--to" => to_name = Some(args.next().ok_or("--to needs a name")?),
-            other if !other.starts_with('-') && key.is_none() => key = Some(other.to_owned()),
-            other => return Err(format!("unexpected argument '{other}'")),
-        }
-    }
-    if to_name.is_some() && as_name.is_none() {
-        return Err(
-            "--to needs --as: name yourself first, e.g. `tacenta chat --as me --to them`".into(),
-        );
-    }
-    let api_key = resolve_key(key)?;
-    let tenant = tenant(&api_key).await?;
-
-    match as_name {
-        None => chat_echo(&tenant).await,
-        Some(name) => chat_peer(&tenant, &name, to_name).await,
     }
 }
 
@@ -246,189 +166,6 @@ fn print_journey(here: usize) {
         .collect();
     eprintln!("  step {here} of 5:  {}", mapped.join("  ·  "));
     eprintln!();
-}
-
-/// The echo demo: type a line, watch it go through every step. Turn-based, so
-/// the whole round trip can be narrated in order.
-async fn chat_echo(tenant: &Tacenta) -> Result<(), String> {
-    print_journey(4);
-    let sender = Cred::random("you");
-    let responder = Cred::random("echo");
-    eprintln!(
-        "  signing you in as {} and starting an echo bot ({}), both users in your tenant...",
-        sender.name, responder.name
-    );
-    let mut you = provision(tenant, &sender).await?;
-    let mut echo = provision(tenant, &responder).await?;
-    let (mut you_pending, mut echo_pending) = (VecDeque::new(), VecDeque::new());
-    let target = you
-        .find(&responder.name)
-        .await
-        .map_err(friendly)?
-        .ok_or_else(|| format!("could not find {} in your tenant", responder.name))?;
-
-    eprintln!();
-    eprintln!("  chatting with an echo bot. each line is shown at every step, so you");
-    eprintln!("  can see the encryption happen. ctrl-d or /quit to leave.");
-    eprintln!();
-
-    let stdin = std::io::stdin();
-    loop {
-        print!("  > ");
-        std::io::stdout()
-            .flush()
-            .map_err(|e| format!("could not write to stdout: {e}"))?;
-
-        let mut line = String::new();
-        let n = stdin
-            .read_line(&mut line)
-            .map_err(|e| format!("could not read input: {e}"))?;
-        if n == 0 {
-            eprintln!("\n  (end of input)");
-            break; // ctrl-d
-        }
-        let msg = line.trim_end_matches(['\n', '\r']);
-        let trimmed = msg.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "/quit" || trimmed == "/exit" {
-            break;
-        }
-
-        // Each step, spelled out. It is honest: this is literally the pipeline.
-        println!("    entered      {}", text(msg.as_bytes()));
-        you.send(&target.address, msg.as_bytes())
-            .await
-            .map_err(friendly)?;
-        println!("    encrypted →  sent as ciphertext (all the server sees)");
-
-        match wait_for_message(&mut echo, &mut echo_pending).await {
-            Ok(incoming) => {
-                if let Err(e) = echo.send(&incoming.from, &incoming.plaintext).await {
-                    eprintln!("  ! the echo bot could not reply: {}", friendly(e));
-                    continue;
-                }
-            }
-            Err(e) => {
-                eprintln!("  ! the echo bot did not receive it: {e}");
-                continue;
-            }
-        }
-
-        match wait_for_message(&mut you, &mut you_pending).await {
-            Ok(reply) => {
-                println!("    received  ←  ciphertext came back");
-                println!("    decrypted    {}", text(&reply.plaintext));
-            }
-            Err(e) => eprintln!("  ! no reply came back: {e}"),
-        }
-    }
-    print_chat_next();
-    Ok(())
-}
-
-/// A real two-terminal chat between two of your own users. `receive` blocks, so
-/// stdin is read on a side thread and fed through a channel while the main loop
-/// polls [`Engine::drain`](tacenta_client::Engine::drain) for incoming mail
-/// between sends — that is how one process both listens and lets you type.
-///
-/// Terminal echo and incoming lines interleave without raw-mode terminal
-/// control; a polished TUI is a later step. What matters here is that it is a
-/// genuine session between two devices, not a puppeted one.
-async fn chat_peer(tenant: &Tacenta, as_name: &str, to_name: Option<String>) -> Result<(), String> {
-    print_journey(4);
-    // A random suffix keeps names unique, so re-running never collides with a
-    // device already bound under trust-on-first-use.
-    let me_cred = Cred::random(as_name);
-    eprintln!("  signing you in as {}...", me_cred.name);
-    let mut me = provision(tenant, &me_cred).await?;
-
-    // With `--to`, resolve the peer now and speak first. Without it, wait to
-    // learn the peer from whoever messages us.
-    let mut peer = None;
-    if let Some(to) = &to_name {
-        let contact = me.find(to).await.map_err(friendly)?.ok_or_else(|| {
-            format!(
-                "could not find '{to}' — is the other terminal running, and is that its exact name?"
-            )
-        })?;
-        peer = Some(contact.address);
-    }
-
-    eprintln!();
-    eprintln!(
-        "  you are {}. messages are end-to-end encrypted; the server routes only",
-        me_cred.name
-    );
-    eprintln!("  ciphertext. ctrl-d or /quit to leave.");
-    if peer.is_none() {
-        eprintln!();
-        eprintln!("  open another terminal and run:");
-        eprintln!("      tacenta chat --as <name> --to {}", me_cred.name);
-    }
-    eprintln!();
-
-    // stdin blocks, so read it off-thread and hand lines to the loop.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        loop {
-            let mut line = String::new();
-            match stdin.read_line(&mut line) {
-                Ok(0) | Err(_) => break, // EOF or error drops tx, closing the channel
-                Ok(_) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    'chat: loop {
-        // Send anything typed since the last tick.
-        loop {
-            match rx.try_recv() {
-                Ok(line) => {
-                    let msg = line.trim_end_matches(['\n', '\r']);
-                    let trimmed = msg.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if trimmed == "/quit" || trimmed == "/exit" {
-                        break 'chat;
-                    }
-                    match &peer {
-                        Some(addr) => {
-                            me.send(addr, msg.as_bytes()).await.map_err(friendly)?;
-                            println!("    → sent (encrypted)");
-                        }
-                        None => {
-                            eprintln!("  (no one connected yet — waiting for the other terminal)")
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'chat, // stdin closed
-            }
-        }
-
-        // Check for incoming; learn the peer from the first message.
-        for msg in me.drain().await.map_err(friendly)? {
-            let who = msg.from.user.clone();
-            println!("  ← {}: {}", who, text(&msg.plaintext));
-            if peer.is_none() {
-                eprintln!("  (connected to {who})");
-                peer = Some(msg.from.clone());
-            }
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
-
-    print_chat_next();
-    Ok(())
 }
 
 /// Resolve the tenant API key: inline argument, then `TACENTA_API_KEY`, then the
@@ -657,9 +394,9 @@ fn print_help() {
         "tacenta - end-to-end encrypted messaging\n\
          \n\
          usage:\n\
-        \x20 tacenta try [<api-key>]          send a test message round trip\n\
-        \x20 tacenta chat [<api-key>]         echo chat, each step shown\n\
-        \x20 tacenta chat --as <name>         two-terminal chat (other side --to)\n\
+        \x20 tacenta try [<api-key>]          sign in as your phone's computer, chat\n\
+        \x20 tacenta chat [<api-key>]         the same; --to <friend> picks who,\n\
+        \x20                                  --fresh forgets this computer's sign-in\n\
         \x20 tacenta context create <name>    save an API key and make it active\n\
         \x20 tacenta context list             list saved contexts\n\
         \x20 tacenta context use <name>       switch the active context\n\
@@ -669,7 +406,12 @@ fn print_help() {
         \x20 tacenta keys list                list the tenant's keys\n\
         \x20 tacenta keys revoke <prefix>     revoke a tenant key\n\
         \x20 tacenta init <language> [dir]    scaffold an app with your key in place\n\
+        \x20 tacenta qr [<code>]             draw an app's code for a phone to scan\n\
          \n\
+         Make your account in the Tacenta phone app first: `try` and `chat`\n\
+         sign this terminal in as its computer, with a code your phone scans.\n\
+         It stays signed in with a PIN (Linux and Windows, with a TPM chip)\n\
+         or your finger (a Mac with Touch ID).\n\
          `try` and `init` take the key from the inline argument (`--api-key`\n\
          for init), then TACENTA_API_KEY, then the active context. `init`\n\
          knows typescript, swift, kotlin and rust. `keys` prompts for the tenant's email and\n\
@@ -720,8 +462,7 @@ fn init_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         "  your API key is in {} (owner-only, git-ignored), not in the source.",
         init::KEY_FILE
     );
-    eprintln!("  the README says how to build the SDK from a checkout and run the sample;");
-    eprintln!("  there is no package to install yet, so that is the install line for now.");
+    eprintln!("  the README says how to build the SDK from a checkout and run the sample.");
     println!("\n  next:");
     println!(
         "    build and run it          see {}/README.md",
@@ -733,69 +474,6 @@ fn init_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 }
 
 // --- helpers -----------------------------------------------------------------
-
-/// A throwaway account: a random username under `prefix` and a random password.
-struct Cred {
-    name: String,
-    password: String,
-}
-
-impl Cred {
-    fn random(prefix: &str) -> Cred {
-        let mut seed = [0u8; 4];
-        rand::rngs::OsRng.unwrap_err().fill_bytes(&mut seed);
-        let name = format!("{prefix}-{:08x}", u32::from_le_bytes(seed));
-        let mut p = [0u8; 16];
-        rand::rngs::OsRng.unwrap_err().fill_bytes(&mut p);
-        let password = p.iter().map(|b| format!("{b:02x}")).collect();
-        Cred { name, password }
-    }
-}
-
-/// Sign up a throwaway user in the tenant and sign in, returning a connected
-/// client. Where the services are is the tenant handle's business.
-async fn provision(tenant: &Tacenta, cred: &Cred) -> Result<Client, String> {
-    tenant
-        .sign_up(&cred.name, &cred.password)
-        .await
-        .map_err(friendly)?;
-    tenant
-        .sign_in(&cred.name, &cred.password)
-        .await
-        .map_err(friendly)
-}
-
-/// The next message for `client`, waiting up to 15 s. A delivery can carry
-/// more than one message; the rest wait in `pending` for the next call rather
-/// than being dropped. (A late message can therefore show up under a later
-/// line of the chat, which is better than losing it.)
-///
-/// `receive` blocks until mail arrives, so bound it with a timeout — otherwise a
-/// message that never comes would hang the command forever.
-async fn wait_for_message(
-    client: &mut Client,
-    pending: &mut VecDeque<tacenta_client::Received>,
-) -> Result<tacenta_client::Received, String> {
-    if let Some(message) = pending.pop_front() {
-        return Ok(message);
-    }
-    let wait = std::time::Duration::from_secs(15);
-    match tokio::time::timeout(wait, client.receive()).await {
-        Ok(Ok(batch)) => {
-            pending.extend(batch);
-            pending
-                .pop_front()
-                .ok_or_else(|| "the delivery was empty".to_owned())
-        }
-        Ok(Err(e)) => Err(friendly(e)),
-        Err(_) => Err("no message arrived within 15s".into()),
-    }
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 fn friendly(e: tacenta_client::Error) -> String {
     format!("{e}")
 }

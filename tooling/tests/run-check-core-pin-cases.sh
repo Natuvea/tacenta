@@ -86,7 +86,7 @@ expect_fail() {
     printf '%s\n' "$out" >&2
     return 1
   fi
-  if ! printf '%s' "$out" | grep -qF -- "$needle"; then
+  if ! grep -qF -- "$needle" <<<"$out"; then
     echo "WRONG  $name: refused, but not for '$needle':" >&2
     printf '  %s\n' "$out" >&2
     return 1
@@ -339,7 +339,7 @@ live_fail() {
 }
 
 pr_head="$(git ls-remote "https://github.com/$repo" refs/pull/207/head 2>/dev/null | cut -f1)" || true
-if ! printf '%s' "$pr_head" | grep -qE '^[0-9a-f]{40}$'; then
+if ! grep -qE '^[0-9a-f]{40}$' <<<"$pr_head"; then
   live_fail "could not resolve refs/pull/207/head of $repo with git ls-remote"
 fi
 if [ "$pr_head" = "$pin" ]; then
@@ -370,7 +370,7 @@ if [ "$rc" -eq 0 ]; then
   printf '  %s\n' "$out" >&2
   exit 1
 fi
-if ! printf '%s' "$out" | grep -qF "is not on $repo main"; then
+if ! grep -qF "is not on $repo main" <<<"$out"; then
   echo "WRONG  live-pull-request-head: refused, but not because it is off main:" >&2
   printf '  %s\n' "$out" >&2
   exit 1

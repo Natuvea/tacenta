@@ -3,7 +3,7 @@
 The Tacenta client, packaged as an Android library (`.aar`). It wraps
 [`tacenta-ffi`](../../crates/tacenta-ffi) (UniFFI) so an app depends on
 end-to-end-encrypted messaging with one artifact, the Kotlin counterpart of the
-[Swift SDK](../swift) (decision record 0052).
+[Swift SDK](../swift).
 
 ## Build
 
@@ -34,13 +34,14 @@ Two things had to be fixed to get there, both worth knowing:
   cosmetic and is not always installed. The recipe is `generate-kotlin.sh`,
   shared with the conformance run.
 
-`conformance/` is the release conformance run's Kotlin head (decision 0090): a JVM program over the same generated Kotlin, bound through JNA to
-the FFI library built for the host, so it needs no emulator. From this
-directory, after `generate-kotlin.sh debug target/kotlin` at the repository
-root:
+`conformance/` is the Kotlin part of the check run on each release: a JVM
+program over the same generated Kotlin, bound through JNA to the FFI library
+built for the host, so it needs no emulator. Its two users have no phone, which
+only the test build allows. From this directory, after `generate-kotlin.sh
+debug target/kotlin harness` at the repository root:
 
 ```bash
-TACENTA_API_KEY=tct_your_key_here ./gradlew -p conformance -q run
+TACENTA_HARNESS=1 TACENTA_API_KEY=tct_your_key_here ./gradlew -p conformance -q run
 ```
 
 `TACENTA_SERVER` points it at another server. The `android-package` job in
@@ -48,37 +49,89 @@ the project's private CI compiles it against the `.aar`'s Kotlin on every push.
 
 ## Use it
 
-Once built, an app declares the `.aar` and uses the same surface the other
-heads expose (decision 0157): a `Tenant` per tenant (`connect`, `signUp`,
-`signIn`), and the `Client` it hands out (`address`, `find`, `send`,
-`messages`, `changePassword`, `shutdown`). Delivery, resends, reconnecting, saving the state
-and recovering from an older copy of it happen inside. No host or port
-appears in an app: the tenant discovers the services from the server's
-document (decision 0090).
+The package is not on Maven Central yet. Build it, then put it in a folder an
+app can read, `lib/build/maven` here:
+
+```bash
+./build-aar.sh
+./gradlew :lib:publishReleasePublicationToFolderRepository
+```
+
+In your app, name the folder in `settings.gradle.kts`, beside `google()` and
+`mavenCentral()`, and the package in `app/build.gradle.kts`:
+
+```kotlin
+maven { url = uri("/path/to/tacenta/bindings/android/lib/build/maven") }
+```
+
+```kotlin
+implementation("com.tacenta:tacenta-android:<version>")
+```
+
+`<version>` is the one in `lib/build.gradle.kts`.
+
+It brings the other libraries it needs, and the rules for an app that shrinks
+its code (R8), so you add none.
+
+Your app makes an account in your own organisation with `signUp`, as below. To
+try things out with a friend's phone, or to have a phone for a computer to
+join, build the example app with your API key
+([apps/README.md](../../apps/README.md)). An app built with another key makes
+accounts in another organisation.
+
+An app uses the same surface the other
+languages have (`sdk/SURFACE.md`). Every account is a phone's: the account key
+lives in the Android Keystore, StrongBox where the phone has it, and signs
+after the owner's face or finger. A `Tenant` per tenant signs the phone up
+(`signUp`, then `signIn` at later starts); `client.contacts()` checks friends,
+and a message goes only to someone checked; `client.devices()` adds the
+person's computer, backs the secret words up and moves the account to a new
+phone. Delivery, resends, reconnecting, saving the state and recovering from an
+older copy of it happen inside. No host or port appears in an app: the tenant
+discovers the services from the server's document.
 
 ```kotlin
 // Every call that touches the network is a suspend fun.
 val tenant = Tenant.connect(apiKey)
-tenant.signUp("alice", password)
 val keep = KeepState(fileStateSink(File(context.filesDir, "alice.state").path),
                      KeystoreSecureStore(context, "alice"))
-val client = tenant.signIn("alice", password, keep)
+val key = KeystoreAccountSigner.create(context, "alice", prompt)
+// The password is the one the person picks for their computer.
+val client = tenant.signUp("alice", computerPassword, keep, key)
+// At the next start: tenant.signIn("alice", keep)
 
-client.find("bob")?.let { bob ->
-    val sent = client.send(bob, Content.Text("hello"))
-    showSent(sent)
-}
-
+// Read what arrives from the start, before you send.
 scope.launch {
-    client.messages().asFlow().collect { item ->
-        when (item) {
-            is Incoming.Message -> store(item.id, item.from, item.content)
-            is Incoming.Unreadable -> tellUser("a message from ${item.from.user} could not be read")
-            is Incoming.Delivered -> showDelivered(item.id)
-            is Incoming.SessionsReset -> showQuietLine("Some earlier messages can't be shown on this phone.")
+    try {
+        client.messages().asFlow().collect { item ->
+            when (item) {
+                // Someone wrote to you.
+                is Incoming.Message -> store(item.id, item.from, item.content)
+                // You wrote it on your other device.
+                is Incoming.Sent -> storeMine(item.id, item.to, item.content)
+                // It arrived.
+                is Incoming.Delivered -> showDelivered(item.id)
+                is Incoming.Unreadable ->
+                    // From yourself, so not a friend's: no chat to open.
+                    if (item.from == client.address().user)
+                        showQuietLine("Some messages you sent from your computer may be missing here.")
+                    else tellUser("a message from ${item.from} could not be read")
+                is Incoming.SessionsReset -> showQuietLine("Some earlier messages can't be shown on this phone.")
+            }
         }
+    } catch (e: ClientException) {
+        // The network was away for long, say. Start this loop again to go on.
+        showQuietLine("Messages can't come in now: ${e.message}")
     }
 }
+
+// Show your code, scan theirs.
+val check = client.contacts().check("bob")
+showQrCode(check.code())
+check.scan(scanQrCode())
+check.confirm(Met.IN_PERSON)
+val sent = client.send(check.user(), Content.Text("hello"))
+showSent(sent)
 ```
 
 A self-hosted server is `Tenant.connect(apiKey, "chat.example.org")`. A
@@ -123,18 +176,17 @@ account on the device and one process at a time. Its on-device tests run with
 `./gradlew -p lib connectedAndroidTest` against an emulator or a device. You
 can still implement the generated `SecureStore` interface yourself.
 
-What this store does and does not defend against, stated plainly: the
-sealed files live in app-private storage, in the same class as the state file
-they guard. It defeats a rewrite or rollback of the state file alone, which
-is the common case (a backup restored, a sync tool, a copied directory). An
-attacker with full write access to the app's private storage can put back
-older copies of these files together with an older state; Android gives apps
-no hardware rollback-resistant counter to close that. Decision 0078's status
-records the same limit.
+What this store does and does not defend against, stated plainly: the sealed
+files live in app-private storage, in the same class as the state file they
+guard. It defeats a rewrite or rollback of the state file alone, which is the
+common case (a backup restored, a sync tool, a copied directory). An attacker
+with full write access to the app's private storage can put back older copies
+of these files together with an older state; Android gives apps no hardware
+rollback-resistant counter to close that.
 
 ## What a message carries
 
-A message carries one kind of content (decision 0159), and the server cannot
+A message carries one kind of content, and the server cannot
 see which: it travels inside the encryption.
 
 | Kind | Fields | Rules |
@@ -151,8 +203,8 @@ the app to show, and a payment request is data the app acts on itself. The
 accuracy, label, memo and reference may be left out.
 
 ```kotlin
-client.send(bob, Content.Location(51.5007, -0.1246, null, "Westminster"))
-client.send(bob, Content.PaymentRequest(1250uL, "EUR", "dinner", null))
+client.send("bob", Content.Location(51.5007, -0.1246, null, "Westminster"))
+client.send("bob", Content.PaymentRequest(1250uL, "EUR", "dinner", null))
 
 when (val content = message.content) {
     is Content.Text -> showText(content.text)
@@ -165,21 +217,41 @@ when (val content = message.content) {
 
 ## What arrives
 
-`messages()` yields, in order, each message (`Incoming.Message`, with `from`,
-`content` and `id`) and a notice (`Incoming.Unreadable`, with `from`) when a
-message from someone reached this device but cannot be read here, for
-example after an older copy of the state was put back. The notice comes
-once per sender until one of their messages reads again; tell the user, and
-the conversation goes on with the next message either way.
+`messages()` gives you what happens, in order:
 
-`Incoming.Delivered`, with `to` and `id`, says a message this device sent
-has arrived on the recipient's device: `id` is what `send` returned. Until
-it comes, the message is on its way; the server keeps it until the
-recipient's device takes it, so there is no "failed" after `send` returns.
+- `Incoming.Message`, with `from`, `content` and `id`: someone wrote to you.
+- `Incoming.Sent`, with `to`, `content` and `id`: you wrote it on your other
+  device.
+- `Incoming.Delivered`, with `to` and `id`: it arrived.
+
+`from` and `to` are people, `tenant/name`. `send` takes a person too, so
+`send(item.from, ...)` answers a message, and `"bob"` alone is someone in your
+own tenant. You never name a device: a message reaches the person's phone,
+and their computer if they have one. Your own name is refused with
+`InvalidArgument`.
+
+Show an `Incoming.Sent` item in `to`'s chat as your own message, with no
+alert. Its `id` is what `send` returned on the other device, and it can come
+again after a restart, so store it by `id`. It does not say that the friend
+has the message: only the device that sent it is told that.
+
+`Incoming.Unreadable`, with `from`, is a notice that comes when a message
+from someone reached this device but cannot be read here, for example after an
+older copy of the state was put back. It comes once for each device of the
+sender, until a message from that device reads again; tell the user, and the
+conversation goes on with the next message either way. If `from` is this user
+(`client.address().user`), some messages they sent from their other device may
+be missing here, and it comes again when more may be. Say so in one line, and
+open no chat with themselves.
+
+`Incoming.Delivered` says a message this device sent has arrived on one of
+the friend's devices: `id` is what `send` returned. It comes once for each
+device they have, with the same `id`. Until it comes, the message is on its
+way; the server keeps it until the recipient's device takes it, so there is no "failed" after `send` returns.
 Like a message, it comes again after a restart if the app stopped before
 asking for the next item, so mark the message delivered by `id`. While too
 many sent messages are still waiting for theirs, `send` is refused with
-`RateLimited` and nothing is sent; try again later (decision 0166).
+`RateLimited` and nothing is sent; try again later.
 
 `Incoming.SessionsReset` comes first, before anything else, when signing in
 discarded this device's conversations: its saved state was found older than
@@ -199,6 +271,17 @@ Run one collector per client. A waiting collector does not hold the client:
 a `send` goes through meanwhile. `shutdown()` ends the flow and refuses later
 calls.
 
+On a phone, call `pause()` when the app goes to the background and `resume()`
+when it comes back or a push wakes it. Paused, the phone counts as gone, so
+the server wakes it by push; the flow waits quietly, a message for which
+`send` returned is kept until `resume()`, and a step the person has not finished
+(a check, a backup, a link) goes on afterwards. The first message to a friend
+after the app starts, or to a device they just added, may need the server: that
+send may fail as `Network`, and then nothing is kept.
+Do not use `shutdown()` for this: it ends those steps. The step's object must outlive a turned phone and a tapped
+notification too: the reference app has one activity that is never made
+again (`launchMode`, `configChanges` in its manifest).
+
 Once `send` returns, the message is kept and resent until the recipient's
 device confirms it: do not send it again, even after a network error. A
 `send` the app cancels has an unknown outcome: the SDK finishes it, but the
@@ -207,17 +290,24 @@ result is not delivered, and sending again may deliver it twice.
 ## Errors
 
 Every call throws `ClientException`, a sealed class with one subclass per
-kind and the detail in `reason`. The kinds are the same on every head and
-described in `sdk/SURFACE.md`; a subclass may be added, so `when` with an
-`else`. A `SecureStore` implementation should throw
+kind and the detail in `reason`. `sdk/SURFACE.md` says what each kind means
+and what to do. A subclass may be added, so `when` with an `else`.
+
+`DeviceNotSecureEnough` means there is something to turn on (its `reason` is
+one of `DeviceNotSecureEnoughReason`). `DeviceLockChanged` means that the
+faces, fingers or screen lock changed and the account key no longer works: the
+person's 13 words bring the account back.
+
+A `SecureStore` implementation should throw
 `ClientException.State`, or `ClientException.StoreUnavailable` when the
-Keystore cannot be reached yet; anything else it throws is reported as
-`State`, with the reason.
+Keystore cannot be reached yet. `DeviceNotSecureEnough` and
+`DeviceLockChanged` reach the app as they are; anything else it throws is
+reported as `State`, with the reason.
 
 ```kotlin
 try {
-    tenant.signIn("alice", password, keep)
+    tenant.signIn("alice", keep)
 } catch (e: ClientException.SignInRefused) {
-    showPasswordPrompt()
+    showMovedAway()
 }
 ```

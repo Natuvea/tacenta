@@ -46,7 +46,9 @@ expect_fail() {
     echo "WRONG  $name: expected refusal ($expect), was accepted" >&2
     return 1
   fi
-  if ! printf '%s' "$out" | grep -qF -- "$expect"; then
+  # A here-string, not a pipe: with pipefail, grep -q exiting at the first
+  # match can kill printf with SIGPIPE and turn a match into a failure.
+  if ! grep -qF -- "$expect" <<<"$out"; then
     echo "WRONG  $name: refused, but not for '$expect':" >&2
     printf '  %s\n' "$out" >&2
     return 1

@@ -25,6 +25,7 @@ async fn the_server_serves_the_account_endpoint() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();

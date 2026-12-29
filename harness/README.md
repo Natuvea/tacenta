@@ -3,7 +3,8 @@
 Every head drives one real server through the same operations, and every
 ordered pair of heads is checked for exactly-once, in-order delivery through:
 
-1. first contact, five messages each way;
+1. first contact, five messages each way; `send` takes a person, and refuses
+   a device's address;
 2. resume from an exported state;
 3. offline delivery: the receiver signs out, mail queues, it comes back;
 4. a crash: the receiver's process is killed and restored from its export;
@@ -14,6 +15,13 @@ ordered pair of heads is checked for exactly-once, in-order delivery through:
    started again while mail is queued, with its state in a fresh
    `TACENTA_DATA_DIR`; the queued mail arrives once and in order, and a peer
    that stayed signed in through the restart still reaches the receiver.
+
+Every pair also runs the phone scenarios: checking friends, adding, keeping
+and removing a computer, moving to a new phone, and the password. In one of
+them the first head is a person's phone and the second their computer: what
+either sends shows on the other as a `sent` item, once and under the id `send`
+returned, and the friend has it once. Elsewhere `run.mjs` sets `sent` and
+`delivered` items aside, so a step about messages need not expect them.
 
 Then, unless `--quick`:
 
@@ -50,8 +58,8 @@ cargo build -p tacenta-client --example harness_driver            # Rust
 (cd sdk/typescript && npm run build:wasm:harness && npm run build)  # TypeScript
 bash bindings/swift/build-xcframework.sh harness && (cd bindings/swift && swift build --product harness-driver -Xswiftc -DTACENTA_HARNESS)
 bindings/android/generate-kotlin.sh debug target/kotlin harness && (cd bindings/android && TACENTA_HARNESS=1 ./gradlew -p conformance -q installDist)
-node harness/run.mjs                        # all heads, TCP
-node harness/run.mjs --carriage websocket   # all heads, the WebSocket carriage
+node harness/run.mjs                        # all heads, the WebSocket carriage
+node harness/run.mjs --carriage tcp         # Rust, Swift and Kotlin over TCP
 node harness/run.mjs --heads rust,kotlin    # a subset
 node harness/run.mjs --restart              # with the server restart
 node harness/run.mjs --kill                 # and a server killed without warning
@@ -68,16 +76,29 @@ reconnecting through a restarted gateway.
 
 The website's quickstart (`tacenta try`, then `tacenta chat`) against this
 server, over both carriages, for each CLI named. Name the CLI being released
-and the one users already have installed:
+and the one users already have installed. A published CLI signs in only as a
+phone's computer, which needs a person and a phone, so build the one under
+test with the test-accounts feature, which makes throwaway accounts with no
+phone:
 
 ```bash
-cargo build -p tacenta-cli
+cargo build -p tacenta-cli --features test-accounts
 node harness/quickstart.mjs target/debug/tacenta ~/.local/bin/tacenta
 ```
 
-The TypeScript head has only the WebSocket carriage and uses it whichever is
-asked. A driver's command can be replaced with
+The heads take the WebSocket carriage when the gateway offers it, which it
+does unless the run is for TCP. The TypeScript head has no other, so a TCP
+run leaves it out. A driver's command can be replaced with
 `TACENTA_DRIVER_<HEAD>="command args"`.
+
+The programs `tacenta init` writes, built and run as a new developer would:
+each must link, send, show the answer and end, and when the server goes away
+or goes silent it must say why and end. The first lines of [starters.mjs](starters.mjs) say
+what to build before:
+
+```bash
+node harness/starters.mjs                # or name some: typescript swift kotlin rust
+```
 
 ## What it has caught
 

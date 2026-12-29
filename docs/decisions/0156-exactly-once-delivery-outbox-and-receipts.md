@@ -75,6 +75,19 @@ result as text. With no released clients to protect, that was two more
 directory requests and one more query that findability would have to gate,
 for nothing. It was removed before release.
 
+### Added since
+
+- **Two more frame types**, for a person's own two devices (decision 0162):
+  the phone's records (3), and a copy of a sent message (4). Both go only
+  between those two devices.
+- **A copy is not in the outbox.** It waits in its own queue, leaves when the
+  server takes it, and gives no delivered notice. The device that gets it
+  still sends a receipt, so the session's keys keep turning. That receipt
+  confirms nothing.
+- **A receipt may carry the id of all zeros**, which answers no message. It
+  opens a new session with a person's own other device when the old one is
+  broken.
+
 ## Evidence
 
 Tests over a real server:

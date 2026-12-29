@@ -19,6 +19,7 @@ async fn the_connection_cap_bounds_concurrency() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = account_server(Arc::new(AccountStore::memory(Accounts::new())));
+    server.open_tenant_signup();
     let limits = ServeLimits {
         max_connections: 1,
         ..ServeLimits::default()
@@ -67,6 +68,7 @@ async fn an_idle_client_is_closed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = account_server(Arc::new(AccountStore::memory(Accounts::new())));
+    server.open_tenant_signup();
     let limits = ServeLimits {
         max_connections: 1,
         idle: Duration::from_millis(150),

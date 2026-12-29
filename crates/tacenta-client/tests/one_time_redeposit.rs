@@ -44,6 +44,7 @@ impl Running {
             close_tenant_lookup: true,
             max_connections: None,
             user_signups_per_tenant_hour: None,
+            open_tenant_signup: false,
         })
         .await
         .unwrap();

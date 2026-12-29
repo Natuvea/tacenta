@@ -172,6 +172,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -420,6 +426,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -441,6 +453,12 @@ dependencies = [
  "pastey",
  "rand 0.10.2",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -502,6 +520,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61803da095bee82a81bb1a452ecc25d3b2f1416d1897eb86430c6159ef717c17"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -518,6 +551,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
+ "subtle",
 ]
 
 [[package]]
@@ -565,6 +609,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.2",
+ "zeroize",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -591,6 +645,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
+ "ctutils",
 ]
 
 [[package]]
@@ -611,13 +666,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "ecdsa"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
+dependencies = [
+ "der 0.8.3",
+ "digest 0.11.3",
+ "elliptic-curve",
+ "rfc6979",
+ "signature 3.0.0",
+ "spki 0.8.1",
+ "zeroize",
+]
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
- "pkcs8",
- "signature",
+ "pkcs8 0.10.2",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -642,6 +712,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "elliptic-curve"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+dependencies = [
+ "base16ct",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "digest 0.11.3",
+ "ff",
+ "group",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sec1",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -688,6 +778,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ff"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
+dependencies = [
+ "rand_core 0.10.1",
+ "subtle",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -709,6 +809,12 @@ dependencies = [
  "futures-sink",
  "spin",
 ]
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
@@ -898,6 +1004,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "group"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
+dependencies = [
+ "ff",
+ "rand_core 0.10.1",
+ "subtle",
+]
+
+[[package]]
+name = "h2"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef8e5e5a340588f4452631496976cf8636d4a7ecf600239fdc27615d2530bc16"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -978,7 +1114,16 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
 dependencies = [
- "hmac",
+ "hmac 0.12.1",
+]
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -988,6 +1133,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1050,7 +1204,9 @@ version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818356c5132c1fede50f837ca96afbe78ff42413047f4abb886217845e1b6c8c"
 dependencies = [
+ "subtle",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -1063,6 +1219,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -1542,6 +1699,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "p256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1624,9 +1794,9 @@ version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
 dependencies = [
- "der",
- "pkcs8",
- "spki",
+ "der 0.7.10",
+ "pkcs8 0.10.2",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -1635,8 +1805,18 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -1686,6 +1866,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "primefield"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
+dependencies = [
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "ff",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
+dependencies = [
+ "elliptic-curve",
+ "primefield",
+ "serdect",
+ "wnaf",
+]
+
+[[package]]
 name = "proc-macro-error-attr2"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1715,6 +1921,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quinn"
@@ -1947,6 +2159,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -1974,6 +2187,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "webpki-roots 1.0.10",
+]
+
+[[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint",
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -2013,10 +2236,10 @@ dependencies = [
  "num-integer",
  "num-traits",
  "pkcs1",
- "pkcs8",
+ "pkcs8 0.10.2",
  "rand_core 0.6.4",
- "signature",
- "spki",
+ "signature 2.2.0",
+ "spki 0.7.3",
  "subtle",
  "zeroize",
 ]
@@ -2142,6 +2365,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct",
+ "ctutils",
+ "der 0.8.3",
+ "hybrid-array",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2218,6 +2455,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serdect"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
+dependencies = [
+ "base16ct",
+ "serde",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2283,6 +2530,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.3",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "siphasher"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2335,7 +2592,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -2442,8 +2709,8 @@ dependencies = [
  "futures-util",
  "generic-array",
  "hex",
- "hkdf",
- "hmac",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "itoa",
  "log",
  "md-5",
@@ -2479,8 +2746,8 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hex",
- "hkdf",
- "hmac",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "home",
  "itoa",
  "log",
@@ -2601,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-accounts"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "argon2",
  "rand 0.9.5",
@@ -2614,13 +2881,13 @@ dependencies = [
 [[package]]
 name = "tacenta-boundary"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "aes",
  "cbc",
  "curve25519-dalek",
  "ed25519-dalek",
- "hmac",
+ "hmac 0.12.1",
  "libcrux-ml-kem",
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -2633,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "tacenta-braid"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "rand_core 0.6.4",
  "tacenta-erasure",
@@ -2644,37 +2911,45 @@ dependencies = [
 
 [[package]]
 name = "tacenta-cli"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "axum",
+ "qrcode",
  "rand 0.9.5",
  "reqwest",
  "rpassword",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tacenta-accounts",
  "tacenta-client",
  "tacenta-gateway",
+ "tacenta-server",
+ "tacenta-transport",
  "tokio",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
 name = "tacenta-client"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "axum",
  "futures-util",
  "gloo-timers",
  "hex",
- "hmac",
+ "hmac 0.12.1",
+ "js-sys",
  "rand 0.9.5",
  "serde_json",
  "sha2 0.10.9",
  "tacenta-accounts",
  "tacenta-boundary",
+ "tacenta-client",
  "tacenta-core 0.0.0",
- "tacenta-core 1.15.0",
+ "tacenta-core 2.0.0",
+ "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-gateway",
@@ -2682,7 +2957,7 @@ dependencies = [
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
  "tokio",
  "zeroize",
 ]
@@ -2690,14 +2965,14 @@ dependencies = [
 [[package]]
 name = "tacenta-core"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "aes",
  "cbc",
  "curve25519-dalek",
  "ed25519-dalek",
- "hkdf",
- "hmac",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "libcrux-ml-kem",
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -2719,44 +2994,59 @@ dependencies = [
 
 [[package]]
 name = "tacenta-core"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "futures-util",
- "hmac",
+ "hmac 0.12.1",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rand_core 0.6.4",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tacenta-boundary",
  "tacenta-core 0.0.0",
  "tacenta-directory",
+ "tacenta-kdf",
  "tacenta-relay",
  "tacenta-state",
  "tacenta-transport",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "tacenta-demo"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
- "tacenta-core 1.15.0",
+ "tacenta-core 2.0.0",
  "tacenta-directory",
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
  "tokio",
 ]
 
 [[package]]
+name = "tacenta-devicelist"
+version = "2.0.0"
+dependencies = [
+ "crypto-bigint",
+ "hkdf 0.13.0",
+ "p256",
+ "serde_json",
+ "sha2 0.11.0",
+ "tacenta-devicelist",
+ "zeroize",
+]
+
+[[package]]
 name = "tacenta-directory"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "tacenta-directory-core",
  "tacenta-relay",
@@ -2764,35 +3054,24 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory-core"
-version = "1.15.0"
+version = "2.0.0"
 
 [[package]]
 name = "tacenta-discovery"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "tacenta-echo"
-version = "1.15.0"
-dependencies = [
- "tacenta-accounts",
- "tacenta-client",
- "tacenta-server",
- "tacenta-transport",
- "tokio",
-]
-
-[[package]]
 name = "tacenta-erasure"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 
 [[package]]
 name = "tacenta-ffi"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2809,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-gateway"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "axum",
  "bytes",
@@ -2831,12 +3110,12 @@ dependencies = [
 [[package]]
 name = "tacenta-kdf"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 
 [[package]]
 name = "tacenta-kem"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "libcrux-ml-kem",
  "rand_core 0.6.4",
@@ -2846,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "tacenta-lifecycle"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "rand_core 0.6.4",
  "tacenta-boundary",
@@ -2864,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "tacenta-ratchet"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -2872,33 +3151,40 @@ dependencies = [
 
 [[package]]
 name = "tacenta-relay"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "tacenta-state",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
 ]
 
 [[package]]
 name = "tacenta-server"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
+ "axum",
+ "base64",
  "futures-util",
  "rand 0.9.5",
  "rcgen",
+ "reqwest",
+ "ring",
+ "serde_json",
  "tacenta-accounts",
- "tacenta-core 1.15.0",
+ "tacenta-core 2.0.0",
+ "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
  "tacenta-transport",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "tacenta-session"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -2907,7 +3193,7 @@ dependencies = [
 [[package]]
 name = "tacenta-spqr"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -2915,11 +3201,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-state"
-version = "1.15.0"
+version = "2.0.0"
 
 [[package]]
 name = "tacenta-transport"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2931,7 +3217,7 @@ dependencies = [
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
- "tacenta-wire 1.15.0",
+ "tacenta-wire 2.0.0",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -2942,7 +3228,7 @@ dependencies = [
 [[package]]
 name = "tacenta-triple"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 dependencies = [
  "tacenta-kdf",
  "tacenta-ratchet",
@@ -2952,18 +3238,19 @@ dependencies = [
 
 [[package]]
 name = "tacenta-uniffi-bindgen"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "tacenta-wasm"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
+ "gloo-timers",
  "js-sys",
  "serde_json",
  "tacenta-accounts",
@@ -2979,11 +3266,11 @@ dependencies = [
 [[package]]
 name = "tacenta-wire"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=f9225cd8efd0dc19053e139c9ad88d6a4426eed7#f9225cd8efd0dc19053e139c9ad88d6a4426eed7"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
 
 [[package]]
 name = "tacenta-wire"
-version = "1.15.0"
+version = "2.0.0"
 dependencies = [
  "serde_json",
 ]
@@ -2995,7 +3282,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3132,6 +3419,20 @@ dependencies = [
  "log",
  "tokio",
  "tungstenite",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "494815d09bf52b5548659851081238f0ca39ff638363907596da739561c62c52"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "libc",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -3763,6 +4064,18 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff",
+ "group",
+ "hybrid-array",
+ "primefield",
+]
 
 [[package]]
 name = "writeable"

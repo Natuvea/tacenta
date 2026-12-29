@@ -26,8 +26,6 @@ try {
   const tenant = await Tenant.connect(apiKey, server);
   await conversation(tenant, log);
   log("PASS");
-  // The clients' sockets stay open and would keep the event loop alive.
-  process.exit(0);
 } catch (e) {
   log(`FAIL ${e instanceof Error ? e.message : String(e)}`);
   process.exit(1);

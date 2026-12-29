@@ -1,0 +1,5 @@
+TacentaChat.xcodeproj/
+build/
+build-sim/
+TacentaChat/Info.plist
+TacentaChat/TacentaChat.entitlements

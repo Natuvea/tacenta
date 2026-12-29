@@ -12,7 +12,7 @@ struct Mismatch: Error, CustomStringConvertible { let description: String }
 
 private func suffix() -> String { String(UInt32.random(in: 0 ..< 0xFFFF_FFFF), radix: 16) }
 
-func show(_ address: Address) -> String { "\(address.user)/\(address.device)" }
+private func show(_ address: Address) -> String { "\(address.user)/\(address.device)" }
 
 private func expect(_ ok: Bool, _ message: @autoclosure () -> String) throws {
     if !ok { throw Mismatch(description: message()) }
@@ -35,7 +35,8 @@ private func kindOf(_ call: () async throws -> Void) async -> String {
 
 /// A message as the conversation reads it.
 private struct Got {
-    let from: Address
+    /// Who wrote it, `tenant/name`.
+    let from: String
     let content: Content
 }
 
@@ -185,31 +186,33 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     let statePath = dir.appendingPathComponent("alice.state").path
     let keep = KeepState(sink: fileStateSink(path: statePath), store: MemoryStore())
 
-    try await tenant.signUp(username: a, password: password)
-    try await tenant.signUp(username: b, password: password)
+    try await signUpWithoutPhone(tenant, a, password)
+    try await signUpWithoutPhone(tenant, b, password)
     log("signed up \(a) and \(b)")
 
-    var alice = try await tenant.signIn(username: a, password: password, keep: keep)
-    let bob = try await tenant.signIn(username: b, password: password)
+    var alice = try await signInWithoutPhone(tenant, a, password, keep: keep)
+    let bob = try await signInWithoutPhone(tenant, b, password)
     log("signed in as \(show(alice.address())) and \(show(bob.address()))")
 
-    let refused = await kindOf { _ = try await tenant.signIn(username: a, password: "\(password)-wrong") }
+    let refused = await kindOf { _ = try await signInWithoutPhone(tenant, a, "\(password)-wrong") }
     try expect(refused == "signInRefused", "a wrong password was refused as \(refused)")
     log("a wrong password was refused as \(refused)")
-    let taken = await kindOf { try await tenant.signUp(username: a, password: password) }
+    let taken = await kindOf { try await signUpWithoutPhone(tenant, a, password) }
     try expect(taken == "usernameTaken", "a second sign-up was refused as \(taken)")
     log("a second sign-up was refused as \(taken)")
 
-    guard let toBob = try await alice.find(username: b) else {
-        throw Mismatch(description: "find(\(b)) gave nil, expected \(show(bob.address()))")
+    // People, not devices: what `send` takes, and what an item names.
+    let toAlice = alice.address().user
+    guard let toBob = try await find(alice, b) else {
+        throw Mismatch(description: "find(\(b)) gave nil, expected \(bob.address().user)")
     }
-    try expect(toBob == bob.address(), "find(\(b)) gave \(show(toBob)), expected \(show(bob.address()))")
-    try expect(try await alice.find(username: "nobody-\(suffix())") == nil, "find of a stranger was not nil")
-    log("found \(b) at \(show(toBob))")
+    try expect(toBob == bob.address().user, "find(\(b)) gave \(toBob), expected \(bob.address().user)")
+    try expect(try await find(alice, "nobody-\(suffix())") == nil, "find of a stranger was not nil")
+    log("found \(b) at \(toBob)")
 
-    let tenantName = toBob.user.split(separator: "/")[0]
+    let tenantName = toBob.split(separator: "/")[0]
     let nobody = await kindOf {
-        _ = try await alice.send(to: Address(user: "\(tenantName)/nobody-\(suffix())", device: 1), content: .text(text: "to no one"))
+        _ = try await alice.send(to: "\(tenantName)/nobody-\(suffix())", content: .text(text: "to no one"))
     }
     try expect(nobody == "notFound", "a send to an unregistered address was refused as \(nobody)")
     log("a send to an unregistered address was refused as \(nobody)")
@@ -217,10 +220,10 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     let firstId = try await alice.send(to: toBob, content: .text(text: "conformance: first contact"))
     let first = try await nextMessage(bob, "\(b) received")
     try expectText(first, "conformance: first contact", "\(b) received")
-    try expect(first.from == alice.address(), "from was \(show(first.from))")
-    log("\(b) received the first message from \(show(first.from))")
+    try expect(first.from == toAlice, "from was \(first.from)")
+    log("\(b) received the first message from \(first.from)")
 
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: reply"))
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: reply"))
     try expectText(try await nextMessage(alice, "\(a) received"), "conformance: reply", "\(a) received")
     try await expectDelivered(alice, bob, firstId, "\(a) told of delivery")
     log("\(a) was told the first message was delivered (\(firstId))")
@@ -231,12 +234,12 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     let place = Content.location(latitude: 51.5007292, longitude: -0.1246254, accuracyMeters: 12, label: "conformance")
     let request = Content.paymentRequest(amount: 1250, currency: "EUR", memo: "conformance", reference: nil)
     let outOfRange = await kindOf {
-        _ = try await bob.send(to: alice.address(), content: .location(latitude: 91, longitude: -0.1246254, accuracyMeters: 12, label: "conformance"))
+        _ = try await bob.send(to: toAlice, content: .location(latitude: 91, longitude: -0.1246254, accuracyMeters: 12, label: "conformance"))
     }
     try expect(outOfRange == "invalidArgument", "a location out of range was refused as \(outOfRange)")
     log("a location out of range was refused as \(outOfRange)")
-    _ = try await bob.send(to: alice.address(), content: place)
-    _ = try await bob.send(to: alice.address(), content: request)
+    _ = try await bob.send(to: toAlice, content: place)
+    _ = try await bob.send(to: toAlice, content: request)
     for want in [place, request] {
         let got = try await nextMessage(alice, "\(a) received").content
         try expect(got == want, "\(a) received \(got), expected \(want)")
@@ -250,14 +253,14 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     _ = try await alice.send(to: toBob, content: .text(text: "conformance: while receiving"))
     try expectText(try await nextMessage(bob, "\(b) received while \(a) was receiving"), "conformance: while receiving",
                    "\(b) received while \(a) was receiving")
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: to the waiting receive"))
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: to the waiting receive"))
     try expectText(try await waiting.value, "conformance: to the waiting receive", "the waiting receive of \(a)")
     log("\(a) sent while its own receive was waiting, and that receive got the reply")
 
     // Kept state: a new sign-in resumes the same device and its sessions.
     await alice.shutdown()
-    alice = try await tenant.signIn(username: a, password: password, keep: keep)
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: after resume"))
+    alice = try await signInWithoutPhone(tenant, a, password, keep: keep)
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: after resume"))
     try expectText(try await nextMessage(alice, "resumed \(a) received"), "conformance: after resume", "resumed \(a) received")
     let kept = try Data(contentsOf: URL(fileURLWithPath: statePath)).count
     log("\(a) resumed from \(kept) bytes of state and received again")
@@ -270,34 +273,34 @@ func conversation(_ tenant: Tenant, _ log: (String) -> Void) async throws {
     try expectText(try await nextMessage(bob, "\(b) received from \(a)"), "conformance: kept", "\(b) received from \(a)")
     await alice.shutdown()
     try older.write(to: URL(fileURLWithPath: statePath))
-    alice = try await tenant.signIn(username: a, password: password, keep: keep)
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: to the older copy"))
+    alice = try await signInWithoutPhone(tenant, a, password, keep: keep)
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: to the older copy"))
     let reset = try await next(alice, "\(a) after the older copy")
     guard case .sessionsReset = reset else {
         throw Mismatch(description: "\(a) after the older copy took \(reset) first")
     }
     log("an older copy reported its sessions reset before anything else")
     let notice = try await next(alice, "\(a) after the older copy")
-    guard case let .unreadable(from) = notice, from == bob.address() else {
+    guard case let .unreadable(from) = notice, from == toBob else {
         throw Mismatch(description: "\(a) after the older copy took \(notice)")
     }
-    log("an older copy was recovered from, and the message lost with it was reported as unreadable from \(show(from))")
+    log("an older copy was recovered from, and the message lost with it was reported as unreadable from \(from)")
     _ = try await alice.send(to: toBob, content: .text(text: "conformance: after recovery"))
     try expectText(try await nextMessage(bob, "\(b) after recovery"), "conformance: after recovery", "\(b) after recovery")
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: healed"))
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: healed"))
     try expectText(try await nextMessage(alice, "\(a) after recovery"), "conformance: healed", "\(a) after recovery")
     log("the conversation continued both ways after recovery")
 
     // A password change needs the current password, and the old one then
     // stops signing in; the client carries on (decision 0169).
-    let wrongCurrent = await kindOf { try await bob.changePassword(current: "\(password)-wrong", new: "\(password)-new") }
+    let wrongCurrent = await kindOf { try await changePassword(bob, current: "\(password)-wrong", new: "\(password)-new") }
     try expect(wrongCurrent == "signInRefused", "a password change with a wrong current one was refused as \(wrongCurrent)")
-    let weakNew = await kindOf { try await bob.changePassword(current: password, new: "short") }
+    let weakNew = await kindOf { try await changePassword(bob, current: password, new: "short") }
     try expect(weakNew == "weakPassword", "a password change to a weak one was refused as \(weakNew)")
-    try await bob.changePassword(current: password, new: "\(password)-new")
-    let oldPassword = await kindOf { _ = try await tenant.signIn(username: b, password: password) }
+    try await changePassword(bob, current: password, new: "\(password)-new")
+    let oldPassword = await kindOf { _ = try await signInWithoutPhone(tenant, b, password) }
     try expect(oldPassword == "signInRefused", "the old password after a change was refused as \(oldPassword)")
-    _ = try await bob.send(to: alice.address(), content: .text(text: "conformance: after a password change"))
+    _ = try await bob.send(to: toAlice, content: .text(text: "conformance: after a password change"))
     try expectText(try await nextMessage(alice, "\(a) after the password change"), "conformance: after a password change", "\(a) after the password change")
     log("a password change with a wrong current one was refused as \(wrongCurrent), to a weak one as \(weakNew), and after the change the old one was refused as \(oldPassword)")
 

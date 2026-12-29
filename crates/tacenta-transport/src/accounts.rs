@@ -25,18 +25,55 @@ use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 
+/// Whether a directory handle has a device list: its password is then
+/// changed only from its phone (increment 15).
+pub type Listed = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// An account store shared across connections. Backend-agnostic: it drives an
 /// [`AccountStore`], which is in-memory or PostgreSQL.
 pub struct AccountServer {
     store: Arc<AccountStore>,
+    listed: Option<Listed>,
+    tenant_signup: std::sync::atomic::AtomicBool,
 }
 
 /// Wrap a shared account store for serving across connections.
 pub fn account_server(store: Arc<AccountStore>) -> Arc<AccountServer> {
-    Arc::new(AccountServer { store })
+    Arc::new(AccountServer {
+        store,
+        listed: None,
+        tenant_signup: Default::default(),
+    })
+}
+
+/// [`account_server`], told which users have a device list (increment 15):
+/// for them a password-only change answers
+/// [`NeedsPhone`](AccountResponse::NeedsPhone) once the password checks.
+pub fn account_server_with_lists(store: Arc<AccountStore>, listed: Listed) -> Arc<AccountServer> {
+    Arc::new(AccountServer {
+        store,
+        listed: Some(listed),
+        tenant_signup: Default::default(),
+    })
 }
 
 impl AccountServer {
+    /// Serve `SignUpTenant`, which is otherwise refused by closing the
+    /// connection. This service has no address to limit a caller by: a public
+    /// server creates tenants through the gateway, which does (decision 0175).
+    /// For local development and tests. Set before serving.
+    pub fn open_tenant_signup(&self) {
+        self.tenant_signup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this server answers `request` at all.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn serves(&self, request: &AccountRequest) -> bool {
+        !matches!(request, AccountRequest::SignUpTenant { .. })
+            || self.tenant_signup.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Handle one account request against the store.
     async fn handle(&self, request: AccountRequest) -> AccountResponse {
         match request {
@@ -110,6 +147,31 @@ impl AccountServer {
                     Ok(None) => return AccountResponse::UnknownTenant,
                     Err(_) => return AccountResponse::ServerError,
                 };
+                // A user with a device list changes the password only from
+                // its phone (increment 15). The password is checked first,
+                // under the throttle, so the answer tells nobody without it
+                // that there is a list.
+                if let Some(listed) = &self.listed {
+                    let username = identifier.trim().to_lowercase();
+                    let has_list = match self.store.handle(&tenant, &username).await {
+                        Ok(handle) => handle.is_some_and(|h| listed(&h)),
+                        Err(_) => return AccountResponse::ServerError,
+                    };
+                    if has_list {
+                        return match self
+                            .store
+                            .check_password(&tenant, &identifier, &password)
+                            .await
+                        {
+                            Ok(()) => AccountResponse::NeedsPhone,
+                            Err(StoreError::Auth(AuthError::RateLimited)) => {
+                                AccountResponse::RateLimited
+                            }
+                            Err(StoreError::Auth(_)) => AccountResponse::SignInRefused,
+                            Err(_) => AccountResponse::ServerError,
+                        };
+                    }
+                }
                 // Answered as sign-in is, so it tells a caller no more than
                 // sign-in does (decision 0169).
                 match self
@@ -161,8 +223,11 @@ where
         let Some(request) = decode_account_request(&frame) else {
             return Ok(());
         };
+        if !server.serves(&request) {
+            return Ok(());
+        }
         let response = server.handle(request).await;
-        write_frame(&mut stream, &encode_account_response(&response)).await?;
+        crate::write_frame_within(&mut stream, &encode_account_response(&response), idle).await?;
     }
 }
 
@@ -215,9 +280,9 @@ pub async fn serve_accounts_tls_with_limits(
 ) -> std::io::Result<()> {
     crate::accept_loop(listener, limits, move |tcp, _peer| {
         let server = server.clone();
-        let acceptor = tls.acceptor.clone();
+        let tls = tls.clone();
         async move {
-            if let Ok(stream) = acceptor.accept(tcp).await {
+            if let Some(stream) = tls.accept(tcp, limits.handshake).await {
                 let _ = serve_account_connection(stream, server, limits.idle).await;
             }
         }

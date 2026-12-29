@@ -56,14 +56,23 @@ before.
 
 ## The five questions
 
-1. Trusted core: unchanged. Nothing in the pinned tacenta-core changes. The
-   pinned core deletes a one-time key only when a handshake uses it, so the cap
-   in decision 3 rewrites the store's encoding (session-persistence.md): it
-   drops the oldest one-time entries, keeps the rest in order, and has
-   `PrekeyStore::from_bytes` check the result in full (identifiers, canonical
-   form, every signature) before using it. An encoding version it does not
-   know stops the deletion and changes nothing, and
-   `retired_keys_are_capped` fails if that happens.
+1. Trusted core: unchanged in the translated crates. The cap in decision 3
+   calls open-tacenta's `retire_one_time_prekeys` (key-deletion.md, Prekeys
+   at rest), which deletes all but the newest `keep` one-time prekeys of each
+   kind below a bound, keeps the rest in order, and adopts the result only if
+   `PrekeyStore::from_bytes` accepts it in full (identifiers, canonical form,
+   every signature). It lies in open-tacenta's `sessions` module, outside the
+   translated crates, and is tested there, not proved. On an error it changes
+   nothing, and the batch fails with `OpenError::PrekeyRetirement`: the store
+   is kept unchanged, no batch is offered, and the deposit reports that the
+   pool does not hold it (`a_refused_retirement_fails_the_batch`, which runs
+   the batch's own body with a refusing call). The cap still holds, since no
+   new keys are made while retirement is refused. What a refusal costs is
+   availability: no new one-time keys reach the directory, so first contacts
+   use the last-resort key. At `connect` and sign-in that failure is not
+   reported to the app, like any failed deposit, and is tried again at the
+   next connect; a republish reports it as "the one-time prekeys were not
+   deposited".
 2. Specification: one-time keys handed out once is 0074's contract. The
    watermark, the full pool and the cap are product policy.
 3. Reproduction: the tests below drive the real triggers and fail with the
@@ -105,8 +114,10 @@ before.
 - A device that deposits and fails before saving comes back with the earlier
   store and deposits new keys under the identifiers it used before. A first
   message made from the lost keys fails, as it did before this decision.
-- The deletion depends on the store's encoding. A core with a call to delete a
-  one-time key would replace it.
+- The deletion is open-tacenta's call, which works on the store's encoding
+  rather than inside the translated crate. A change to that encoding fails
+  open-tacenta's own tests, and here `retired_keys_are_capped`, which needs
+  the batch to succeed.
 - An account device's pool. Amended 13 Dec 2026: a first sign-in (enrollment)
   now deposits a pool, as `connect` does
   (`an_account_sign_in_stocks_the_one_time_pool`). A sign-in from saved state
@@ -145,4 +156,7 @@ before.
   the filter removed and on the unmodified base. The unmodified base fails the
   reconnect test the same way. With the watermark not set on restore, the
   reconnect test fails and the retry test passes. With the deletion disabled,
-  the cap tests fail and the end-to-end tests pass.
+  the cap tests fail and the end-to-end tests pass (run against the product's
+  own deletion, since replaced by open-tacenta's call). On 14 Dec, with the
+  refusal dropped at the call site, either ignored or replaced by success,
+  `a_refused_retirement_fails_the_batch` fails.

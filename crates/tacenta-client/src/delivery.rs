@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use tacenta_core::crypto::IdentityEc;
+use tacenta_devicelist::valid_user;
 use tacenta_relay::DeviceAddr;
 
 /// A framed message's id: 16 random bytes, made by the sender.
@@ -15,8 +17,32 @@ pub(crate) type MsgId = [u8; 16];
 /// which no text message does, and ends in a version byte.
 pub(crate) const MAGIC: [u8; 16] = *b"\x00tacenta-frame\x00\x01";
 
+/// The first bytes of a padded frame (metadata protection, part M2): a
+/// frame as above, its length, then zero bytes up to [`padded_len`], so the
+/// size the relay sees says little about the content. It differs from
+/// [`MAGIC`] only in the version byte.
+pub(crate) const MAGIC_PADDED: [u8; 16] = *b"\x00tacenta-frame\x00\x02";
+
+/// The smallest padded plaintext: a short text, a receipt and a list of
+/// records below it all look alike.
+pub(crate) const PAD_MIN: usize = 256;
+
+/// The largest padded plaintext: a message of [`crate::MAX_MESSAGE_BYTES`]
+/// in its frame, in a padded frame (just under 1 MiB). Everything above
+/// 512 KiB pads to it.
+pub(crate) const PAD_MAX: usize =
+    crate::MAX_MESSAGE_BYTES + MAGIC.len() + 1 + 16 + MAGIC_PADDED.len() + 4;
+
 const TYPE_MESSAGE: u8 = 1;
 const TYPE_RECEIPT: u8 = 2;
+/// A phone's checked-contact records for its own computer (decision 0162).
+const TYPE_RECORDS: u8 = 3;
+/// A copy of a message this person sent, for their other device.
+const TYPE_SENT: u8 = 4;
+
+/// The id a receipt carries when it answers no message: its sender opened a
+/// new session with this person's other device, the old one being broken.
+pub(crate) const NEW_SESSION: MsgId = [0; 16];
 
 /// The most ids one receipt carries; more go in another.
 pub(crate) const RECEIPT_IDS_MAX: usize = 256;
@@ -32,6 +58,20 @@ pub(crate) enum Frame<'a> {
         body: &'a [u8],
     },
     Receipt(Vec<MsgId>),
+    /// A phone's records, for its computer.
+    Records(&'a [u8]),
+    /// What this person sent to `user` from their other device.
+    Sent {
+        /// The run the number belongs to.
+        run: RunId,
+        /// Counts the copies that device owed this one in this run, from 1,
+        /// so a missing one shows.
+        number: u64,
+        /// What `send` returned there.
+        id: MsgId,
+        user: &'a str,
+        body: &'a [u8],
+    },
     /// Framed, but a type this client does not know or a malformed body:
     /// never handed to the app as text.
     Unknown,
@@ -43,6 +83,39 @@ pub(crate) fn message(id: &MsgId, body: &[u8]) -> Vec<u8> {
     out.push(TYPE_MESSAGE);
     out.extend_from_slice(id);
     out.extend_from_slice(body);
+    out
+}
+
+/// A copy of the message `id` sent to `user`, for this person's other
+/// device: the message's frame with a run, a number and the name added.
+pub(crate) fn sent(
+    (run, number): (&RunId, u64),
+    id: &MsgId,
+    user: &str,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    let len = u8::try_from(user.len()).ok()?;
+    let mut out = MAGIC.to_vec();
+    out.push(TYPE_SENT);
+    out.extend_from_slice(run);
+    out.extend_from_slice(&number.to_be_bytes());
+    out.extend_from_slice(id);
+    out.push(len);
+    out.extend_from_slice(user.as_bytes());
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+/// The bytes [`sent`] adds to a message's frame, for a message to `user`.
+pub(crate) fn sent_extra(user: &str) -> usize {
+    8 + 8 + 1 + user.len()
+}
+
+/// A phone's records for its computer.
+pub(crate) fn records(bytes: &[u8]) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    out.push(TYPE_RECORDS);
+    out.extend_from_slice(bytes);
     out
 }
 
@@ -58,8 +131,53 @@ pub(crate) fn receipt(ids: &[MsgId]) -> Vec<u8> {
     out
 }
 
+/// The size a padded frame of `n` bytes is padded to: the next power of
+/// two, at least [`PAD_MIN`], at most [`PAD_MAX`] (and never below `n`).
+pub(crate) fn padded_len(n: usize) -> usize {
+    n.max(PAD_MIN).next_power_of_two().min(PAD_MAX).max(n)
+}
+
+/// `frame` (a frame made above) in a padded frame.
+pub(crate) fn pad(frame: &[u8]) -> Vec<u8> {
+    pad_with(frame, 0)
+}
+
+/// [`pad`], sized as if `frame` were `extra` bytes longer. A friend's
+/// message leaves room for what its copy adds ([`sent_extra`]), so the two
+/// are always the same size and the size does not tell which is which.
+pub(crate) fn pad_with(frame: &[u8], extra: usize) -> Vec<u8> {
+    let n = MAGIC_PADDED.len() + 4 + frame.len();
+    // Never past the largest size: a message that only just fits still goes.
+    let size = padded_len(n + extra).min(PAD_MAX).max(n);
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&MAGIC_PADDED);
+    out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    out.extend_from_slice(frame);
+    out.resize(size, 0);
+    out
+}
+
 /// Read a plaintext. Panic-free on any input.
 pub(crate) fn parse(plaintext: &[u8]) -> Frame<'_> {
+    if let Some(rest) = plaintext.strip_prefix(&MAGIC_PADDED) {
+        // One encoding only: the stated length within, zeros after, and a
+        // frame inside (not text, not another padded frame).
+        let Some((len, rest)) = rest.split_first_chunk::<4>() else {
+            return Frame::Unknown;
+        };
+        let len = u32::from_be_bytes(*len) as usize;
+        if len > rest.len() || rest[len..].iter().any(|&b| b != 0) {
+            return Frame::Unknown;
+        }
+        return match parse_frame(&rest[..len]) {
+            Frame::Raw(_) => Frame::Unknown,
+            frame => frame,
+        };
+    }
+    parse_frame(plaintext)
+}
+
+fn parse_frame(plaintext: &[u8]) -> Frame<'_> {
     let Some(rest) = plaintext.strip_prefix(&MAGIC) else {
         return Frame::Raw(plaintext);
     };
@@ -86,8 +204,26 @@ pub(crate) fn parse(plaintext: &[u8]) -> Frame<'_> {
             }
             Frame::Receipt(ids)
         }
+        TYPE_RECORDS => Frame::Records(rest),
+        TYPE_SENT => parse_sent(rest).unwrap_or(Frame::Unknown),
         _ => Frame::Unknown,
     }
+}
+
+fn parse_sent(b: &[u8]) -> Option<Frame<'_>> {
+    let (run, b) = b.split_first_chunk::<8>()?;
+    let (number, b) = b.split_first_chunk::<8>()?;
+    let (id, b) = b.split_first_chunk::<16>()?;
+    let (&len, b) = b.split_first()?;
+    let (user, body) = b.split_at_checked(usize::from(len))?;
+    let user = std::str::from_utf8(user).ok()?;
+    valid_user(user).then_some(Frame::Sent {
+        run: *run,
+        number: u64::from_be_bytes(*number),
+        id: *id,
+        user,
+        body,
+    })
 }
 
 /// A framed message sent and not yet confirmed.
@@ -106,9 +242,89 @@ pub(crate) struct Pending {
     pub due: u64,
 }
 
+/// Names one run of numbered copies: 8 random bytes.
+pub(crate) type RunId = [u8; 8];
+
+/// The copies this device makes for the other one, counted. The count starts
+/// again at 1, under a new id, when the other device is a new one or the
+/// sessions were dropped: a phone started from an older state would otherwise
+/// use numbers a second time, and copies lost then would not show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Run {
+    /// The key of the device the copies are for.
+    to: IdentityEc,
+    id: RunId,
+    /// The number of the last copy owed.
+    made: u64,
+}
+
+impl Run {
+    fn new(to: IdentityEc) -> Run {
+        use rand::{RngCore as _, TryRngCore as _};
+        let mut id = RunId::default();
+        rand::rngs::OsRng.unwrap_err().fill_bytes(&mut id);
+        Run { to, id, made: 0 }
+    }
+}
+
+/// What is known of this person's other device from what it sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Heard {
+    /// It is told by its key: the server gives the device numbers.
+    key: IdentityEc,
+    /// Where it last sent from.
+    device: u32,
+    /// The run of its last copy and the highest number in it.
+    run: RunId,
+    highest: u64,
+}
+
+/// Something waiting to go to this person's other device: a copy of a sent
+/// message, or a receipt for [`NEW_SESSION`]. It leaves as soon as the server
+/// takes it: no receipt is awaited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaitingCopy {
+    /// The device it is encrypted for. `None` while there was no session to
+    /// encrypt it on: a poll opens one.
+    pub device: Option<u32>,
+    pub id: MsgId,
+    /// What goes to the server; the padded frame while `device` is `None`.
+    /// Encrypted once, and saved before it goes.
+    pub bytes: Vec<u8>,
+}
+
+/// What a send owes this person's other device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnCopy {
+    Made(WaitingCopy),
+    /// It could not be made. It still takes a number, so the other device
+    /// can tell that a message is missing there.
+    Skipped,
+}
+
+/// The most copies waiting, and their most bytes in all: they are written
+/// with every save.
+pub(crate) const COPIES_MAX: usize = 256;
+pub(crate) const COPIES_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+/// The copies one poll sends, so that a long queue does not hold up what
+/// arrives.
+pub(crate) const COPIES_PER_POLL: usize = 16;
+
+/// For each message in the saved inbox that is a copy: its place there, and
+/// the friend it was sent to.
+pub(crate) type SentTo = Vec<(u32, String)>;
+
 /// The resends a message gets before it is left waiting, reported in
 /// [`Delivery::unconfirmed`] but sent no more until a restore.
 pub(crate) const RESENDS_MAX: u32 = 10;
+
+/// How many polls to wait after try number `tries`.
+pub(crate) fn backoff(tries: u32) -> u64 {
+    BACKOFF_FIRST_POLLS
+        .saturating_mul(1u64 << tries.min(16))
+        .min(BACKOFF_MAX_POLLS)
+}
 
 /// The most messages kept waiting. When it is reached, the oldest that has
 /// used up its resends stops being kept (its id is remembered, so a late
@@ -157,6 +373,17 @@ pub(crate) struct Delivery {
     /// one so a crash in between hands them over again, as messages are
     /// (decision 0153).
     notices_handed: Vec<(DeviceAddr, MsgId)>,
+    /// Copies for this person's other device, oldest first. Apart from the
+    /// outbox: a copy takes no room from messages, and gives no notice.
+    pub copies: VecDeque<WaitingCopy>,
+    /// The run of the copies made here.
+    run: Option<Run>,
+    /// The other device, as last heard from.
+    heard: Option<Heard>,
+    /// Times in a row the first copy could not go, and the poll to try
+    /// again at. Not saved.
+    pub copies_tries: u32,
+    pub copies_due: u64,
     /// A smaller outbox for tests; [`OUTBOX_MAX`] otherwise. Not saved.
     pub cap: Option<usize>,
 }
@@ -287,10 +514,7 @@ impl Delivery {
         for p in self.outbox.iter_mut() {
             if p.attempts < RESENDS_MAX && p.due <= now {
                 p.attempts += 1;
-                let wait = BACKOFF_FIRST_POLLS
-                    .saturating_mul(1u64 << p.attempts.min(16))
-                    .min(BACKOFF_MAX_POLLS);
-                p.due = now + wait;
+                p.due = now + backoff(p.attempts);
                 out.push((p.to.clone(), p.ciphertext.clone()));
             }
         }
@@ -300,6 +524,142 @@ impl Delivery {
     /// Sent and not confirmed, oldest first.
     pub fn unconfirmed(&self) -> usize {
         self.outbox.len()
+    }
+
+    /// Copies are for the device with key `to` from now on. What waits for
+    /// another one is dropped, and the numbers start again.
+    pub fn copies_for(&mut self, to: &IdentityEc) {
+        if self.run.as_ref().is_some_and(|r| r.to == *to) {
+            return;
+        }
+        if self.run.replace(Run::new(*to)).is_some() {
+            self.copies.clear();
+        }
+    }
+
+    /// There is no other device any more.
+    pub fn no_copies(&mut self) {
+        self.run = None;
+        self.copies.clear();
+    }
+
+    /// The sessions were dropped: number the copies anew.
+    pub fn restart_run(&mut self) {
+        self.run = self.run.take().map(|r| Run::new(r.to));
+    }
+
+    /// The run and number the next copy takes.
+    pub fn next_copy(&self) -> Option<(&RunId, u64)> {
+        let run = self.run.as_ref()?;
+        Some((&run.id, run.made.saturating_add(1)))
+    }
+
+    /// Owe the other device a new session: a receipt that names no message
+    /// goes on one. It goes after the copies already encrypted, all on the
+    /// old session: a device answers on the session it last read, so one of
+    /// those read later would bring the old session back. It goes before the
+    /// copies not yet encrypted. It stays owed until the server takes it, and
+    /// is saved, so nothing that stops a poll loses it.
+    pub fn owe_session(&mut self) {
+        self.copies.retain(|c| c.id != NEW_SESSION);
+        let encrypted = self.copies.iter().take_while(|c| c.device.is_some());
+        self.copies.insert(
+            encrypted.count(),
+            WaitingCopy {
+                device: None,
+                id: NEW_SESSION,
+                bytes: pad(&receipt(&[NEW_SESSION])),
+            },
+        );
+        self.copies_soon();
+    }
+
+    /// Whether the new session that is owed has still to be opened.
+    pub fn session_to_open(&self) -> bool {
+        let mut waiting = self.copies.iter();
+        waiting.any(|c| c.id == NEW_SESSION && c.device.is_none())
+    }
+
+    /// Try the first copy again with the next poll.
+    pub fn copies_soon(&mut self) {
+        self.copies_tries = 0;
+        self.copies_due = 0;
+    }
+
+    pub fn owes_session(&self) -> bool {
+        self.copies.iter().any(|c| c.id == NEW_SESSION)
+    }
+
+    /// The first copy could not go now: try again later, and later still
+    /// each time.
+    pub fn copies_wait(&mut self) {
+        self.copies_tries = self.copies_tries.saturating_add(1);
+        self.copies_due = self.polls + backoff(self.copies_tries);
+    }
+
+    /// Whether another copy, of `len` bytes, can wait.
+    pub fn has_copy_room(&self, len: usize) -> bool {
+        let waiting: usize = self.copies.iter().map(|c| c.bytes.len()).sum();
+        self.copies.len() < COPIES_MAX && waiting.saturating_add(len) <= COPIES_BYTES_MAX
+    }
+
+    /// Keep what a send owes the other device. Called where the friend's
+    /// message is kept, so one save holds both or neither.
+    pub fn keep_copy(&mut self, copy: OwnCopy) {
+        if let Some(run) = &mut self.run {
+            run.made = run.made.saturating_add(1);
+        }
+        if let OwnCopy::Made(copy) = copy {
+            self.copies.push_back(copy);
+        }
+    }
+
+    /// Undo the last [`keep_copy`](Self::keep_copy), of the message `id`:
+    /// that message was not sent.
+    pub fn take_back_copy(&mut self, id: &MsgId) {
+        if let Some(run) = &mut self.run {
+            run.made = run.made.saturating_sub(1);
+        }
+        let _ = self.copies.pop_back_if(|c| c.id == *id);
+    }
+
+    /// The other device, whose key is `key`, sent something from `device`.
+    pub fn heard_from(&mut self, key: &IdentityEc, device: u32) {
+        match &mut self.heard {
+            Some(h) if h.key == *key => h.device = device,
+            other => {
+                *other = Some(Heard {
+                    key: *key,
+                    device,
+                    run: RunId::default(),
+                    highest: 0,
+                });
+            }
+        }
+    }
+
+    /// Where the device with key `key` last sent from.
+    pub fn heard_at(&self, key: &IdentityEc) -> Option<u32> {
+        self.heard
+            .as_ref()
+            .filter(|h| h.key == *key)
+            .map(|h| h.device)
+    }
+
+    /// Copy `number` of `run` came from the other device
+    /// ([`heard_from`](Self::heard_from) is called first). Whether one before
+    /// it in that run is missing; every run starts at 1.
+    pub fn saw_copy(&mut self, run: &RunId, number: u64) -> bool {
+        let Some(heard) = &mut self.heard else {
+            return false;
+        };
+        if heard.run != *run {
+            heard.run = *run;
+            heard.highest = 0;
+        }
+        let missing = number > heard.highest.saturating_add(1);
+        heard.highest = heard.highest.max(number);
+        missing
     }
 
     /// Was this ciphertext decrypted here before? If it was a framed
@@ -366,7 +726,16 @@ impl Delivery {
     /// saved: the sender's resend makes them owed again. Notices already
     /// handed over are left out of an app's own export (`handed` false),
     /// which says the app has had them, as for messages (decision 0153).
-    pub fn encode(&self, out: &mut Vec<u8>, handed: bool) {
+    ///
+    /// Then, only when there is anything of it, the copies: a flag and, when
+    /// 1, the run made here (key (33), run (8), last number (`u64`)); a flag
+    /// and, when 1, the other device (key (33), device (`u32`), run (8),
+    /// highest number (`u64`)); `u32` count of copies waiting, each a flag
+    /// and, when 1 (encrypted), the device (`u32`), then `id (16) ||
+    /// lp(bytes)`; and `u32` count of `sent`, each a place in the inbox
+    /// (`u32`) and `lp(user)`. The two counts before it are then always
+    /// written.
+    pub fn encode(&self, out: &mut Vec<u8>, handed: bool, sent: &[(u32, String)]) {
         out.extend_from_slice(&(self.outbox.len() as u32).to_be_bytes());
         for p in &self.outbox {
             put_lp(out, p.to.user.as_bytes());
@@ -390,7 +759,11 @@ impl Delivery {
         }
         let handed: &[(DeviceAddr, MsgId)] = if handed { &self.notices_handed } else { &[] };
         let notices: Vec<&(DeviceAddr, MsgId)> = handed.iter().chain(self.notices.iter()).collect();
-        if !self.given_up.is_empty() || !notices.is_empty() {
+        let copies = self.run.is_some()
+            || self.heard.is_some()
+            || !self.copies.is_empty()
+            || !sent.is_empty();
+        if !self.given_up.is_empty() || !notices.is_empty() || copies {
             out.extend_from_slice(&(self.given_up.len() as u32).to_be_bytes());
             for (to, id) in &self.given_up {
                 put_addr_id(out, to, id);
@@ -400,11 +773,43 @@ impl Delivery {
                 put_addr_id(out, to, id);
             }
         }
+        if !copies {
+            return;
+        }
+        out.push(u8::from(self.run.is_some()));
+        if let Some(run) = &self.run {
+            out.extend_from_slice(&run.to);
+            out.extend_from_slice(&run.id);
+            out.extend_from_slice(&run.made.to_be_bytes());
+        }
+        out.push(u8::from(self.heard.is_some()));
+        if let Some(heard) = &self.heard {
+            out.extend_from_slice(&heard.key);
+            out.extend_from_slice(&heard.device.to_be_bytes());
+            out.extend_from_slice(&heard.run);
+            out.extend_from_slice(&heard.highest.to_be_bytes());
+        }
+        out.extend_from_slice(&(self.copies.len() as u32).to_be_bytes());
+        for c in &self.copies {
+            out.push(u8::from(c.device.is_some()));
+            if let Some(device) = c.device {
+                out.extend_from_slice(&device.to_be_bytes());
+            }
+            out.extend_from_slice(&c.id);
+            put_lp(out, &c.bytes);
+        }
+        out.extend_from_slice(&(sent.len() as u32).to_be_bytes());
+        for (at, user) in sent {
+            out.extend_from_slice(&at.to_be_bytes());
+            put_lp(out, user.as_bytes());
+        }
     }
 
-    /// Read the saved form; `None` on anything malformed or trailing.
-    /// Panic-free. Every restored message is due at the first poll.
-    pub fn decode(b: &[u8]) -> Option<Delivery> {
+    /// Read the saved form, after an inbox of `inbox` messages: this, and
+    /// which of those messages are copies. `None` on anything malformed or
+    /// trailing. Panic-free. Every restored message is due at the first
+    /// poll.
+    pub fn decode(b: &[u8], inbox: u32) -> Option<(Delivery, SentTo)> {
         let mut d = Delivery::default();
         let (count, mut rest) = take_u32(b)?;
         for _ in 0..count {
@@ -445,7 +850,7 @@ impl Delivery {
             r0 = r;
         }
         if r0.is_empty() {
-            return Some(d);
+            return Some((d, Vec::new()));
         }
         // Restored notices are all handed over again: the app may not have
         // had them.
@@ -469,7 +874,72 @@ impl Delivery {
             d.notices.push(entry);
             r = rest;
         }
-        r.is_empty().then_some(d)
+        if r.is_empty() {
+            return Some((d, Vec::new()));
+        }
+        let (there, mut r) = take_flag(r)?;
+        if there {
+            let (to, rest) = r.split_first_chunk::<33>()?;
+            let (id, rest) = rest.split_first_chunk::<8>()?;
+            let (made, rest) = rest.split_first_chunk::<8>()?;
+            d.run = Some(Run {
+                to: *to,
+                id: *id,
+                made: u64::from_be_bytes(*made),
+            });
+            r = rest;
+        }
+        let (there, mut r) = take_flag(r)?;
+        if there {
+            let (key, rest) = r.split_first_chunk::<33>()?;
+            let (device, rest) = take_u32(rest)?;
+            let (run, rest) = rest.split_first_chunk::<8>()?;
+            let (highest, rest) = rest.split_first_chunk::<8>()?;
+            d.heard = Some(Heard {
+                key: *key,
+                device,
+                run: *run,
+                highest: u64::from_be_bytes(*highest),
+            });
+            r = rest;
+        }
+        // The copies, and one receipt for a new session.
+        let (count, mut r) = take_u32(r)?;
+        if count as usize > COPIES_MAX + 1 {
+            return None;
+        }
+        for _ in 0..count {
+            let (encrypted, mut rest) = take_flag(r)?;
+            let mut device = None;
+            if encrypted {
+                let (number, after) = take_u32(rest)?;
+                device = Some(number);
+                rest = after;
+            }
+            let (id, rest) = rest.split_first_chunk::<16>()?;
+            let (bytes, rest) = take_lp(rest)?;
+            d.copies.push_back(WaitingCopy {
+                device,
+                id: *id,
+                bytes: bytes.to_vec(),
+            });
+            r = rest;
+        }
+        let (count, mut r) = take_u32(r)?;
+        let mut sent: SentTo = Vec::new();
+        for _ in 0..count {
+            let (at, rest) = take_u32(r)?;
+            let (user, rest) = take_lp(rest)?;
+            let user = std::str::from_utf8(user).ok()?;
+            // In order, each once, and only of messages that are there.
+            if at >= inbox || sent.last().is_some_and(|(last, _)| at <= *last) || !valid_user(user)
+            {
+                return None;
+            }
+            sent.push((at, user.to_owned()));
+            r = rest;
+        }
+        r.is_empty().then_some((d, sent))
     }
 }
 
@@ -492,6 +962,14 @@ fn put_lp(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn take_flag(b: &[u8]) -> Option<(bool, &[u8])> {
+    match b.split_first()? {
+        (0, rest) => Some((false, rest)),
+        (1, rest) => Some((true, rest)),
+        _ => None,
+    }
+}
+
 fn take_u32(b: &[u8]) -> Option<(u32, &[u8])> {
     let (n, rest) = b.split_first_chunk::<4>()?;
     Some((u32::from_be_bytes(*n), rest))
@@ -506,8 +984,77 @@ fn take_lp(b: &[u8]) -> Option<(&[u8], &[u8])> {
 mod tests {
     use super::*;
 
+    /// A saved form with no copies in its inbox.
+    fn decode(b: &[u8]) -> Option<Delivery> {
+        Delivery::decode(b, 0).map(|(d, _)| d)
+    }
+
     fn addr(u: &str) -> DeviceAddr {
         DeviceAddr::new(u, 1)
+    }
+
+    #[test]
+    fn padded_frames_hide_the_length_within_a_bucket() {
+        let id = [7u8; 16];
+        let short = pad(&message(&id, b"hi"));
+        let longer = pad(&message(&id, &[b'x'; 200]));
+        let receipt_one = pad(&receipt(&[[1; 16]]));
+        let records_some = pad(&records(&[3; 100]));
+        // Exact: one bucket for all four.
+        assert_eq!(short.len(), PAD_MIN);
+        assert_eq!(longer.len(), PAD_MIN);
+        assert_eq!(receipt_one.len(), PAD_MIN);
+        assert_eq!(records_some.len(), PAD_MIN);
+        assert_eq!(parse(&short), Frame::Message { id, body: b"hi" });
+        assert_eq!(parse(&receipt_one), Frame::Receipt(vec![[1; 16]]));
+        assert_eq!(parse(&records_some), Frame::Records(&[3; 100]));
+        // The bucket edges: a frame that fills 256 stays there, one byte
+        // more goes to 512.
+        let edge = PAD_MIN - MAGIC_PADDED.len() - 4 - MAGIC.len() - 1 - 16;
+        assert_eq!(pad(&message(&id, &vec![0; edge])).len(), 256);
+        assert_eq!(pad(&message(&id, &vec![0; edge + 1])).len(), 512);
+        // The largest message pads to the cap, and so does one whose frame
+        // is just over 512 KiB; one just under stays at 512 KiB.
+        let max = crate::MAX_MESSAGE_BYTES;
+        let head = MAGIC_PADDED.len() + 4 + MAGIC.len() + 1 + 16;
+        assert_eq!(pad(&message(&id, &vec![0; max])).len(), PAD_MAX);
+        assert_eq!(
+            pad(&message(&id, &vec![0; 512 * 1024 - head + 1])).len(),
+            PAD_MAX
+        );
+        assert_eq!(
+            pad(&message(&id, &vec![0; 512 * 1024 - head])).len(),
+            512 * 1024
+        );
+    }
+
+    #[test]
+    fn a_padded_frame_has_one_encoding() {
+        let id = [7u8; 16];
+        let good = pad(&message(&id, b"hi"));
+        // A nonzero byte in the padding.
+        let mut dirty = good.clone();
+        *dirty.last_mut().unwrap() = 1;
+        assert_eq!(parse(&dirty), Frame::Unknown);
+        // A length past the end.
+        let mut past = good.clone();
+        past[16..20].copy_from_slice(&(good.len() as u32).to_be_bytes());
+        assert_eq!(parse(&past), Frame::Unknown);
+        // Text, or another padded frame, inside.
+        assert_eq!(parse(&pad(b"plain text")), Frame::Unknown);
+        assert_eq!(parse(&pad(&good)), Frame::Unknown);
+        // Cut short anywhere, without a panic; short of the length is Unknown.
+        for n in 0..good.len() {
+            let got = parse(&good[..n]);
+            if n < MAGIC_PADDED.len() + 4 + MAGIC.len() + 1 + 16 + 2 {
+                assert!(matches!(got, Frame::Unknown | Frame::Raw(_)), "{n}");
+            }
+        }
+        // Not padded at all still parses as before.
+        assert_eq!(
+            parse(&message(&id, b"hi")),
+            Frame::Message { id, body: b"hi" }
+        );
     }
 
     #[test]
@@ -567,8 +1114,8 @@ mod tests {
         assert_eq!(d.unconfirmed(), 1, "kept, though no longer resent");
 
         let mut saved = Vec::new();
-        d.encode(&mut saved, true);
-        let mut restored = Delivery::decode(&saved).expect("decodes");
+        d.encode(&mut saved, true, &[]);
+        let mut restored = decode(&saved).expect("decodes");
         assert_eq!(
             restored.due().len(),
             1,
@@ -600,16 +1147,16 @@ mod tests {
         assert!(d.seen_before(&format!("c{}", SEEN_MAX + 9)));
         d.saw("framed".into(), Some((addr("+a"), [5; 16])));
         let mut saved = Vec::new();
-        d.encode(&mut saved, true);
-        let mut restored = Delivery::decode(&saved).expect("decodes");
+        d.encode(&mut saved, true, &[]);
+        let mut restored = decode(&saved).expect("decodes");
         assert!(restored.seen_before("framed"));
         assert_eq!(restored.take_receipts(), vec![(addr("+a"), vec![[5; 16]])]);
-        assert!(Delivery::decode(&saved[..saved.len() - 1]).is_none());
+        assert!(decode(&saved[..saved.len() - 1]).is_none());
         let mut trailing = saved.clone();
         trailing.push(0);
-        assert!(Delivery::decode(&trailing).is_none());
+        assert!(decode(&trailing).is_none());
         for n in 0..saved.len().min(4096) {
-            let _ = Delivery::decode(&saved[..n]);
+            let _ = decode(&saved[..n]);
         }
     }
 
@@ -714,11 +1261,8 @@ mod tests {
         }
         assert_eq!(d.take_notices().len(), OUTBOX_MAX);
         let mut saved = Vec::new();
-        d.encode(&mut saved, true);
-        assert_eq!(
-            Delivery::decode(&saved).unwrap().take_notices().len(),
-            OUTBOX_MAX
-        );
+        d.encode(&mut saved, true, &[]);
+        assert_eq!(decode(&saved).unwrap().take_notices().len(), OUTBOX_MAX);
     }
 
     /// Decision 0166: each confirmed message gives one notice, handed over
@@ -742,8 +1286,8 @@ mod tests {
         assert!(d.take_notices().is_empty());
 
         let mut saved = Vec::new();
-        d.encode(&mut saved, true);
-        let mut back = Delivery::decode(&saved).expect("decodes");
+        d.encode(&mut saved, true, &[]);
+        let mut back = decode(&saved).expect("decodes");
         assert_eq!(
             back.take_notices(),
             vec![(addr("+bob"), [1; 16])],
@@ -752,22 +1296,273 @@ mod tests {
 
         // An app's own export says it has had what it was handed.
         let mut exported = Vec::new();
-        d.encode(&mut exported, false);
-        assert!(
-            Delivery::decode(&exported)
-                .unwrap()
-                .take_notices()
-                .is_empty()
-        );
+        d.encode(&mut exported, false, &[]);
+        assert!(decode(&exported).unwrap().take_notices().is_empty());
 
         assert!(d.release_notices());
         let mut saved = Vec::new();
-        d.encode(&mut saved, true);
+        d.encode(&mut saved, true, &[]);
         let mut empty = Delivery::default();
         empty.keep(addr("+bob"), [2; 16], b"c2".to_vec());
         let mut plain = Vec::new();
-        empty.encode(&mut plain, true);
+        empty.encode(&mut plain, true, &[]);
         assert_eq!(saved, plain, "nothing to report adds no section");
-        assert!(Delivery::decode(&saved).unwrap().take_notices().is_empty());
+        assert!(decode(&saved).unwrap().take_notices().is_empty());
+    }
+
+    /// Test 28: what parses as a copy, and what does not.
+    #[test]
+    fn a_copy_frame_reads_back_and_a_bad_one_is_unknown() {
+        let id = [7u8; 16];
+        let good = sent((&[5; 8], 9), &id, "acme/bob", b"hello").unwrap();
+        let read = Frame::Sent {
+            run: [5; 8],
+            number: 9,
+            id,
+            user: "acme/bob",
+            body: b"hello",
+        };
+        assert_eq!(parse(&good), read);
+        assert_eq!(parse(&pad(&good)), read);
+        assert!(matches!(
+            parse(&sent((&[5; 8], 1), &id, "acme/bob", b"").unwrap()),
+            Frame::Sent { body: b"", .. }
+        ));
+        let name_ends = MAGIC.len() + 1 + 8 + 8 + 16 + 1 + "acme/bob".len();
+        for n in MAGIC.len()..name_ends {
+            assert_eq!(parse(&good[..n]), Frame::Unknown, "{n}");
+        }
+        for user in ["", "bob", "acme/", "/bob", "acme/bob/1", "acme/bo"] {
+            let bad = sent((&[5; 8], 1), &id, user, b"hello").unwrap();
+            assert_eq!(parse(&bad), Frame::Unknown, "{user}");
+        }
+        let mut not_utf8 = good.clone();
+        not_utf8[name_ends - 1] = 0xff;
+        assert_eq!(parse(&not_utf8), Frame::Unknown);
+        assert_eq!(sent((&[5; 8], 1), &id, &"x".repeat(256), b""), None);
+    }
+
+    /// Test 28: a friend's message and its copy are of one size, whatever the
+    /// name and the text, so the size does not say which is which.
+    #[test]
+    fn a_message_and_its_copy_are_the_same_size() {
+        let id = [7u8; 16];
+        let head = MAGIC_PADDED.len() + 4 + MAGIC.len() + 1 + 16;
+        for name in 1..=64usize {
+            let user = "n".repeat(name);
+            // Around each edge where the size steps up.
+            for step in [256, 512, 4096, 512 * 1024] {
+                let edge = step - head - sent_extra(&user);
+                for len in [edge - 1, edge, edge + 1, edge + sent_extra(&user) + 1] {
+                    let body = vec![b'x'; len];
+                    let friend = pad_with(&message(&id, &body), sent_extra(&user));
+                    let copy = pad(&sent((&[5; 8], 1), &id, &user, &body).unwrap());
+                    assert_eq!(friend.len(), copy.len(), "{name} {len}");
+                }
+            }
+            // The largest message still goes; its copy is too big to make.
+            let body = vec![b'x'; crate::MAX_MESSAGE_BYTES];
+            let friend = pad_with(&message(&id, &body), sent_extra(&user));
+            assert_eq!(friend.len(), PAD_MAX);
+            assert!(pad(&sent((&[5; 8], 1), &id, &user, &body).unwrap()).len() > PAD_MAX);
+        }
+    }
+
+    fn a_copy(n: u8, len: usize) -> OwnCopy {
+        OwnCopy::Made(WaitingCopy {
+            device: Some(2),
+            id: [n; 16],
+            bytes: vec![n; len],
+        })
+    }
+
+    #[test]
+    fn copies_have_a_limit_in_number_and_in_bytes() {
+        let mut d = Delivery::default();
+        for _ in 0..COPIES_MAX {
+            assert!(d.has_copy_room(10));
+            d.keep_copy(a_copy(1, 10));
+        }
+        assert!(!d.has_copy_room(10));
+        let mut d = Delivery::default();
+        d.keep_copy(a_copy(1, COPIES_BYTES_MAX - 10));
+        assert!(d.has_copy_room(10));
+        assert!(!d.has_copy_room(11));
+        // They take no room from messages and are not messages in waiting.
+        assert_eq!(d.unconfirmed(), 0);
+        assert!(!d.confirm(&DeviceAddr::new("acme/alice", 2), &[[1; 16]]));
+    }
+
+    /// The number the next copy takes.
+    fn next(d: &Delivery) -> u64 {
+        d.next_copy().unwrap().1
+    }
+
+    /// The other device's keys in these tests.
+    const ONE: IdentityEc = [1; 33];
+    const OTHER: IdentityEc = [2; 33];
+
+    #[test]
+    fn a_copy_taken_back_gives_its_number_back() {
+        let mut d = Delivery::default();
+        assert_eq!(d.next_copy(), None, "no other device yet");
+        d.copies_for(&ONE);
+        d.keep_copy(a_copy(1, 1));
+        d.keep_copy(a_copy(2, 1));
+        assert_eq!(next(&d), 3);
+        d.take_back_copy(&[2; 16]);
+        assert_eq!((next(&d), d.copies.len()), (2, 1));
+        // One that could not be made leaves the copy before it alone.
+        d.keep_copy(OwnCopy::Skipped);
+        assert_eq!((next(&d), d.copies.len()), (3, 1));
+        d.take_back_copy(&[2; 16]);
+        assert_eq!((next(&d), d.copies.len()), (2, 1));
+    }
+
+    /// The numbers start again, under a new id, for another device and when
+    /// the sessions were dropped; what waits stays only for the same device.
+    #[test]
+    fn a_run_is_for_one_device_and_one_set_of_sessions() {
+        let mut d = Delivery::default();
+        d.copies_for(&ONE);
+        d.keep_copy(a_copy(1, 1));
+        let first = *d.next_copy().unwrap().0;
+        d.copies_for(&ONE);
+        assert_eq!((d.next_copy(), d.copies.len()), (Some((&first, 2)), 1));
+        d.restart_run();
+        let (second, number) = d.next_copy().map(|(id, n)| (*id, n)).unwrap();
+        assert_eq!((number, d.copies.len()), (1, 1));
+        assert_ne!(first, second);
+        d.keep_copy(a_copy(2, 1));
+        d.copies_for(&OTHER);
+        assert_eq!((next(&d), d.copies.len()), (1, 0));
+        assert_ne!(*d.next_copy().unwrap().0, second);
+        d.no_copies();
+        assert_eq!(d.next_copy(), None);
+    }
+
+    /// One new session is owed at a time, after the copies made on the old
+    /// one and before the others, and it takes no number and no room from
+    /// them.
+    #[test]
+    fn a_new_session_owed_goes_between_the_copies_and_is_owed_once() {
+        let mut d = Delivery::default();
+        d.copies_for(&ONE);
+        for i in 0..COPIES_MAX {
+            let OwnCopy::Made(mut copy) = a_copy(1, 0) else {
+                unreachable!()
+            };
+            copy.device = copy.device.filter(|_| i < 3);
+            d.keep_copy(OwnCopy::Made(copy));
+        }
+        assert!(!d.session_to_open());
+        d.owe_session();
+        d.owe_session();
+        assert_eq!(d.copies.len(), COPIES_MAX + 1);
+        assert_eq!(d.copies[3].id, NEW_SESSION);
+        assert_eq!(parse(&d.copies[3].bytes), Frame::Receipt(vec![NEW_SESSION]));
+        assert!(d.owes_session() && d.session_to_open());
+        assert_eq!(next(&d), COPIES_MAX as u64 + 1);
+        // Saved with the full queue behind it.
+        let mut saved = Vec::new();
+        d.encode(&mut saved, true, &[]);
+        assert!(decode(&saved).unwrap().owes_session());
+        // Opened, it is still owed until the server takes it. Another one
+        // owed by then goes after it all.
+        d.copies.iter_mut().for_each(|c| c.device = Some(2));
+        assert!(d.owes_session() && !d.session_to_open());
+        d.owe_session();
+        assert_eq!(d.copies.back().unwrap().id, NEW_SESSION);
+    }
+
+    /// Test 25: a skipped number shows once, and each run starts at 1.
+    #[test]
+    fn a_missing_copy_number_shows() {
+        let (run, later) = ([7; 8], [8; 8]);
+        let mut d = Delivery::default();
+        d.heard_from(&ONE, 2);
+        assert!(!d.saw_copy(&run, 1));
+        assert!(!d.saw_copy(&run, 2));
+        assert!(d.saw_copy(&run, 4), "3 is missing");
+        assert!(!d.saw_copy(&run, 3), "late");
+        assert!(!d.saw_copy(&run, 5));
+        // A new run: its first copy is number 1, or one is missing.
+        assert!(!d.saw_copy(&later, 1));
+        assert!(d.saw_copy(&run, 3), "the first of a run is above 1");
+        // Another address, the same device: the run goes on.
+        d.heard_from(&ONE, 9);
+        assert!(!d.saw_copy(&run, 4));
+        assert_eq!((d.heard_at(&ONE), d.heard_at(&OTHER)), (Some(9), None));
+        // Another device.
+        d.heard_from(&OTHER, 9);
+        assert!(d.saw_copy(&run, 2), "its first");
+        // At the end of the numbers, without a panic.
+        assert!(d.saw_copy(&run, u64::MAX));
+        assert!(!d.saw_copy(&run, u64::MAX));
+    }
+
+    /// Test 27: the copies come back as saved, a state saved before them
+    /// still reads, and a bad section is refused without a panic.
+    #[test]
+    fn copies_survive_a_restore_and_a_bad_section_is_refused() {
+        let mut d = Delivery::default();
+        d.keep(addr("+bob"), [1; 16], b"c1".to_vec());
+        let mut before = Vec::new();
+        d.encode(&mut before, true, &[]);
+        let read = Delivery::decode(&before, 3).expect("no copies, as before");
+        assert_eq!((read.0.next_copy(), read.1.len()), (None, 0));
+
+        d.copies_for(&ONE);
+
+        d.keep_copy(a_copy(1, 5));
+        d.keep_copy(OwnCopy::Skipped);
+        d.keep_copy(a_copy(3, 5));
+        d.owe_session();
+        d.heard_from(&OTHER, 3);
+        d.saw_copy(&[9; 8], 1);
+        d.saw_copy(&[9; 8], 2);
+        let sent = vec![(0, "acme/bob".to_owned()), (2, "acme/carol".to_owned())];
+        let mut saved = Vec::new();
+        d.encode(&mut saved, true, &sent);
+        assert!(saved.starts_with(&before), "after what was there before");
+        let (mut back, at) = Delivery::decode(&saved, 3).expect("decodes");
+        assert_eq!(at, sent);
+        assert_eq!(back.copies, d.copies);
+        assert_eq!(back.next_copy(), d.next_copy());
+        assert_eq!(next(&back), 4);
+        assert_eq!(back.heard_at(&OTHER), Some(3));
+        assert!(!back.saw_copy(&[9; 8], 3));
+        assert!(back.saw_copy(&[9; 8], 5));
+
+        // Only the places: also a section of its own.
+        let mut only = Vec::new();
+        Delivery::default().encode(&mut only, true, &sent);
+        assert_eq!(Delivery::decode(&only, 3).unwrap().1, sent);
+
+        assert!(Delivery::decode(&saved, 2).is_none(), "place 2 of 2");
+        for bad in [
+            vec![(1, "acme/bob".to_owned()), (1, "acme/bob".to_owned())],
+            vec![(2, "acme/bob".to_owned()), (0, "acme/bob".to_owned())],
+            vec![(0, "bob".to_owned())],
+        ] {
+            let mut saved = Vec::new();
+            d.encode(&mut saved, true, &bad);
+            assert!(Delivery::decode(&saved, 3).is_none(), "{bad:?}");
+        }
+        // The only shorter form that reads is the state before copies, with
+        // or without the two counts.
+        for n in 0..saved.len() {
+            let reads = Delivery::decode(&saved[..n], 3).is_some();
+            assert_eq!(reads, n == before.len() || n == before.len() + 8, "{n}");
+        }
+        saved.push(0);
+        assert!(Delivery::decode(&saved, 3).is_none());
+        // More copies than are ever kept (the new session is one more).
+        for _ in 0..COPIES_MAX {
+            d.keep_copy(a_copy(1, 0));
+        }
+        let mut many = Vec::new();
+        d.encode(&mut many, true, &[]);
+        assert!(Delivery::decode(&many, 0).is_none());
     }
 }

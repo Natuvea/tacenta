@@ -1,7 +1,9 @@
 //! The Rust head's driver for the cross-language delivery harness
 //! (harness/PROTOCOL.md): one JSON command per line on standard input, one
 //! JSON reply per line on standard output, in order. It uses the app surface
-//! (decision 0157) and, for `awaitingReceipt` only, the engine beneath it.
+//! (decision 0157) and, for `awaitingReceipt` only, the engine beneath it;
+//! the phone ops use an account key held in memory, which only the
+//! `test-signer` feature has.
 //!
 //!   cargo build -p tacenta-client --example harness_driver
 use serde_json::{Value, json};
@@ -9,8 +11,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tacenta_client::{
-    Address, Client, Content, Error, FileStateSink, Incoming, KeepState, Location, PaymentRequest,
-    Result as ClientResult, SecureStore, SecureStoreError, Tenant,
+    Client, Content, Error, FileStateSink, Incoming, KeepState, Location, PaymentRequest,
+    PendingCheck, Result as ClientResult, SecureStore, SecureStoreError, SoftwareAccountSigner,
+    Tenant,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
@@ -103,6 +106,20 @@ struct Driver {
     clients: HashMap<String, Client>,
     /// The `next` a timed-out call left running, per client.
     inflight: HashMap<String, Next>,
+    /// A phone's backup waiting for its words to be typed back, per
+    /// client id.
+    backups: HashMap<String, tacenta_client::Backup>,
+    /// A check started by `verifyCode`, per client id and user.
+    checks: HashMap<(String, String), PendingCheck>,
+    calls: HashMap<(String, String), tacenta_client::CallCheck>,
+    /// A computer waiting for its phone, per client id.
+    computers: HashMap<String, tacenta_client::ComputerLink>,
+    /// A computer being added, or a move being approved, per phone client id.
+    links: HashMap<String, tacenta_client::PendingLink>,
+    /// A new phone taking the account over, per client id.
+    moves: HashMap<String, tacenta_client::PhoneMove>,
+    /// A new words card waiting to be typed back, per phone client id.
+    cards: HashMap<String, tacenta_client::NewWords>,
 }
 
 /// A command the driver cannot read: told apart from the SDK's own
@@ -197,18 +214,33 @@ fn content_json(content: &Content) -> Value {
     }
 }
 
+/// The text of a text message, for a scenario to compare.
+fn text_of(content: &Content) -> Option<&str> {
+    match content {
+        Content::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
 fn field<'a>(cmd: &'a Value, name: &str) -> Result<&'a str, Failure> {
     cmd[name]
         .as_str()
         .ok_or_else(|| bad(format!("missing field {name}")))
 }
 
-fn parse_addr(s: &str) -> Result<Address, Failure> {
-    let (user, device) = s
-        .rsplit_once('/')
-        .ok_or_else(|| bad("an address is user/device"))?;
-    let device = device.parse().map_err(|_| bad("a device is a number"))?;
-    Ok(Address::new(user, device))
+/// The optional `keep` of `signIn` and `signUpPhone`.
+fn keep_from(cmd: &Value) -> Result<Option<KeepState>, Failure> {
+    match cmd.get("keep") {
+        Some(k) if !k.is_null() => {
+            let store = FileStore::open(field(k, "store")?)
+                .map_err(|e| bad(format!("the test store: {e}")))?;
+            Ok(Some(KeepState {
+                sink: Arc::new(FileStateSink::new(field(k, "path")?)),
+                store: Arc::new(store),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 impl Driver {
@@ -224,6 +256,14 @@ impl Driver {
 
     async fn forget(&mut self, id: &str) {
         self.inflight.remove(id);
+        self.backups.remove(id);
+        self.checks.retain(|(client, _), _| client != id);
+        self.calls.retain(|(client, _), _| client != id);
+        self.links.remove(id);
+        self.moves.remove(id);
+        self.cards.remove(id);
+        // A computer not yet added: its client is the link's, and goes with it.
+        self.computers.remove(id);
         if let Some(c) = self.clients.remove(id) {
             c.shutdown().await;
         }
@@ -239,27 +279,17 @@ impl Driver {
             }
             "signUp" => {
                 self.tenant()?
-                    .sign_up(field(cmd, "user")?, field(cmd, "password")?)
+                    .sign_up_without_phone(field(cmd, "user")?, field(cmd, "password")?)
                     .await?;
                 Ok(json!({}))
             }
             "signIn" => {
                 let id = field(cmd, "id")?.to_owned();
                 self.forget(&id).await;
-                let keep = match cmd.get("keep") {
-                    Some(k) if !k.is_null() => {
-                        let store = FileStore::open(field(k, "store")?)
-                            .map_err(|e| bad(format!("the test store: {e}")))?;
-                        Some(KeepState {
-                            sink: Arc::new(FileStateSink::new(field(k, "path")?)),
-                            store: Arc::new(store),
-                        })
-                    }
-                    _ => None,
-                };
+                let keep = keep_from(cmd)?;
                 let client = self
                     .tenant()?
-                    .sign_in(field(cmd, "user")?, field(cmd, "password")?, keep)
+                    .sign_in_without_phone(field(cmd, "user")?, field(cmd, "password")?, keep)
                     .await?;
                 let address = client.address().to_string();
                 self.clients.insert(id, client);
@@ -270,12 +300,13 @@ impl Driver {
                     .client(field(cmd, "id")?)?
                     .find(field(cmd, "user")?)
                     .await?;
-                Ok(json!({ "address": found.map(|a| a.to_string()) }))
+                Ok(json!({ "person": found }))
             }
             "send" => {
-                let to = parse_addr(field(cmd, "to")?)?;
+                // Passed on unchecked, so a refusal is the SDK's own.
+                let to = field(cmd, "to")?;
                 let content = content_from(cmd)?;
-                let sent = self.client(field(cmd, "id")?)?.send(&to, content).await?;
+                let sent = self.client(field(cmd, "id")?)?.send(to, content).await?;
                 Ok(json!({ "sent": sent }))
             }
             "next" => {
@@ -300,32 +331,534 @@ impl Driver {
                 Ok(match got {
                     None => json!({ "item": null }),
                     Some(Err(e)) => return Err(e.into()),
-                    Some(Ok(Incoming::Message(m))) => {
-                        let text = match &m.content {
-                            Content::Text(text) => Some(text.clone()),
-                            _ => None,
-                        };
-                        json!({ "item": {
-                            "kind": "message",
-                            "from": m.from.to_string(),
-                            "id": m.id,
-                            "content": content_json(&m.content),
-                            "text": text,
-                        }})
-                    }
+                    Some(Ok(Incoming::Message(m))) => json!({ "item": {
+                        "kind": "message",
+                        "from": m.from,
+                        "id": m.id,
+                        "content": content_json(&m.content),
+                        "text": text_of(&m.content),
+                    }}),
+                    Some(Ok(Incoming::Sent { to, content, id })) => json!({ "item": {
+                        "kind": "sent",
+                        "to": to,
+                        "id": id,
+                        "content": content_json(&content),
+                        "text": text_of(&content),
+                    }}),
                     Some(Ok(Incoming::Unreadable { from })) => json!({ "item": {
                         "kind": "unreadable",
-                        "from": from.to_string(),
+                        "from": from,
                     }}),
                     Some(Ok(Incoming::Delivered { to, id })) => json!({ "item": {
                         "kind": "delivered",
-                        "to": to.to_string(),
+                        "to": to,
                         "id": id,
                     }}),
                     Some(Ok(Incoming::SessionsReset)) => json!({ "item": {
                         "kind": "sessionsReset",
                     }}),
                 })
+            }
+            "signUpPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let client = self
+                    .tenant()?
+                    .sign_up(
+                        field(cmd, "user")?,
+                        field(cmd, "password")?,
+                        keep_from(cmd)?,
+                        Arc::new(key),
+                    )
+                    .await?;
+                let address = client.address().to_string();
+                self.clients.insert(id, client);
+                Ok(json!({ "address": address }))
+            }
+            "resumePhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let client = self
+                    .tenant()?
+                    .resume_sign_up(
+                        field(cmd, "user")?,
+                        field(cmd, "password")?,
+                        keep_from(cmd)?,
+                        Arc::new(key),
+                    )
+                    .await?;
+                let address = client.address().to_string();
+                self.clients.insert(id, client);
+                Ok(json!({ "address": address }))
+            }
+            "backupState" => {
+                let state = match self
+                    .client(field(cmd, "id")?)?
+                    .devices()
+                    .profile()
+                    .await
+                    .map(|p| p.backup)?
+                {
+                    tacenta_client::BackupState::Due => "due",
+                    tacenta_client::BackupState::Ready => "ready",
+                    _ => "backedUp",
+                };
+                Ok(json!({ "state": state }))
+            }
+            "backUp" => {
+                let id = field(cmd, "id")?.to_owned();
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let backup = self.client(&id)?.devices().back_up(&key).await?;
+                let words = backup.words();
+                self.backups.insert(id, backup);
+                Ok(json!({ "words": words }))
+            }
+            "confirmBackup" => {
+                let id = field(cmd, "id")?.to_owned();
+                let typed: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                self.backups
+                    .get(&id)
+                    .ok_or_else(|| bad(format!("no backup {id}")))?
+                    .confirm(&typed)
+                    .await?;
+                self.backups.remove(&id);
+                Ok(json!({}))
+            }
+            "changePassword" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.client(&id)?
+                    .change_password(field(cmd, "current")?, field(cmd, "new")?)
+                    .await?;
+                Ok(json!({}))
+            }
+            "setPush" => {
+                let id = field(cmd, "id")?.to_owned();
+                let push = match cmd.get("platform").and_then(|p| p.as_str()) {
+                    None => None,
+                    Some(platform) => Some(tacenta_client::PushToken {
+                        platform: match platform {
+                            "apple" => tacenta_client::PushPlatform::Apple,
+                            "google" => tacenta_client::PushPlatform::Google,
+                            _ => return Err(malformed("platform is apple or google")),
+                        },
+                        token: field(cmd, "token")?.to_owned(),
+                    }),
+                };
+                self.client(&id)?.set_push(push).await?;
+                Ok(json!({}))
+            }
+            "changePasswordByPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                self.client(&id)?
+                    .devices()
+                    .change_password(
+                        &key,
+                        &tacenta_client::PasswordWith::Current(field(cmd, "current")?.into()),
+                        field(cmd, "new")?,
+                    )
+                    .await?;
+                Ok(json!({}))
+            }
+            "resetPassword" => {
+                let id = field(cmd, "id")?.to_owned();
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let words: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                self.client(&id)?
+                    .devices()
+                    .change_password(
+                        &key,
+                        &tacenta_client::PasswordWith::Words(words.to_vec()),
+                        field(cmd, "new")?,
+                    )
+                    .await?;
+                Ok(json!({}))
+            }
+            "verifyCode" => {
+                let id = field(cmd, "id")?.to_owned();
+                let user = field(cmd, "user")?.to_owned();
+                let check = self.client(&id)?.contacts().check(&user).await?;
+                let code = check.code().to_owned();
+                self.checks.insert((id, user), check);
+                Ok(json!({ "code": code }))
+            }
+            "checked" => {
+                let all = self.client(field(cmd, "id")?)?.contacts().list().await?;
+                let all: Vec<_> = all
+                    .into_iter()
+                    .map(|c| {
+                        json!({
+                            "user": c.user,
+                            "by": c.by.map(|b| match b {
+                                tacenta_client::CheckedBy::Call => "call",
+                                _ => "scan",
+                            }),
+                            "met": c.met.map(|m| match m {
+                                tacenta_client::Met::Video => "video",
+                                _ => "inPerson",
+                            }),
+                            "on": c.on,
+                            "held": c.held,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "checked": all }))
+            }
+            "signInComputer" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let signed = self
+                    .tenant()?
+                    .sign_in_computer(
+                        field(cmd, "user")?,
+                        field(cmd, "password")?,
+                        keep_from(cmd)?,
+                    )
+                    .await?;
+                match signed {
+                    tacenta_client::ComputerSignIn::Ready(client) => {
+                        let address = client.address().to_string();
+                        self.clients.insert(id, client);
+                        Ok(json!({ "address": address }))
+                    }
+                    tacenta_client::ComputerSignIn::Link(link) => {
+                        let code = link.code();
+                        self.computers.insert(id, link);
+                        Ok(json!({ "code": code }))
+                    }
+                }
+            }
+            "moveToThisPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let typed: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                let moving = self
+                    .tenant()?
+                    .move_to_this_phone(field(cmd, "user")?, &typed, keep_from(cmd)?, Arc::new(key))
+                    .await?;
+                let code = moving.code();
+                self.moves.insert(id, moving);
+                Ok(json!({ "code": code }))
+            }
+            "moveToPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                let pending = self
+                    .client(&id)?
+                    .devices()
+                    .move_to(field(cmd, "code")?)
+                    .await?;
+                self.links.insert(id, pending);
+                Ok(json!({}))
+            }
+            "newWords" => {
+                let id = field(cmd, "id")?.to_owned();
+                let old: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                let card = self.client(&id)?.devices().new_words(&old).await?;
+                let words = card.words();
+                self.cards.insert(id, card);
+                Ok(json!({ "words": words }))
+            }
+            "confirmNewWords" => {
+                let id = field(cmd, "id")?.to_owned();
+                let typed: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let card = self
+                    .cards
+                    .get(&id)
+                    .ok_or_else(|| bad(format!("no new card {id}")))?;
+                card.confirm(&typed, &key).await?;
+                self.cards.remove(&id);
+                Ok(json!({}))
+            }
+            "movedAway" => {
+                let moved = self
+                    .client(field(cmd, "id")?)?
+                    .devices()
+                    .profile()
+                    .await
+                    .map(|p| p.moved)?;
+                Ok(json!({ "moved": moved }))
+            }
+            "signInPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let keep = keep_from(cmd)?.ok_or_else(|| bad("signInPhone takes keep"))?;
+                let client = self.tenant()?.sign_in(field(cmd, "user")?, keep).await?;
+                let address = client.address().to_string();
+                self.clients.insert(id, client);
+                Ok(json!({ "address": address }))
+            }
+            "recoverOnThisPhone" => {
+                let id = field(cmd, "id")?.to_owned();
+                self.forget(&id).await;
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let typed: Vec<String> = cmd["words"]
+                    .as_array()
+                    .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                    .ok_or_else(|| bad("words is a list of strings"))?;
+                let client = self
+                    .tenant()?
+                    .recover_on_this_phone(
+                        field(cmd, "user")?,
+                        &typed,
+                        keep_from(cmd)?,
+                        Arc::new(key),
+                    )
+                    .await?;
+                let address = client.address().to_string();
+                self.clients.insert(id, client);
+                Ok(json!({ "address": address }))
+            }
+            "newLinkCode" | "linkNumbers" | "finishLink"
+                if self.moves.contains_key(field(cmd, "id")?) =>
+            {
+                let id = field(cmd, "id")?.to_owned();
+                let moving = &self.moves[&id];
+                match field(cmd, "op")? {
+                    "newLinkCode" => Ok(json!({ "code": moving.new_code().await? })),
+                    "linkNumbers" => Ok(json!({ "numbers": moving.numbers().await? })),
+                    _ => {
+                        let Some(client) = moving.finish().await? else {
+                            return Ok(json!({ "address": null }));
+                        };
+                        self.moves.remove(&id);
+                        let address = client.address().to_string();
+                        self.clients.insert(id, client);
+                        Ok(json!({ "address": address }))
+                    }
+                }
+            }
+            "newLinkCode" | "linkNumbers" | "finishLink" => {
+                let id = field(cmd, "id")?.to_owned();
+                let link = self
+                    .computers
+                    .get(&id)
+                    .ok_or_else(|| bad("signInComputer first"))?;
+                match field(cmd, "op")? {
+                    "newLinkCode" => Ok(json!({ "code": link.new_code().await? })),
+                    "linkNumbers" => Ok(json!({ "numbers": link.numbers().await? })),
+                    _ => {
+                        let Some(client) = link.finish().await? else {
+                            return Ok(json!({ "address": null }));
+                        };
+                        self.computers.remove(&id);
+                        let address = client.address().to_string();
+                        self.clients.insert(id, client);
+                        Ok(json!({ "address": address }))
+                    }
+                }
+            }
+            "addComputer" => {
+                let id = field(cmd, "id")?.to_owned();
+                let pending = self.client(&id)?.devices().add(field(cmd, "code")?).await?;
+                self.links.insert(id, pending);
+                Ok(json!({}))
+            }
+            "computerState" => {
+                let state = self
+                    .client(field(cmd, "id")?)?
+                    .devices()
+                    .profile()
+                    .await
+                    .map(|p| p.computer_state)?;
+                Ok(json!({ "state": state.map(|s| match s {
+                    tacenta_client::ComputerState::SignedIn => "signedIn",
+                    tacenta_client::ComputerState::EndingSoon => "endingSoon",
+                    tacenta_client::ComputerState::Removed => "removed",
+                    tacenta_client::ComputerState::SignedOutHere => "signedOutHere",
+                    _ => "signedOut",
+                }) }))
+            }
+            "renewalDue" => {
+                let due = self
+                    .client(field(cmd, "id")?)?
+                    .devices()
+                    .profile()
+                    .await
+                    .map(|p| p.renewal_due)?;
+                Ok(json!({ "due": due }))
+            }
+            "keepSignedIn" | "removeComputer" => {
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let devices = self.client(field(cmd, "id")?)?.devices();
+                if field(cmd, "op")? == "keepSignedIn" {
+                    devices.keep_signed_in(&key).await?;
+                } else {
+                    devices.remove(&key).await?;
+                }
+                Ok(json!({}))
+            }
+            "signOutComputer" => {
+                self.client(field(cmd, "id")?)?.devices().sign_out().await?;
+                Ok(json!({}))
+            }
+            "advanceClock" => {
+                let minutes = cmd["minutes"]
+                    .as_u64()
+                    .ok_or_else(|| malformed("minutes is a whole number"))?;
+                self.client(field(cmd, "id")?)?
+                    .advance_clock(minutes)
+                    .await?;
+                Ok(json!({}))
+            }
+            "linkedComputer" => {
+                let found = self
+                    .client(field(cmd, "id")?)?
+                    .devices()
+                    .profile()
+                    .await
+                    .map(|p| p.computer)?;
+                Ok(json!({ "address": found.map(|a| a.to_string()) }))
+            }
+            "linkReady" | "confirmLink" => {
+                let id = field(cmd, "id")?.to_owned();
+                let pending = self
+                    .links
+                    .get(&id)
+                    .ok_or_else(|| bad("addComputer first"))?;
+                if field(cmd, "op")? == "linkReady" {
+                    return Ok(json!({ "ready": pending.ready().await? }));
+                }
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                let outcome = match pending.confirm(field(cmd, "numbers")?, &key).await? {
+                    tacenta_client::LinkOutcome::Linked => "linked",
+                    tacenta_client::LinkOutcome::TryAgain => "tryAgain",
+                    _ => "stopped",
+                };
+                Ok(json!({ "outcome": outcome }))
+            }
+            "checkByCall" => {
+                let id = field(cmd, "id")?.to_owned();
+                let user = field(cmd, "user")?.to_owned();
+                let call = self.client(&id)?.contacts().check_by_call(&user).await?;
+                self.calls.insert((id, user), call);
+                Ok(json!({}))
+            }
+            "callNumbers" | "confirmCall" => {
+                let key = (field(cmd, "id")?.to_owned(), field(cmd, "user")?.to_owned());
+                let call = self
+                    .calls
+                    .get(&key)
+                    .ok_or_else(|| bad("checkByCall first"))?;
+                if field(cmd, "op")? == "callNumbers" {
+                    return Ok(json!({ "numbers": call.numbers().await? }));
+                }
+                let outcome = match call.confirm(field(cmd, "numbers")?).await? {
+                    tacenta_client::CallOutcome::Checked => "checked",
+                    tacenta_client::CallOutcome::TryAgain => "tryAgain",
+                    _ => "noMatch",
+                };
+                Ok(json!({ "outcome": outcome }))
+            }
+            "alerts" => {
+                let alerts = self.client(field(cmd, "id")?)?.alerts().await?;
+                let alerts: Vec<_> = alerts
+                    .into_iter()
+                    .map(|a| json!({ "id": a.id, "kind": a.kind, "user": a.user }))
+                    .collect();
+                Ok(json!({ "alerts": alerts }))
+            }
+            "publishNextList" => {
+                let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                let key = SoftwareAccountSigner::from_scalar(&scalar)
+                    .ok_or_else(|| bad("not a P-256 scalar"))?;
+                self.client(field(cmd, "id")?)?
+                    .publish_next_list(&key)
+                    .await?;
+                Ok(json!({}))
+            }
+            "acknowledgeAlert" => {
+                let client = self.client(field(cmd, "id")?)?;
+                client.acknowledge_alert(field(cmd, "alert")?).await?;
+                Ok(json!({}))
+            }
+            "check" => {
+                let key = (field(cmd, "id")?.to_owned(), field(cmd, "user")?.to_owned());
+                let check = self
+                    .checks
+                    .get(&key)
+                    .ok_or_else(|| bad("verifyCode first"))?;
+                check.scan(field(cmd, "code")?).await?;
+                check
+                    .confirm(match cmd.get("met").and_then(Value::as_str) {
+                        Some("video") => tacenta_client::Met::Video,
+                        Some("inPerson") => tacenta_client::Met::InPerson,
+                        _ => return Err(bad("met: inPerson or video")),
+                    })
+                    .await?;
+                self.checks.remove(&key);
+                Ok(json!({}))
             }
             "awaitingReceipt" => {
                 let client = self.client(field(cmd, "id")?)?;

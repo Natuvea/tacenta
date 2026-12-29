@@ -1,0 +1,24 @@
+[package]
+name = "tacenta-devicelist"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Signed device lists and the contact rules that check them (decision 0162)"
+
+[features]
+# A software account key, for tests and the harness only. Shipped builds
+# must not carry it (decision 0162: the account key lives in the phone's
+# security chip).
+test-signer = []
+
+[dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
+sha2 = "0.11"
+hkdf = "0.13"
+crypto-bigint = { version = "0.7", default-features = false }
+zeroize = "1"
+
+[dev-dependencies]
+serde_json = "1"
+tacenta-devicelist = { path = ".", features = ["test-signer"] }

@@ -5,77 +5,42 @@
  * that a rewrite of the site's data cannot roll back, so it refuses there.
  *
  * The protocol, the sessions and the kept state are the same Rust the
- * native clients run, compiled to WebAssembly; the calls are the same as on
- * every head (`sdk/SURFACE.md`, decision 0157).
+ * native clients run, compiled to WebAssembly; the calls are the same in
+ * every language (`sdk/SURFACE.md`).
+ *
+ * A person's account lives on their phone, in the Tacenta app; this
+ * package signs a computer in for that phone to add:
  *
  *     const tenant = await Tenant.connect("tct_your_api_key");
- *     await tenant.signUp("alice", "correct horse");
- *     const alice = await tenant.signIn("alice", "correct horse", {
+ *     const signIn = await tenant.signInComputer("alice", "her computer password", {
  *       sink: fileStateSink("alice.state"),
- *       store: osKeychainStore("com.example.alice"),
+ *       store: tpmStore("alice-chip", "com.example.alice", pin), // the PIN the TPM limits
  *     });
- *     const bob = await alice.find("bob");
- *     if (bob) await alice.send(bob, "hello");
+ *     // Otherwise show link.code as a QR code for the phone to scan, then
+ *     // link.numbers() for the person to compare, then link.finish() until
+ *     // it gives the client.
+ *     const alice = "client" in signIn ? signIn.client : await waitForPhone(signIn.link);
+ *     // Read from the start: the friends checked on the phone come this way too.
  *     for await (const item of alice.messages()) {
- *       if (item.kind === "message") console.log(item.message.from, item.message.content);
- *       else if (item.kind === "unreadable") console.log(`a message from ${item.from} could not be read`);
- *       else if (item.kind === "delivered") console.log(`message ${item.id} arrived on ${item.to}`);
- *       else console.log("some earlier messages can't be shown on this device");
+ *       if (item.kind === "message") console.log("from", item.message.from, item.message.content);
+ *       if (item.kind === "sent") console.log("from me, on my phone, to", item.to, item.content);
+ *       if (item.kind === "delivered") console.log("arrived:", item.id);
  *     }
+ *
+ * And, while that loop runs, to write to a friend checked on the phone:
+ *
+ *     const id = await alice.send("bob", "hello");
  */
 
 import { TacentaHandle, Client as WasmClient } from "../wasm/tacenta.js";
-import { documentUrl, openSocket, ready } from "./socket.js";
+import { TacentaError, asTacentaError, needText } from "./errors.js";
+import { type OpenSocket, documentUrl, openSocket, ready } from "./socket.js";
 
 /** Where the document that names the services lives on a server. */
 export const WELL_KNOWN_PATH = "/.well-known/tacenta";
 
 /** The hosted service. */
 export const DEFAULT_SERVER = "tacenta.com";
-
-/**
- * The kinds of `TacentaError`, the same on every head (decision record
- * 0090); `sdk/SURFACE.md` describes each. A kind may be added, so handle
- * the ones you branch on and let the rest fall through.
- */
-export const ERROR_KINDS = [
-  "network",
-  "discovery",
-  "unknownTenant",
-  "usernameTaken",
-  "invalidUsername",
-  "weakPassword",
-  "signUpRefused",
-  "signInRefused",
-  "identityMismatch",
-  "notFound",
-  "rateLimited",
-  "serverFailure",
-  "state",
-  "storeUnavailable",
-  "unsupportedPlatform",
-  "invalidArgument",
-  "internal",
-] as const;
-
-/** What an app can branch on: the kind of a `TacentaError`. */
-export type ErrorKind = (typeof ERROR_KINDS)[number];
-
-/** Every error this package throws. */
-export class TacentaError extends Error {
-  constructor(
-    /** The kind, to branch on. */
-    public readonly kind: ErrorKind,
-    message: string,
-  ) {
-    super(message);
-    this.name = "TacentaError";
-  }
-}
-
-function isKind(value: unknown): value is ErrorKind {
-  return typeof value === "string" && (ERROR_KINDS as readonly string[]).includes(value);
-}
 
 /**
  * Run a call against the wasm module and make whatever it throws a
@@ -87,16 +52,12 @@ async function wrap<T>(call: () => T | Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (thrown) {
-    if (thrown instanceof TacentaError) throw thrown;
-    const kind = (thrown as { kind?: unknown } | null)?.kind;
-    const message = thrown instanceof Error ? thrown.message : String(thrown);
-    throw new TacentaError(isKind(kind) ? kind : "internal", message);
+    throw asTacentaError(thrown, "internal");
   }
 }
 
 /**
- * What a message carries (decision 0159). `send` also takes a string, as
- * text.
+ * What a message carries. `send` also takes a string, as text.
  *
  * - `text`: the size limit only.
  * - `location`: a place for the app to show on a map. Degrees, carried to
@@ -132,16 +93,17 @@ export type Content =
   | { kind: "custom"; name: string; data: Uint8Array }
   | { kind: "unsupported" };
 
-/** A message, decrypted. */
+/** Someone wrote to you: a message, decrypted. */
 export class Message {
   constructor(
-    /** The sender, `user/device`. */
+    /** Who wrote it, `tenant/name`. To answer, send to this. */
     public readonly from: string,
     /** What it carries. */
     public readonly content: Content,
     /**
      * Stable across redelivery: a message handed over again after a crash
-     * has the same id, so an app that stores by id stores it once.
+     * has the same id, so an app that stores by id stores it once. It is
+     * this device's own id for it, not the one `send` gave the sender.
      */
     public readonly id: string,
   ) {}
@@ -178,25 +140,47 @@ function contentOf(json: string): Content {
 }
 
 /**
- * What arrives, in order: a message, or notice that a message from `from`
- * arrived and could not be read (its content is lost to this device, for
- * instance after an older backup was restored; given once per sender until
- * one of their messages reads again), or notice that this device's sessions
- * were discarded at sign-in (`sessionsReset`: its saved state was found
- * older than one already seen, by the secure store's counter or by a record
- * this device signed that the server showed, which the server cannot cause
- * by itself; contacts' next messages start new sessions and what they sent
- * under the old ones is lost; show one quiet line, such as "Some earlier
- * messages can't be shown on this phone.", in the chats it affects), or
- * notice that a message this device sent arrived on `to`'s device
- * (`delivered`: `id` is what `send` returned; given again if the app
- * restarts before it asks for the next item, so mark it by id; until then a
- * sent message is on its way, and the server keeps it until the recipient's
- * device takes it). Within one delivery, `unreadable` items come first,
- * then the messages, then the `delivered` items.
+ * What arrives, in order.
+ *
+ * - `message`: someone wrote to you.
+ * - `sent`: you wrote it on your other device.
+ * - `delivered`: it arrived.
+ *
+ * People are named `tenant/name` everywhere here, as `contacts().list()`
+ * gives them and `send` takes them. The details:
+ *
+ * - `sent`: on the computer, what you sent from the phone, and the other way
+ *   round. Show it in `to`'s chat as your own message, with no alert. `id`
+ *   is what `send` returned on that device, and an item may be given again,
+ *   so store it by id. It does not say that the friend has the message: only
+ *   the device that sent it is told that.
+ * - `delivered`: a message this device sent is on one of `to`'s devices;
+ *   `id` is what `send` returned. It comes once for each device the friend
+ *   has, and again if the app restarts before it asks for the next item, so
+ *   mark the message by id. Until then the message is on its way, and the
+ *   server keeps it until the friend's device takes it.
+ * - `unreadable`: a message from `from` arrived and could not be read. Its
+ *   content is lost to this device, for instance after an older backup was
+ *   restored. Given once per device it came from, until a message from there
+ *   reads again. If `from` is you, some messages you sent from your phone may
+ *   be missing here, and it is given again when more may be. Show one line
+ *   that says so ("may be": it can also be something your two devices tell
+ *   each other), and open no chat with yourself. To tell whether it is you:
+ *   `client.address.startsWith(item.from + "/")`.
+ * - `sessionsReset`: this device's sessions were discarded at sign-in. Its
+ *   saved state was found older than one already seen, by the secure store's
+ *   counter or by a record this device signed that the server showed; the
+ *   server cannot cause it by itself. What friends sent under the old
+ *   sessions is lost, and their next messages start new ones. Show one quiet
+ *   line, such as "Some earlier messages can't be shown on this computer.",
+ *   in the chats it affects.
+ *
+ * Within one delivery, `unreadable` items come first, then `message` and
+ * `sent` items in the order they arrived, then the `delivered` items.
  */
 export type Incoming =
   | { kind: "message"; message: Message }
+  | { kind: "sent"; to: string; content: Content; id: string }
   | { kind: "unreadable"; from: string }
   | { kind: "delivered"; to: string; id: string }
   | { kind: "sessionsReset" };
@@ -208,7 +192,9 @@ export type Incoming =
  *
  * Throw an error whose `kind` is `"storeUnavailable"` when the storage exists
  * but cannot be reached now (a locked keychain); the client reports that kind
- * so the app can retry. Anything else thrown is reported as `"state"`.
+ * so the app can retry. It passes on `"deviceNotSecureEnough"` (with your
+ * `reason`) and `"deviceLockChanged"` too. Anything else thrown is reported as
+ * `"state"`.
  */
 export interface SecureStore {
   /** The wrapping key: 32 bytes, created on first use, the same on every run. */
@@ -226,11 +212,11 @@ export interface SecureStore {
  * Where a client's state is saved. The client calls `save` with the full
  * sealed state at sign-in and whenever it changes, and `load` once, at
  * sign-in. Resolve `save` once the bytes are durable; reject to refuse the
- * operation the save was for. `load` resolves to what was saved last, or
- * null if nothing was; reject if it cannot tell, which stops the sign-in
- * rather than start a new identity over the saved one. The bytes are
- * encrypted and authenticated under the secure store's key (decision 0167);
- * keep them private all the same. `fileStateSink` is ready made.
+ * operation the save was for. `load` resolves to what was saved last, or null
+ * if nothing was; reject if it cannot tell, which stops the sign-in rather
+ * than start a new identity over the saved one. The bytes are encrypted and
+ * authenticated under the secure store's key; keep them private all the same.
+ * `fileStateSink` is ready made.
  */
 export interface StateSink {
   save(state: Uint8Array): Promise<void>;
@@ -239,7 +225,7 @@ export interface StateSink {
 
 /**
  * How a signed-in client keeps its state: where it is saved, and the secure
- * store it is sealed under (`osKeychainStore`). Without it nothing is kept,
+ * store it is sealed under (`tpmStore`, or `touchIdStore` on a Mac). Without it nothing is kept,
  * and the next sign-in is a new device identity, which suits a bot or a
  * test, not a person.
  */
@@ -260,7 +246,8 @@ export interface KeepState {
  * only the app can read it.
  */
 export function fileStateSink(path: string): StateSink {
-  return {
+  needText(path, "fileStateSink needs the path of its file");
+  const file: StateSink = {
     async save(state: Uint8Array): Promise<void> {
       const { open, rename, unlink } = await import("node:fs/promises");
       const { constants } = await import("node:fs");
@@ -312,12 +299,19 @@ export function fileStateSink(path: string): StateSink {
       }
     },
   };
+  const orState = (e: unknown): never => {
+    throw asTacentaError(e, "state");
+  };
+  return {
+    save: (state) => file.save(state).catch(orState),
+    load: () => file.load().catch(orState),
+  };
 }
 
 /**
- * This head runs on Node only. A browser (a Chrome extension included) has
+ * This package runs on Node only. A browser (a Chrome extension included) has
  * no storage that protects keys from the page's scripts or resists rollback,
- * so the head refuses there rather than offer weaker protection.
+ * so it refuses there rather than offer weaker protection.
  */
 function requireNode(): void {
   const g = globalThis as { process?: { versions?: { node?: string } }; window?: unknown; document?: unknown; chrome?: { runtime?: unknown } };
@@ -330,58 +324,142 @@ function requireNode(): void {
   }
 }
 
+/**
+ * Something to tell the person: `listUpdateMissed`, `user`'s devices
+ * changed and the change could not be fetched; `computerAdded`, `user`
+ * added a computer; `newPhone`, `user` moved to a new phone with their
+ * secret words alone, and what is sent to them waits until they are
+ * checked again. A kind may be added.
+ */
+export type AlertKind = "listUpdateMissed" | "computerAdded" | "newPhone";
+
+/** Something to tell the person. */
+export interface Alert {
+  /** Names it for `acknowledgeAlert`. */
+  readonly id: string;
+  readonly kind: AlertKind;
+  /** Who it is about, `tenant/username`. */
+  readonly user: string;
+}
+
+/** A checked person: how, where (as the person said) and the day, each null for a check kept before notes. */
+export interface Checked {
+  /** `tenant/username`; `send` takes it. */
+  readonly user: string;
+  readonly by: "scan" | "call" | null;
+  readonly met: "inPerson" | "video" | null;
+  /** `YYYY-MM-DD`, UTC. */
+  readonly on: string | null;
+  /** They moved to a new phone with their secret words alone: what is sent to them waits until a person checks them again. */
+  readonly held: boolean;
+}
+
+/** The people this user has checked. */
+export interface Contacts {
+  /** Everyone checked, in order. */
+  list(): Promise<Checked[]>;
+}
+
+/** On a computer the phone added: whether it is signed in by its own clock. */
+export type ComputerState = "signedIn" | "endingSoon" | "signedOut" | "removed" | "signedOutHere";
+
+/** Where the backup of the phone's secret words stands. */
+export type BackupState = "backedUp" | "ready" | "due";
+
+/** What a Devices screen shows. */
+export interface Profile {
+  /** On an old phone: the account moved away, and the client shut down. */
+  readonly moved: boolean;
+  /** On the phone: its computer (`tenant/user/device`), or null. */
+  readonly computer: string | null;
+  /** On a computer: whether it is signed in; null on a phone. */
+  readonly computerState: ComputerState | null;
+  /** On the phone: time to ask "Stay signed in on [name]?". */
+  readonly renewalDue: boolean;
+  /** Where the backup of the secret words stands. */
+  readonly backup: BackupState;
+  /** Whether this device gave a push token the server took. */
+  readonly push: boolean;
+}
+
+/** This account's devices, as a computer sees them. */
+export interface Devices {
+  /** What a Devices screen shows, in one read. */
+  profile(): Promise<Profile>;
+  /** Sign out on this computer; the client shuts down. The phone sees it. */
+  signOut(): Promise<void>;
+}
+
+/** A computer waiting for its phone. */
+export interface ComputerLink {
+  /** The code to show as a QR code. Good for one use and five minutes. */
+  readonly code: string;
+  /** A new code, after five minutes or after the link stopped; after a stop, refused for a minute or two. */
+  newCode(): Promise<string>;
+  /** The six numbers to show once the phone has scanned the code, or null before. */
+  numbers(): Promise<string | null>;
+  /**
+   * The client once the phone has added this computer, or null before.
+   * Rejects as `invalidArgument` once the phone stopped the link (the
+   * numbers did not match twice), or its time is over: say so, and start
+   * again with a new sign-in, or a new code within ten minutes of signing in.
+   * When a call on the link fails its connections are closed, so a program
+   * that gives up ends.
+   */
+  finish(): Promise<Client | null>;
+}
+
+/** Where a computer's sign-in stands. */
+export type ComputerSignIn = { client: Client } | { link: ComputerLink };
+
 /** One user signed in on one device. */
 export class Client {
   /** @internal */
   constructor(private readonly inner: WasmClient) {}
 
-  /** This device's address, `user/device`. */
+  /** This device's address, `tenant/name/device`: who is signed in, and on which of their devices. */
   get address(): string {
     return this.inner.address();
   }
 
-  /** Look a username up in this tenant: its address, or undefined. */
-  async find(username: string): Promise<string | undefined> {
-    return await wrap(() => this.inner.find(username));
-  }
-
   /**
-   * Send content to an address (`user/device`): a string is text. Content
-   * that breaks a rule is refused with `invalidArgument` and nothing is
-   * sent. Kept and resent until the recipient's device confirms it: once this
-   * resolves, do not send it again, even after a network failure. Resolves
-   * to the message's id, which a `delivered` item names when it arrives.
-   * Refused with `rateLimited` while too many sent messages still await
-   * their receipts; nothing is sent, so retry later.
+   * Send a message to a person: `client.send("bob", "hello")`.
+   *
+   * `to` is a person, not a device: a name such as `bob`, or `acme/bob` as
+   * `contacts().list()` gives it. To answer a message, send to its `from`.
+   * It goes to every device they have, and your own other device shows it
+   * too, as a `sent` item. A device's address (`acme/bob/1`) is refused with
+   * `invalidArgument`, and so is your own name.
+   *
+   * `content` is a string for text, or a `Content`. Content that breaks a
+   * rule is refused with `invalidArgument` and nothing is sent.
+   *
+   * Resolves to the message's id, which a `delivered` item names when it
+   * arrives. The message is kept and sent again until then: once this
+   * resolves, do not send it again, even after a network failure. If the
+   * person has a new phone and must be checked again, the message is kept and
+   * goes once they are checked: `contacts().list()` shows them as `held`.
+   *
+   * Refused with `notChecked` for someone you have not checked on the phone.
+   * The friends you checked arrive while `messages()` is read, so start
+   * reading before the first send. Refused with `rateLimited` while too many
+   * sent messages have not arrived yet: try again later. Nothing is sent
+   * when it is refused.
    */
   async send(to: string, content: Content | string): Promise<string> {
     if (typeof to !== "string") {
-      throw new TacentaError("invalidArgument", "to must be an address, user/device");
+      throw new TacentaError("invalidArgument", "send takes a person, such as bob or acme/bob");
     }
     const json = contentJson(content);
     return await wrap(() => this.inner.send(to, json));
   }
 
-
-  /**
-   * Change this user's password. Ask the person for their current password
-   * as well as the new one, so someone holding an unlocked device cannot
-   * change it. Every other session ends. A wrong current password is
-   * `signInRefused` (`rateLimited` after too many), a weak new one is
-   * `weakPassword`. This client carries on as it was. If it fails with a
-   * network error the server may have made the change: the client then
-   * tries the new password if the old one is refused when it signs itself in
-   * again, and trying the change again is `signInRefused` if it went through.
-   */
-  async changePassword(current: string, newPassword: string): Promise<void> {
-    await wrap(() => this.inner.changePassword(current, newPassword));
-  }
-
   /**
    * What arrives, one at a time, in order, for
    * `for await (const item of client.messages())`. It ends once the client
-   * is shut down. Run one loop per client; a send goes through while it
-   * waits.
+   * is shut down. When the network is away for more than some seconds it
+   * throws an error of kind `network`: wait a moment and start it again.
+   * Run one loop per client; a send goes through while it waits.
    */
   async *messages(): AsyncGenerator<Incoming, void, void> {
     for (;;) {
@@ -389,6 +467,8 @@ export class Client {
       if (item === undefined) return;
       if (item.kind === "message") {
         yield { kind: "message", message: new Message(item.from, contentOf(item.content!), item.id!) };
+      } else if (item.kind === "sent") {
+        yield { kind: "sent", to: item.to!, content: contentOf(item.content!), id: item.id! };
       } else if (item.kind === "sessionsReset") {
         yield { kind: "sessionsReset" };
       } else if (item.kind === "delivered") {
@@ -402,50 +482,133 @@ export class Client {
   }
 
   /**
+   * What to tell the person, oldest first, until each is acknowledged: a
+   * friend's devices changed and the change could not be fetched, a friend
+   * added a computer, or a friend moved to a new phone with their secret words
+   * alone.
+   */
+  async alerts(): Promise<Alert[]> {
+    const got = await wrap(() => this.inner.alerts());
+    return got.map((a) => ({ id: a.id, kind: a.kind as AlertKind, user: a.user }));
+  }
+
+  /** The person saw alert `id`: it is not returned again. */
+  async acknowledgeAlert(id: string): Promise<void> {
+    await wrap(() => this.inner.acknowledgeAlert(id));
+  }
+
+  /** The people this user has checked. Checking happens on the phone. */
+  contacts(): Contacts {
+    const inner = this.inner.contacts();
+    return {
+      list: async () =>
+        (await wrap(() => inner.list())).map((c) => ({
+          user: c.user,
+          by: (c.by ?? null) as Checked["by"],
+          met: (c.met ?? null) as Checked["met"],
+          on: c.on ?? null,
+          held: Boolean(c.held),
+        })),
+    };
+  }
+
+  /** This account's devices, as a computer sees them. */
+  devices(): Devices {
+    const inner = this.inner.devices();
+    return {
+      profile: async () => {
+        const p = await wrap(() => inner.profile());
+        return {
+          moved: p.moved,
+          computer: p.computer ?? null,
+          computerState: (p.computerState ?? null) as ComputerState | null,
+          renewalDue: p.renewalDue,
+          backup: p.backup as BackupState,
+          push: p.push,
+        };
+      },
+      signOut: () => wrap(() => inner.signOut()),
+    };
+  }
+
+  /**
    * Stop: a `messages` loop that is waiting ends, and later calls are
-   * refused. Resolves once nothing more can be taken from the server.
+   * refused. Resolves once nothing more can be taken from the server. A call
+   * that still waits for the server has five seconds. Every connection is
+   * closed, so a program with nothing else to do ends.
    */
   async shutdown(): Promise<void> {
     await this.inner.shutdown();
   }
 }
 
-/** One tenant on one server, from its API key: signs users up and in. */
+/** One tenant on one server, from its API key: signs computers in. */
 export class Tenant {
   /** @internal */
-  private constructor(private readonly handle: TacentaHandle) {}
+  private constructor(
+    private readonly handle: TacentaHandle,
+    /** The same handle again, opening its sockets with `open`. */
+    private readonly connectWith: (open: typeof openSocket) => Promise<TacentaHandle>,
+  ) {}
 
   /**
    * Connect with the tenant's API key to hosted Tacenta, or to the
    * self-hosted server named by `server`, or to a development server on this
-   * machine (`localhost:4780`).
+   * machine (`localhost:4780`). A wrong key is noticed when a computer signs in.
    */
   static async connect(apiKey: string, server: string = DEFAULT_SERVER): Promise<Tenant> {
     requireNode();
+    needText(apiKey, "connect needs your API key");
+    needText(server, "connect needs the server's name, or nothing for tacenta.com");
     await wrap(ready);
     const url = documentUrl(server);
     const document = await fetchDocument(url);
     // The Rust side holds the document to what a document from that origin
     // may say, with the native client's rule and tests.
-    const handle = await wrap(() =>
-      TacentaHandle.connect(apiKey, url, JSON.stringify(document), openSocket),
-    );
-    return new Tenant(handle);
+    const connectWith = (open: typeof openSocket) =>
+      wrap(() => TacentaHandle.connect(apiKey, url, JSON.stringify(document), open));
+    return new Tenant(await connectWith(openSocket), connectWith);
   }
 
-  /** Create a user in this tenant. */
-  async signUp(username: string, password: string): Promise<void> {
-    await wrap(() => this.handle.signUp(username, password));
-  }
-
-  /** Sign a user in on this device, keeping its state as `keep` says. */
-  async signIn(username: string, password: string, keep?: KeepState): Promise<Client> {
+  /**
+   * Sign `username` in on this computer, for their phone to add: the link to
+   * show, or the client if the phone added this computer before and its state
+   * was kept. The password is the one the person set on their phone for their
+   * computer. Keep the state, or the phone has to add this computer again at
+   * the next start.
+   */
+  async signInComputer(username: string, password: string, keep?: KeepState): Promise<ComputerSignIn> {
     if (keep !== undefined && (!keep?.sink || !keep?.store)) {
       throw new TacentaError("invalidArgument", "keeping state takes both a sink and a store");
     }
-    return new Client(
-      await wrap(() => this.handle.signIn(username, password, keep?.sink, keep?.store)),
-    );
+    const opened = new Set<OpenSocket>();
+    const handle = await this.connectWith((url, channel) => openSocket(url, channel, opened));
+    const signed = await wrap(() => handle.signInComputer(username, password, keep?.sink, keep?.store));
+    const client = signed.client();
+    if (client) return { client: new Client(client) };
+    const link = signed.link()!;
+    let code = link.code();
+    // An app gives a link up when a call on it fails, and has no way to
+    // close it: its connections would keep the program running. A new code
+    // after that opens them again.
+    const orClose = <T>(call: () => Promise<T>): Promise<T> =>
+      wrap(call).catch((e) => {
+        for (const socket of opened) socket.close();
+        throw e;
+      });
+    return {
+      link: {
+        get code() {
+          return code;
+        },
+        newCode: async () => (code = await orClose(() => link.newCode())),
+        numbers: async () => (await orClose(() => link.numbers())) ?? null,
+        finish: async () => {
+          const done = await orClose(() => link.finish());
+          return done ? new Client(done) : null;
+        },
+      },
+    };
   }
 }
 
@@ -462,7 +625,7 @@ function shown(url: string): string {
 }
 
 
-/** The service document a server publishes; `ws` is what this head uses. */
+/** The service document a server publishes; `ws` is what this package uses. */
 interface ServiceDocument {
   version: number;
   ws?: string;
@@ -491,4 +654,6 @@ async function fetchDocument(url: string): Promise<ServiceDocument> {
   }
 }
 
-export { osKeychainStore } from "./keychain.js";
+export { ERROR_KINDS, TacentaError, type ErrorKind } from "./errors.js";
+export { tpmShortestPin, tpmStore, validPin } from "./tpm.js";
+export { touchIdStore } from "./mac.js";

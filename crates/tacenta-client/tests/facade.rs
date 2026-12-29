@@ -5,12 +5,12 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tacenta_accounts::AccountResponse;
 use tacenta_client::{
-    Address, Client, Content, Endpoints, ErrorKind, FileStateSink, Incoming, KeepState, Message,
+    Client, Content, Endpoints, ErrorKind, FileStateSink, Incoming, KeepState, Message,
     SecureStore, SecureStoreError, StateSink, Tenant, TenantHandle,
 };
 use tacenta_server::{Config as ServerConfig, Server};
@@ -41,6 +41,7 @@ async fn tenant() -> Tenant {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: true,
     })
     .await
     .unwrap();
@@ -143,10 +144,10 @@ async fn next_any(client: &Client, secs: u64) -> Incoming {
 }
 
 /// The next message's text from `from`, skipping nothing.
-async fn text_from(client: &Client, from: &Address) -> String {
+async fn text_from(client: &Client, from: &str) -> String {
     match next(client, 20).await {
         Incoming::Message(m) => {
-            assert_eq!(&m.from, from);
+            assert_eq!(m.from, from);
             text_of(m)
         }
         other => panic!("expected a message, got {other:?}"),
@@ -155,10 +156,13 @@ async fn text_from(client: &Client, from: &Address) -> String {
 
 async fn pair(tenant: &Tenant) {
     tenant
-        .sign_up("alice", "alice correct horse")
+        .sign_up_without_phone("alice", "alice correct horse")
         .await
         .unwrap();
-    tenant.sign_up("bob", "bob correct horse").await.unwrap();
+    tenant
+        .sign_up_without_phone("bob", "bob correct horse")
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -166,26 +170,29 @@ async fn two_users_find_each_other_and_talk_in_order() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
 
     let to_bob = alice.find("bob").await.unwrap().expect("bob is registered");
-    assert_eq!(&to_bob, bob.address());
+    assert_eq!(to_bob, bob.address().user);
     assert_eq!(alice.find("nobody").await.unwrap(), None);
 
     for i in 0..5 {
         alice.send(&to_bob, format!("a{i}")).await.unwrap();
     }
     for i in 0..5 {
-        assert_eq!(text_from(&bob, alice.address()).await, format!("a{i}"));
+        assert_eq!(
+            text_from(&bob, &alice.address().user).await,
+            format!("a{i}")
+        );
     }
-    bob.send(alice.address(), "b0").await.unwrap();
-    assert_eq!(text_from(&alice, bob.address()).await, "b0");
+    bob.send(&alice.address().user, "b0").await.unwrap();
+    assert_eq!(text_from(&alice, &bob.address().user).await, "b0");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -193,11 +200,11 @@ async fn a_send_goes_through_while_a_receive_waits() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
 
@@ -206,12 +213,15 @@ async fn a_send_goes_through_while_a_receive_waits() {
         tokio::spawn(async move { next(&alice, 30).await })
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
-    tokio::time::timeout(Duration::from_secs(10), alice.send(bob.address(), "hi"))
-        .await
-        .expect("the send waited on the receive")
-        .unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "hi");
-    bob.send(alice.address(), "back").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        alice.send(&bob.address().user, "hi"),
+    )
+    .await
+    .expect("the send waited on the receive")
+    .unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "hi");
+    bob.send(&alice.address().user, "back").await.unwrap();
     match waiting.await.unwrap() {
         Incoming::Message(m) => assert_eq!(text_of(m), "back"),
         other => panic!("{other:?}"),
@@ -225,29 +235,29 @@ async fn kept_state_resumes_the_same_device_and_its_sessions() {
     let dir = Dir::new();
     let store = MemoryStore::new();
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     // Saved at once, before anything is sent.
     assert!(dir.path().join("state").exists());
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
-    alice.send(bob.address(), "one").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "one");
+    alice.send(&bob.address().user, "one").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "one");
     alice.shutdown().await;
     drop(alice);
 
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     // The session bob holds still reads: nothing reported unreadable.
-    bob.send(alice.address(), "two").await.unwrap();
-    assert_eq!(text_from(&alice, bob.address()).await, "two");
-    alice.send(bob.address(), "three").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "three");
+    bob.send(&alice.address().user, "two").await.unwrap();
+    assert_eq!(text_from(&alice, &bob.address().user).await, "two");
+    alice.send(&bob.address().user, "three").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "three");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -258,22 +268,22 @@ async fn an_older_copy_is_recovered_from_and_reported_once() {
     let store = MemoryStore::new();
     let path = dir.path().join("state");
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
-    alice.send(bob.address(), "one").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "one");
+    alice.send(&bob.address().user, "one").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "one");
     let old = std::fs::read(&path).unwrap();
     // Move the conversation on, then put the older copy back.
     for text in ["two", "three"] {
-        bob.send(alice.address(), text).await.unwrap();
-        assert_eq!(text_from(&alice, bob.address()).await, text);
-        alice.send(bob.address(), text).await.unwrap();
-        assert_eq!(text_from(&bob, alice.address()).await, text);
+        bob.send(&alice.address().user, text).await.unwrap();
+        assert_eq!(text_from(&alice, &bob.address().user).await, text);
+        alice.send(&bob.address().user, text).await.unwrap();
+        assert_eq!(text_from(&bob, &alice.address().user).await, text);
     }
     alice.shutdown().await;
     drop(alice);
@@ -281,7 +291,7 @@ async fn an_older_copy_is_recovered_from_and_reported_once() {
 
     // No error to handle: the client recovers and replaces the old copy.
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     assert_ne!(
@@ -292,18 +302,18 @@ async fn an_older_copy_is_recovered_from_and_reported_once() {
 
     // Bob's next messages go to a session alice no longer has: reported
     // once, however many arrive.
-    bob.send(alice.address(), "lost-1").await.unwrap();
-    bob.send(alice.address(), "lost-2").await.unwrap();
+    bob.send(&alice.address().user, "lost-1").await.unwrap();
+    bob.send(&alice.address().user, "lost-2").await.unwrap();
     // First: the sessions were reset, before anything that came after.
     assert_eq!(next(&alice, 20).await, Incoming::SessionsReset);
     assert_eq!(
         next(&alice, 20).await,
         Incoming::Unreadable {
-            from: bob.address().clone()
+            from: bob.address().user.clone()
         }
     );
     // Alice writes first; the conversation heals both ways.
-    alice.send(bob.address(), "again").await.unwrap();
+    alice.send(&bob.address().user, "again").await.unwrap();
     let mut seen = Vec::new();
     while seen.is_empty() {
         match next(&bob, 20).await {
@@ -311,10 +321,11 @@ async fn an_older_copy_is_recovered_from_and_reported_once() {
             Incoming::Unreadable { .. } => {}
             Incoming::SessionsReset => panic!("bob's sessions were reset"),
             Incoming::Delivered { .. } => unreachable!("next skips these"),
+            Incoming::Sent { .. } => panic!("nobody here has a second device"),
         }
     }
     assert_eq!(seen, vec!["again".to_owned()]);
-    bob.send(alice.address(), "healed").await.unwrap();
+    bob.send(&alice.address().user, "healed").await.unwrap();
     match next(&alice, 20).await {
         Incoming::Message(m) => assert_eq!(text_of(m), "healed"),
         other => panic!("after healing: {other:?}"),
@@ -343,7 +354,10 @@ async fn a_sink_that_cannot_load_stops_the_sign_in_and_overwrites_nothing() {
         sink: sink.clone(),
         store: MemoryStore::new(),
     });
-    let Err(e) = tenant.sign_in("alice", "alice correct horse", keep).await else {
+    let Err(e) = tenant
+        .sign_in_without_phone("alice", "alice correct horse", keep)
+        .await
+    else {
         panic!("signed in over an unreadable state");
     };
     assert_eq!(e.kind(), ErrorKind::State);
@@ -355,7 +369,7 @@ async fn shutdown_ends_a_waiting_receive_and_refuses_later_calls() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let waiting = {
@@ -371,7 +385,7 @@ async fn shutdown_ends_a_waiting_receive_and_refuses_later_calls() {
             .unwrap(),
         "the receive returned an item, not the end"
     );
-    let e = alice.send(alice.address(), "x").await.unwrap_err();
+    let e = alice.send(&alice.address().user, "x").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidArgument);
     let e = alice.find("bob").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidArgument);
@@ -417,7 +431,7 @@ async fn sender_left_waiting_resends(park_first: bool) {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let sink = Arc::new(Limited {
@@ -430,7 +444,7 @@ async fn sender_left_waiting_resends(park_first: bool) {
         store: MemoryStore::new(),
     };
     let bob = tenant
-        .sign_in("bob", "bob correct horse", Some(keep))
+        .sign_in_without_phone("bob", "bob correct horse", Some(keep))
         .await
         .unwrap();
 
@@ -442,8 +456,14 @@ async fn sender_left_waiting_resends(park_first: bool) {
     if park_first {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let id = alice.send(bob.address(), "needs a receipt").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "needs a receipt");
+    let id = alice
+        .send(&bob.address().user, "needs a receipt")
+        .await
+        .unwrap();
+    assert_eq!(
+        text_from(&bob, &alice.address().user).await,
+        "needs a receipt"
+    );
 
     // Bob asks again: the save past the message works, the one before its
     // receipt goes out fails, so the receipt is dropped and only a resend
@@ -486,7 +506,7 @@ async fn sender_left_waiting_resends(park_first: bool) {
         .unwrap()
     {
         Some(Ok(Incoming::Delivered { to, id: got })) => {
-            assert_eq!(&to, bob.address());
+            assert_eq!(to, bob.address().user);
             assert_eq!(got, id);
         }
         other => panic!("alice's wait ended with {other:?}"),
@@ -501,16 +521,16 @@ async fn first_contact_from_both_sides_at_once_loses_nothing_and_reports_nothing
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
     let n = 50;
     let (a, b) = (alice.clone(), bob.clone());
-    let (to_bob, to_alice) = (bob.address().clone(), alice.address().clone());
+    let (to_bob, to_alice) = (bob.address().user.clone(), alice.address().user.clone());
     tokio::join!(
         async move {
             for i in 0..n {
@@ -534,6 +554,7 @@ async fn first_contact_from_both_sides_at_once_loses_nothing_and_reports_nothing
                 ),
                 Incoming::SessionsReset => panic!("{prefix}: sessions reset"),
                 Incoming::Delivered { .. } => unreachable!("next skips these"),
+                Incoming::Sent { .. } => panic!("nobody here has a second device"),
             }
         }
         let want: Vec<String> = (0..n).map(|i| format!("{prefix} {i}")).collect();
@@ -548,10 +569,10 @@ async fn first_contact_from_both_sides_at_once_loses_nothing_and_reports_nothing
     // After the crossing, both directions still read.
     for round in 0..3 {
         alice
-            .send(bob.address(), format!("later {round}"))
+            .send(&bob.address().user, format!("later {round}"))
             .await
             .unwrap();
-        bob.send(alice.address(), format!("later back {round}"))
+        bob.send(&alice.address().user, format!("later back {round}"))
             .await
             .unwrap();
         for (who, text) in [
@@ -565,6 +586,7 @@ async fn first_contact_from_both_sides_at_once_loses_nothing_and_reports_nothing
                 }
                 Incoming::SessionsReset => panic!("round {round}: sessions reset"),
                 Incoming::Delivered { .. } => unreachable!("next skips these"),
+                Incoming::Sent { .. } => panic!("nobody here has a second device"),
             }
         }
     }
@@ -582,11 +604,11 @@ async fn sessions_discarded_on_the_directory_word_alone_are_reported_first() {
     let store = MemoryStore::new();
     let path = dir.path().join("state");
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
     // Saved at sign-in, before any session: the older copy.
@@ -596,12 +618,12 @@ async fn sessions_discarded_on_the_directory_word_alone_are_reported_first() {
     );
     // A new session moves the state's generation on; signing in again is
     // when the directory witnesses it.
-    alice.send(bob.address(), "one").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "one");
+    alice.send(&bob.address().user, "one").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "one");
     alice.shutdown().await;
     drop(alice);
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     alice.shutdown().await;
@@ -612,15 +634,15 @@ async fn sessions_discarded_on_the_directory_word_alone_are_reported_first() {
     store.0.store(counter, Ordering::SeqCst);
 
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
-    bob.send(alice.address(), "lost").await.unwrap();
+    bob.send(&alice.address().user, "lost").await.unwrap();
     assert_eq!(next(&alice, 20).await, Incoming::SessionsReset);
     assert_eq!(
         next(&alice, 20).await,
         Incoming::Unreadable {
-            from: bob.address().clone()
+            from: bob.address().user.clone()
         }
     );
 }
@@ -633,22 +655,22 @@ async fn a_resumed_sign_in_reports_no_reset() {
     let dir = Dir::new();
     let store = MemoryStore::new();
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
-    alice.send(bob.address(), "one").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "one");
+    alice.send(&bob.address().user, "one").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "one");
     alice.shutdown().await;
     drop(alice);
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
-    bob.send(alice.address(), "two").await.unwrap();
+    bob.send(&alice.address().user, "two").await.unwrap();
     match next(&alice, 20).await {
         Incoming::Message(m) => assert_eq!(text_of(m), "two"),
         other => panic!("after resuming: {other:?}"),
@@ -692,12 +714,12 @@ async fn a_sign_in_whose_first_save_failed_can_be_retried() {
     let (storage, sink) = failing_storage(&dir);
     sink.fail.store(true, Ordering::SeqCst);
     let first = t
-        .sign_in("alice", "alice correct horse", Some(storage.clone()))
+        .sign_in_without_phone("alice", "alice correct horse", Some(storage.clone()))
         .await;
     assert_eq!(first.err().unwrap().kind(), ErrorKind::State);
     sink.fail.store(false, Ordering::SeqCst);
     let retry = t
-        .sign_in("alice", "alice correct horse", Some(storage))
+        .sign_in_without_phone("alice", "alice correct horse", Some(storage))
         .await;
     assert!(
         retry.is_ok(),
@@ -713,13 +735,16 @@ async fn a_send_that_failed_to_save_is_never_delivered() {
     let dir = Dir::new();
     let (storage, sink) = failing_storage(&dir);
     let a = t
-        .sign_in("alice", "alice correct horse", Some(storage))
+        .sign_in_without_phone("alice", "alice correct horse", Some(storage))
         .await
         .unwrap();
-    let b = t.sign_in("bob", "bob correct horse", None).await.unwrap();
+    let b = t
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
     let saved = sink.load().unwrap().unwrap();
     sink.fail.store(true, Ordering::SeqCst);
-    let e = a.send(b.address(), "rejected").await.unwrap_err();
+    let e = a.send(&b.address().user, "rejected").await.unwrap_err();
     assert_eq!(e.kind(), ErrorKind::State);
     let mut am = a.messages();
     let mut bm = b.messages();
@@ -775,7 +800,7 @@ async fn a_sign_in_that_failed_after_binding_is_retried_under_the_same_key() {
     };
     // The pending identity saves; the full state after binding does not.
     let first = t
-        .sign_in("alice", "alice correct horse", Some(keep.clone()))
+        .sign_in_without_phone("alice", "alice correct horse", Some(keep.clone()))
         .await;
     assert_eq!(first.err().unwrap().kind(), ErrorKind::State);
     let pending = sink.load().unwrap().unwrap();
@@ -788,7 +813,7 @@ async fn a_sign_in_that_failed_after_binding_is_retried_under_the_same_key() {
     });
     other.file.save(&pending).unwrap();
     let wrong = t
-        .sign_in(
+        .sign_in_without_phone(
             "bob",
             "bob correct horse",
             Some(KeepState {
@@ -804,12 +829,15 @@ async fn a_sign_in_that_failed_after_binding_is_retried_under_the_same_key() {
     // The retry binds the same key, and the full state replaces the pending one.
     sink.fail_from.store(usize::MAX, Ordering::SeqCst);
     let a = t
-        .sign_in("alice", "alice correct horse", Some(keep.clone()))
+        .sign_in_without_phone("alice", "alice correct horse", Some(keep.clone()))
         .await
         .unwrap();
     assert_ne!(sink.load().unwrap().unwrap(), pending);
-    let b = t.sign_in("bob", "bob correct horse", None).await.unwrap();
-    a.send(b.address(), "after the retry").await.unwrap();
+    let b = t
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
+    a.send(&b.address().user, "after the retry").await.unwrap();
     let mut bm = b.messages();
     let got = tokio::time::timeout(Duration::from_secs(10), bm.next())
         .await
@@ -823,12 +851,14 @@ async fn a_sign_in_that_failed_after_binding_is_retried_under_the_same_key() {
 
     // Put back after a send: older than the store's counter, refused.
     sink.file.save(&pending).unwrap();
-    let stale = t.sign_in("alice", "alice correct horse", Some(keep)).await;
+    let stale = t
+        .sign_in_without_phone("alice", "alice correct horse", Some(keep))
+        .await;
     assert_eq!(stale.err().unwrap().kind(), ErrorKind::State);
 }
 
 /// Every delivered notice `client` gives within `secs`, waiting for `want`.
-async fn delivered(client: &Client, want: usize, secs: u64) -> Vec<(Address, String)> {
+async fn delivered(client: &Client, want: usize, secs: u64) -> Vec<(String, String)> {
     let mut got = Vec::new();
     while got.len() < want {
         match next_any(client, secs).await {
@@ -852,16 +882,16 @@ async fn a_send_returns_an_id_and_its_receipt_names_it_once() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
 
-    let first = alice.send(bob.address(), "hi").await.unwrap();
-    let second = alice.send(bob.address(), "again").await.unwrap();
+    let first = alice.send(&bob.address().user, "hi").await.unwrap();
+    let second = alice.send(&bob.address().user, "again").await.unwrap();
     for id in [&first, &second] {
         assert_eq!(id.len(), 32, "{id}");
         assert!(
@@ -870,16 +900,16 @@ async fn a_send_returns_an_id_and_its_receipt_names_it_once() {
         );
     }
     assert_ne!(first, second);
-    assert_eq!(text_from(&bob, alice.address()).await, "hi");
-    assert_eq!(text_from(&bob, alice.address()).await, "again");
+    assert_eq!(text_from(&bob, &alice.address().user).await, "hi");
+    assert_eq!(text_from(&bob, &alice.address().user).await, "again");
     poll_once(&bob).await;
 
     let got = delivered(&alice, 2, 30).await;
     assert_eq!(
         got,
         vec![
-            (bob.address().clone(), first),
-            (bob.address().clone(), second)
+            (bob.address().user.clone(), first),
+            (bob.address().user.clone(), second)
         ]
     );
     assert!(
@@ -899,19 +929,19 @@ async fn a_delivered_notice_survives_a_restart_until_the_next_ask() {
     let dir = Dir::new();
     let store = MemoryStore::new();
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
-    let id = alice.send(bob.address(), "hi").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "hi");
+    let id = alice.send(&bob.address().user, "hi").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "hi");
     poll_once(&bob).await;
     assert_eq!(
         delivered(&alice, 1, 30).await,
-        vec![(bob.address().clone(), id.clone())]
+        vec![(bob.address().user.clone(), id.clone())]
     );
     // A head that saves for itself (the wasm module) is still owed the save
     // that releases a handed notice after any other save.
@@ -923,17 +953,17 @@ async fn a_delivered_notice_survives_a_restart_until_the_next_ask() {
     // A send saves the state before it goes out, with the receipt already
     // read: after this, only the saved notice can bring it back, not the
     // relay handing the receipt over again.
-    alice.send(bob.address(), "after").await.unwrap();
+    alice.send(&bob.address().user, "after").await.unwrap();
     alice.shutdown().await;
     drop(alice);
 
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     assert_eq!(
         delivered(&alice, 1, 30).await,
-        vec![(bob.address().clone(), id)],
+        vec![(bob.address().user.clone(), id)],
         "given again: the app may not have had it"
     );
     poll_once(&alice).await;
@@ -941,7 +971,7 @@ async fn a_delivered_notice_survives_a_restart_until_the_next_ask() {
     drop(alice);
 
     let alice = tenant
-        .sign_in("alice", "alice correct horse", keep(&dir, &store))
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
         .await
         .unwrap();
     let more = tokio::time::timeout(Duration::from_millis(800), alice.messages().next()).await;
@@ -959,16 +989,16 @@ async fn a_full_outbox_refuses_a_send_instead_of_dropping_one() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let dir = Dir::new();
     let store = MemoryStore::new();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", keep(&dir, &store))
+        .sign_in_without_phone("bob", "bob correct horse", keep(&dir, &store))
         .await
         .unwrap();
-    let to_bob = bob.address().clone();
+    let to_bob = bob.address().user.clone();
     bob.shutdown().await;
     drop(bob);
 
@@ -980,18 +1010,90 @@ async fn a_full_outbox_refuses_a_send_instead_of_dropping_one() {
     assert_eq!(refused.kind(), ErrorKind::RateLimited, "{refused}");
 
     let bob = tenant
-        .sign_in("bob", "bob correct horse", keep(&dir, &store))
+        .sign_in_without_phone("bob", "bob correct horse", keep(&dir, &store))
         .await
         .unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "one");
-    assert_eq!(text_from(&bob, alice.address()).await, "two");
+    assert_eq!(text_from(&bob, &alice.address().user).await, "one");
+    assert_eq!(text_from(&bob, &alice.address().user).await, "two");
     poll_once(&bob).await;
     assert_eq!(
         delivered(&alice, 2, 30).await,
         vec![(to_bob.clone(), one), (to_bob.clone(), two)]
     );
     alice.send(&to_bob, "three").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "three");
+    assert_eq!(text_from(&bob, &alice.address().user).await, "three");
+}
+
+/// A message the server refused is not in the saved state either: a device
+/// that stops right after the refusal does not send it once it is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_send_is_not_sent_after_a_restart() {
+    let tenant = tenant().await;
+    pair(&tenant).await;
+    tenant
+        .sign_up_without_phone("carol", "carol correct horse")
+        .await
+        .unwrap();
+    let dir = Dir::new();
+    let store = MemoryStore::new();
+    let alice = tenant
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
+        .await
+        .unwrap();
+    let bob = tenant
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
+    let carol = tenant
+        .sign_in_without_phone("carol", "carol correct horse", None)
+        .await
+        .unwrap();
+
+    // Carol fills Bob's queue on the server, so it refuses Alice.
+    let large = "x".repeat(900_000);
+    let mut filled = 0;
+    while carol
+        .send(&bob.address().user, large.as_str())
+        .await
+        .is_ok()
+    {
+        filled += 1;
+    }
+    carol.shutdown().await;
+    let refused = alice
+        .send(&bob.address().user, large.as_str())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::RateLimited, "{refused}");
+    alice.shutdown().await;
+    drop(alice);
+    for _ in 0..filled {
+        // They come in one batch, 64 MiB to open in a debug build.
+        next(&bob, 120).await;
+    }
+    // Bob's queue is empty once he asks again.
+    poll_once(&bob).await;
+
+    let alice = tenant
+        .sign_in_without_phone("alice", "alice correct horse", keep(&dir, &store))
+        .await
+        .unwrap();
+    alice.send(&bob.address().user, "last").await.unwrap();
+    // Alice polls meanwhile, which resends whatever the state still holds.
+    let polling = tokio::spawn(async move {
+        loop {
+            let _ = alice.messages().next().await;
+        }
+    });
+    let mut got = Vec::new();
+    while let Ok(item) = tokio::time::timeout(Duration::from_secs(8), bob.messages().next()).await {
+        if let Some(Ok(Incoming::Message(m))) = item {
+            got.push(text_of(m));
+        }
+    }
+    polling.abort();
+    let got: Vec<&str> = got.iter().map(|t| &t[..4]).collect();
+    assert_eq!(got, ["last"], "the refused message stays unsent");
 }
 
 /// The example that keeps state (`examples/chat.rs`), run as written.
@@ -1009,32 +1111,39 @@ async fn the_example_that_keeps_state_is_the_same_device_across_runs() {
     pair(&tenant).await;
     let dir = Dir::new();
     let (alice_store, bob_store) = (MemoryStore::new(), MemoryStore::new());
-    let run = |me: &'static str,
-               them: &'static str,
-               say: Option<&'static str>,
-               secs: u64,
-               until: &'static (dyn Fn(&Seen) -> bool + Sync)| {
+    let (tenant, dir) = (&tenant, &dir);
+    let (alice_store, bob_store) = (&alice_store, &bob_store);
+    let run = move |me: &'static str,
+                    them: &'static str,
+                    say: Option<&'static str>,
+                    secs: u64,
+                    until: &'static (dyn Fn(&Seen) -> bool + Sync)| async move {
         let store: Arc<dyn SecureStore + Send + Sync> = if me == "alice" {
             alice_store.clone()
         } else {
             bob_store.clone()
         };
+        let password = if me == "alice" {
+            "alice correct horse"
+        } else {
+            "bob correct horse"
+        };
+        // Accounts with no phone: the test's stand-in for the phone's
+        // computer, as in the TypeScript example's test.
+        let sign_in = move |keep| -> chat_example::Pending<'_, Client> {
+            Box::pin(async move { Ok(tenant.sign_in_without_phone(me, password, keep).await?) })
+        };
         chat(Chat {
-            tenant: &tenant,
-            me,
-            password: if me == "alice" {
-                "alice correct horse"
-            } else {
-                "bob correct horse"
-            },
+            sign_in: &sign_in,
             them,
             say,
             folder: dir.path().join(me),
-            store,
+            store: Some(store),
             listen: Duration::from_secs(secs),
             until,
             show: &|_| {},
         })
+        .await
     };
     // Bob signs in once, so Alice can find him.
     run("bob", "alice", None, 0, &|_| true).await.unwrap();
@@ -1075,11 +1184,11 @@ async fn a_password_change_needs_the_current_one_and_ends_the_old_one() {
     let tenant = tenant().await;
     pair(&tenant).await;
     let alice = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .unwrap();
     let bob = tenant
-        .sign_in("bob", "bob correct horse", None)
+        .sign_in_without_phone("bob", "bob correct horse", None)
         .await
         .unwrap();
 
@@ -1101,19 +1210,295 @@ async fn a_password_change_needs_the_current_one_and_ends_the_old_one() {
     // The old password no longer signs in (refused at the account service,
     // before any device is bound).
     let old = tenant
-        .sign_in("alice", "alice correct horse", None)
+        .sign_in_without_phone("alice", "alice correct horse", None)
         .await
         .err()
         .expect("the old password was refused");
     assert_eq!(old.kind(), ErrorKind::SignInRefused, "{old:?}");
 
     // The client carries on.
-    alice.send(bob.address(), "still here").await.unwrap();
-    assert_eq!(text_from(&bob, alice.address()).await, "still here");
+    alice.send(&bob.address().user, "still here").await.unwrap();
+    assert_eq!(text_from(&bob, &alice.address().user).await, "still here");
 
     // The server holds the new one: changing back needs it.
     alice
         .change_password("alice new horse", "alice correct horse")
         .await
         .unwrap();
+}
+
+/// A store that can lock, as a keychain does: its key is at hand, its
+/// counter is not. `fixed` lets the counter be read but not moved. `half`
+/// moves it once and then fails, as a store does that locks before it reads
+/// back what it wrote.
+struct LockingStore {
+    counter: AtomicU64,
+    locked: AtomicBool,
+    fixed: AtomicBool,
+    half: AtomicBool,
+}
+
+impl LockingStore {
+    fn new() -> Arc<LockingStore> {
+        Arc::new(LockingStore {
+            counter: AtomicU64::new(0),
+            locked: false.into(),
+            fixed: false.into(),
+            half: false.into(),
+        })
+    }
+    fn refuse(&self, when: &AtomicBool) -> Result<(), SecureStoreError> {
+        match when.load(Ordering::SeqCst) {
+            true => Err(SecureStoreError::Unavailable("locked".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+impl SecureStore for LockingStore {
+    fn wrap_key(&self) -> Result<[u8; 32], SecureStoreError> {
+        self.refuse(&self.locked)?;
+        Ok([0x5a; 32])
+    }
+    fn rollback_counter(&self) -> Result<u64, SecureStoreError> {
+        self.refuse(&self.locked)?;
+        Ok(self.counter.load(Ordering::SeqCst))
+    }
+    fn bump_rollback_counter(&self) -> Result<u64, SecureStoreError> {
+        self.refuse(&self.locked)?;
+        self.refuse(&self.fixed)?;
+        let moved = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.half.swap(false, Ordering::SeqCst) {
+            true => Err(SecureStoreError::Unavailable("locked".into())),
+            false => Ok(moved),
+        }
+    }
+}
+
+/// Locks the store right after the next save, once armed.
+struct LocksAfterSave {
+    file: FileStateSink,
+    store: Arc<LockingStore>,
+    armed: AtomicBool,
+}
+
+impl StateSink for LocksAfterSave {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        self.file.load()
+    }
+    fn save(&self, bytes: &[u8]) -> Result<(), String> {
+        self.file.save(bytes)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.store.locked.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// The store locks between the save and the counter. The send is refused,
+/// so the message must be in no saved state: the app quits, starts again,
+/// the person sends it again, and the friend gets it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_refused_as_the_store_locked_is_not_sent_after_a_restart() {
+    let t = tenant().await;
+    pair(&t).await;
+    let dir = Dir::new();
+    let store = LockingStore::new();
+    let sink = Arc::new(LocksAfterSave {
+        file: FileStateSink::new(dir.path().join("state")),
+        store: store.clone(),
+        armed: false.into(),
+    });
+    let keep = Some(KeepState {
+        sink: sink.clone(),
+        store: store.clone(),
+    });
+    let alice = t
+        .sign_in_without_phone("alice", "alice correct horse", keep.clone())
+        .await
+        .unwrap();
+    let bob = t
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
+    alice.send("bob", "zero").await.unwrap();
+    sink.armed.store(true, Ordering::SeqCst);
+    let refused = alice.send("bob", "one").await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::StoreUnavailable, "{refused}");
+    alice.shutdown().await;
+    store.locked.store(false, Ordering::SeqCst);
+    let alice = t
+        .sign_in_without_phone("alice", "alice correct horse", keep)
+        .await
+        .unwrap();
+    alice.send("bob", "one again").await.unwrap();
+    // Alice polls meanwhile, which resends whatever the state still holds.
+    let polling = tokio::spawn(async move {
+        loop {
+            let _ = alice.messages().next().await;
+        }
+    });
+    let mut got = Vec::new();
+    while let Ok(item) = tokio::time::timeout(Duration::from_secs(8), bob.messages().next()).await {
+        if let Some(Ok(Incoming::Message(m))) = item {
+            got.push(text_of(m));
+        }
+    }
+    polling.abort();
+    assert_eq!(got, ["zero", "one again"]);
+}
+
+/// Many sends refused at the counter leave the saved state one step ahead
+/// of the store, not one for each: after a restart, a copy from then is
+/// still caught as older than the next send.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_sends_do_not_add_up_ahead_of_the_counter() {
+    let t = tenant().await;
+    pair(&t).await;
+    let dir = Dir::new();
+    let store = LockingStore::new();
+    let sink = Arc::new(FileStateSink::new(dir.path().join("state")));
+    let sign_in = || {
+        let keep = KeepState {
+            sink: sink.clone(),
+            store: store.clone(),
+        };
+        t.sign_in_without_phone("alice", "alice correct horse", Some(keep))
+    };
+    let alice = sign_in().await.unwrap();
+    let _bob = t
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
+    alice.send("bob", "zero").await.unwrap();
+    store.fixed.store(true, Ordering::SeqCst);
+    for _ in 0..70 {
+        alice.send("bob", "x").await.unwrap_err();
+    }
+    let old = sink.load().unwrap().unwrap();
+    alice.shutdown().await;
+    store.fixed.store(false, Ordering::SeqCst);
+    let alice = sign_in().await.unwrap();
+    alice.send("bob", "after").await.unwrap();
+    alice.shutdown().await;
+    let newest = sink.load().unwrap().unwrap();
+    for (state, reset) in [(newest, false), (old, true)] {
+        sink.save(&state).unwrap();
+        let alice = sign_in().await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), alice.messages().next()).await;
+        let seen = matches!(first, Ok(Some(Ok(Incoming::SessionsReset))));
+        assert_eq!(seen, reset, "{first:?}");
+        alice.shutdown().await;
+    }
+}
+
+/// Whether alice's next start under `keep` drops her sessions.
+async fn starts_anew(t: &Tenant, keep: KeepState) -> bool {
+    let alice = t
+        .sign_in_without_phone("alice", "alice correct horse", Some(keep))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), alice.messages().next()).await;
+    alice.shutdown().await;
+    matches!(first, Ok(Some(Ok(Incoming::SessionsReset))))
+}
+
+/// A sink that fails while `full`.
+struct Full {
+    file: FileStateSink,
+    full: AtomicBool,
+}
+
+impl StateSink for Full {
+    fn load(&self) -> Result<Option<Vec<u8>>, String> {
+        self.file.load()
+    }
+    fn save(&self, bytes: &[u8]) -> Result<(), String> {
+        match self.full.load(Ordering::SeqCst) {
+            true => Err("disk full".into()),
+            false => self.file.save(bytes),
+        }
+    }
+}
+
+/// A send the store refused is over once a poll has moved the counter for
+/// it. A later answer whose save fails moves nothing: the state saved before
+/// is still the newest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_refused_before_does_not_make_a_later_state_old() {
+    for refused_before in [false, true] {
+        let t = tenant().await;
+        pair(&t).await;
+        let dir = Dir::new();
+        let store = LockingStore::new();
+        let sink = Arc::new(Full {
+            file: FileStateSink::new(dir.path().join("state")),
+            full: false.into(),
+        });
+        let keep = KeepState {
+            sink: sink.clone(),
+            store: store.clone(),
+        };
+        let alice = t
+            .sign_in_without_phone("alice", "alice correct horse", Some(keep.clone()))
+            .await
+            .unwrap();
+        let bob = t
+            .sign_in_without_phone("bob", "bob correct horse", None)
+            .await
+            .unwrap();
+        alice.send("bob", "hello").await.unwrap();
+        next(&bob, 10).await;
+        if refused_before {
+            store.fixed.store(true, Ordering::SeqCst);
+            alice.send("bob", "refused").await.unwrap_err();
+            store.fixed.store(false, Ordering::SeqCst);
+        }
+        bob.send("alice", "a question").await.unwrap();
+        next(&alice, 10).await;
+        sink.full.store(true, Ordering::SeqCst);
+        let refused = alice.send("bob", "an answer").await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::State, "{refused}");
+        alice.shutdown().await;
+        sink.full.store(false, Ordering::SeqCst);
+        assert!(!starts_anew(&t, keep).await, "refused: {refused_before}");
+    }
+}
+
+/// A store that moves its counter and then says it failed: the move counts
+/// once, or the saved state would be behind the store and taken for old.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counter_moved_by_a_store_that_then_failed_counts_once() {
+    let t = tenant().await;
+    pair(&t).await;
+    let dir = Dir::new();
+    let store = LockingStore::new();
+    let keep = KeepState {
+        sink: Arc::new(FileStateSink::new(dir.path().join("state"))),
+        store: store.clone(),
+    };
+    let alice = t
+        .sign_in_without_phone("alice", "alice correct horse", Some(keep.clone()))
+        .await
+        .unwrap();
+    let bob = t
+        .sign_in_without_phone("bob", "bob correct horse", None)
+        .await
+        .unwrap();
+    alice.send("bob", "hello").await.unwrap();
+    next(&bob, 10).await;
+    let idle = async |secs| {
+        let _ = tokio::time::timeout(Duration::from_secs(secs), async {
+            let mut items = alice.messages();
+            while items.next().await.is_some() {}
+        })
+        .await;
+    };
+    idle(2).await;
+    store.half.store(true, Ordering::SeqCst);
+    let refused = alice.send("bob", "refused").await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::StoreUnavailable, "{refused}");
+    idle(1).await;
+    alice.shutdown().await;
+    assert!(!starts_anew(&t, keep).await);
 }

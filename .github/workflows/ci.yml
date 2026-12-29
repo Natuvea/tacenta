@@ -86,6 +86,7 @@ jobs:
       - run: bash tooling/check-gates-wired.sh
       - run: bash tooling/tests/run-check-gates-wired-cases.sh
       - run: bash tooling/tests/run-check-signoff-cases.sh
+      - run: bash tooling/tests/run-publish-package-cases.sh
       - run: bash tooling/tests/run-install-elan-cases.sh
       # A pull request's own commits are checked by the sign-off job. A push
       # to main is checked here, from the commit before the push, because a
@@ -104,6 +105,8 @@ jobs:
       - run: bash tooling/check-advisories.sh
       # check-no-agpl resolves the compiled graph.
       - run: bash tooling/check-no-agpl.sh
+      - run: bash tooling/check-no-test-signer.sh
+      - run: bash tooling/check-crates-private.sh
 
   # Every commit a pull request adds is signed off by its author under the
   # Developer Certificate of Origin (CONTRIBUTING.md). Only pull requests: a

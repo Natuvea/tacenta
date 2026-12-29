@@ -32,7 +32,9 @@ import uniffi.tacenta_ffi.SecureStore
  * the user is reported as `ClientException.StoreUnavailable` (retry later,
  * keep the state file); anything
  * else, including a sealed file that does not verify or a counter file that
- * is missing once the key exists, is `ClientException.State`.
+ * is missing once the key exists, is `ClientException.State`. A [name] with
+ * other characters than letters, digits, '.', '_' and '-' is
+ * `ClientException.InvalidArgument`.
  *
  * What it defends: a rewrite or rollback of the state file alone, which is the
  * common case (a backup restored, a sync tool, a copied directory). An
@@ -50,9 +52,7 @@ class KeystoreSecureStore(context: Context, private val name: String) : SecureSt
     private val lock = Any()
 
     init {
-        require(name.isNotEmpty() && name.all { it.isLetterOrDigit() || it in "._-" }) {
-            "name must be letters, digits, '.', '_' or '-'"
-        }
+        AccountKeyRules.checkName(name)
     }
 
     override fun wrapKey(): ByteArray = guarded("read the wrapping key") {

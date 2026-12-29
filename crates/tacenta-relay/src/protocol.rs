@@ -1,8 +1,10 @@
 //! The relay's request/response protocol: what a client can ask the
 //! server to do, and how it is framed on the wire.
 //!
-//! Four operations — `Send`, `Poll`, `Ack`, and `Delivered` (the
-//! delivered-to-all watermark) — and their responses. The
+//! Five requests — `Send`, `Poll`, `Ack`, `Delivered` (the
+//! delivered-to-all watermark) and `SetPush` (a phone's push token, which
+//! the transport answers and [`Relay::handle`] refuses, so the relay holds
+//! no tokens) — and their responses. The
 //! byte encoding reuses the *proven* wire codec: an envelope inside a
 //! `Send` is `tacenta_wire::encode`, and the list of envelopes inside a
 //! `Delivered` response is `tacenta_wire::encode_stream` (the proven
@@ -11,7 +13,7 @@
 //! reads a frame, calls [`Relay::handle_bytes`], and writes the reply —
 //! it needs no knowledge of the protocol itself.
 
-use crate::{DeviceAddr, Enqueued, Queue, Relay, StoredMessage};
+use crate::{DeviceAddr, Enqueued, Held, Queue, Relay, SealedItem, StoredMessage};
 use tacenta_wire::{Envelope, decode, encode};
 
 /// A client's request to the relay.
@@ -29,6 +31,41 @@ pub enum Request {
     /// authenticated user's. This is the `User` machine's `delivered`
     /// (decision record 0026), computed on the live per-device cursors.
     Delivered { devices: Vec<DeviceAddr> },
+    /// Wake this device through its platform's push service when mail
+    /// waits and it is not connected, or no longer (`None`) (decision 0162,
+    /// increment 16). The relay holds no tokens: the transport answers it.
+    SetPush { push: Option<PushToken> },
+    /// From now on, seal what is stored for this device to `key`, its
+    /// records key (metadata protection, M1). The transport checks the key
+    /// and seals; the relay keeps it.
+    SetRecordsKey { key: [u8; 32] },
+}
+
+/// Which push service a token belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Platform {
+    /// Apple Push Notification service.
+    Apple,
+    /// Firebase Cloud Messaging.
+    Google,
+}
+
+/// A device's push token for its platform, as the platform gave it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PushToken {
+    pub platform: Platform,
+    pub token: String,
+}
+
+/// Shows the platform and the token's length, not the token: it addresses
+/// one device and has no place in a log line.
+impl std::fmt::Debug for PushToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushToken")
+            .field("platform", &self.platform)
+            .field("token_len", &self.token.len())
+            .finish()
+    }
 }
 
 /// The relay's response.
@@ -78,6 +115,16 @@ pub enum Response {
     /// message cannot be made to fit, so a client must surface an error rather
     /// than retry as backpressure.
     TooLarge,
+    /// Whether a `SetPush` was taken. `false` for a device that may not be
+    /// woken this way (not a phone, or no push service for its platform),
+    /// or a token that is not one; nothing was stored then.
+    PushSet { accepted: bool },
+    /// The pending items for a polled device that has a records key, sealed
+    /// to it, and the cursor they begin at (as `Delivered`).
+    DeliveredSealed { from: u64, items: Vec<Vec<u8>> },
+    /// Whether a `SetRecordsKey` was taken. `false` for a key that is not
+    /// one; nothing changed then.
+    RecordsKeySet { accepted: bool },
 }
 
 impl Relay {
@@ -95,10 +142,38 @@ impl Relay {
                 Enqueued::QueueFull => Response::QueueFull,
                 Enqueued::TooLarge => Response::TooLarge,
             },
-            Request::Poll { device } if device == *authorized => Response::Delivered {
-                from: self.cursor(&device),
-                messages: self.pending(&device).to_vec(),
-            },
+            Request::Poll { device } if device == *authorized => {
+                let from = self.cursor(&device);
+                // A page at a time: the client acknowledges it and polls
+                // again for the rest.
+                let held = crate::poll_page(self.pending(&device));
+                if self.records_key(&device).is_some() {
+                    // Only sealed items wait for a device with a key: the
+                    // key is taken only with no plain message waiting, and
+                    // none is stored after (`set_records_key`, `enqueue`).
+                    Response::DeliveredSealed {
+                        from,
+                        items: held
+                            .iter()
+                            .filter_map(|h| match h {
+                                Held::Sealed(s) => Some(s.item.clone()),
+                                Held::Plain(_) => None,
+                            })
+                            .collect(),
+                    }
+                } else {
+                    Response::Delivered {
+                        from,
+                        messages: held
+                            .iter()
+                            .filter_map(|h| match h {
+                                Held::Plain(m) => Some(m.clone()),
+                                Held::Sealed(_) => None,
+                            })
+                            .collect(),
+                    }
+                }
+            }
             Request::Ack { device, up_to } if device == *authorized => Response::Acked {
                 accepted: self.ack(&device, up_to),
             },
@@ -110,6 +185,12 @@ impl Relay {
             Request::Poll { .. } | Request::Ack { .. } | Request::Delivered { .. } => {
                 Response::Unauthorized
             }
+            // The relay stays blind: tokens are the transport's.
+            Request::SetPush { .. } => Response::PushSet { accepted: false },
+            // The transport has checked the key and seals the backlog.
+            Request::SetRecordsKey { key } => Response::RecordsKeySet {
+                accepted: self.set_records_key(authorized, key),
+            },
         }
     }
 
@@ -138,7 +219,7 @@ impl Relay {
         let mut devices: Vec<&DeviceAddr> = self.queues.keys().collect();
         devices.sort_by(|a, b| a.user.cmp(&b.user).then(a.device.cmp(&b.device)));
 
-        let mut out = vec![SNAPSHOT_MARKER, SNAPSHOT_VERSION_2];
+        let mut out = vec![SNAPSHOT_MARKER, SNAPSHOT_VERSION_3];
         put_u32(
             &mut out,
             u32::try_from(devices.len()).expect("device count fits u32"),
@@ -149,8 +230,19 @@ impl Relay {
             out.extend_from_slice(&queue.base().to_be_bytes());
             out.extend_from_slice(&(queue.inner_cursor() as u64).to_be_bytes());
             let mut log_bytes = Vec::new();
-            put_messages(&mut log_bytes, queue.resident());
+            put_held(&mut log_bytes, queue.resident());
             put_bytes(&mut out, &log_bytes);
+        }
+        // Then the records keys, in the same order.
+        let mut keyed: Vec<(&DeviceAddr, &[u8; 32])> = self.records_keys.iter().collect();
+        keyed.sort_by(|a, b| a.0.user.cmp(&b.0.user).then(a.0.device.cmp(&b.0.device)));
+        put_u32(
+            &mut out,
+            u32::try_from(keyed.len()).expect("device count fits u32"),
+        );
+        for (device, key) in keyed {
+            put_addr(&mut out, device);
+            out.extend_from_slice(key);
         }
         out
     }
@@ -167,10 +259,11 @@ impl Relay {
         match bytes.split_first() {
             Some((&SNAPSHOT_MARKER, rest)) => {
                 let (&version, rest) = rest.split_first()?;
-                if version != SNAPSHOT_VERSION_2 {
-                    return None;
+                match version {
+                    SNAPSHOT_VERSION_2 => Self::restore_v2(rest, false),
+                    SNAPSHOT_VERSION_3 => Self::restore_v2(rest, true),
+                    _ => None,
                 }
-                Self::restore_v2(rest)
             }
             // No marker: the pre-compaction format, starting with the device
             // count (whose high byte is zero and so never collides with the
@@ -180,8 +273,9 @@ impl Relay {
     }
 
     /// Versioned restore: per queue `[addr][u64 base][u64 inner_cursor][lp
-    /// resident]`.
-    fn restore_v2(bytes: &[u8]) -> Option<Relay> {
+    /// resident]`; version 3 holds sealed items among the resident messages
+    /// and is followed by the records keys.
+    fn restore_v2(bytes: &[u8], v3: bool) -> Option<Relay> {
         let (count, mut rest) = take_u32(bytes)?;
         let mut relay = Relay::new();
         for _ in 0..count {
@@ -191,7 +285,12 @@ impl Relay {
             let (cursor_bytes, r) = r.split_at_checked(8)?;
             let inner_cursor = u64::from_be_bytes(cursor_bytes.try_into().ok()?) as usize;
             let (log_bytes, r) = take_bytes(r)?;
-            let (resident, log_rest) = take_messages(log_bytes)?;
+            let (resident, log_rest) = if v3 {
+                take_held(log_bytes)?
+            } else {
+                let (m, rest) = take_messages(log_bytes)?;
+                (m.into_iter().map(Held::Plain).collect(), rest)
+            };
             if !log_rest.is_empty() {
                 return None;
             }
@@ -199,6 +298,16 @@ impl Relay {
             relay
                 .queues
                 .insert(device, Queue::from_parts(base, resident, inner_cursor)?);
+        }
+        if v3 {
+            let (count, mut r) = take_u32(rest)?;
+            for _ in 0..count {
+                let (device, r2) = take_addr(r)?;
+                let (key, r3) = r2.split_first_chunk::<32>()?;
+                relay.records_keys.insert(device, *key);
+                r = r3;
+            }
+            rest = r;
         }
         relay.rebuild_user_bytes();
         rest.is_empty().then_some(relay)
@@ -219,9 +328,10 @@ impl Relay {
                 return None;
             }
             rest = r;
-            relay
-                .queues
-                .insert(device, Queue::from_parts(0, log, cursor)?);
+            relay.queues.insert(
+                device,
+                Queue::from_parts(0, log.into_iter().map(Held::Plain).collect(), cursor)?,
+            );
         }
         relay.rebuild_user_bytes();
         rest.is_empty().then_some(relay)
@@ -236,6 +346,11 @@ const SNAPSHOT_MARKER: u8 = 0x5a;
 /// The snapshot format version that follows [`SNAPSHOT_MARKER`]: per-queue
 /// base, inner cursor, and resident tail.
 const SNAPSHOT_VERSION_2: u8 = 0x02;
+
+/// Version 3 (metadata protection, M1): resident entries are tagged plain
+/// (0) or sealed (1), and the records keys follow the queues. An older
+/// server refuses it rather than misreading it.
+const SNAPSHOT_VERSION_3: u8 = 0x03;
 
 /// Big-endian u32 length/value prefix helpers, matching the wire style.
 fn put_u32(out: &mut Vec<u8>, n: u32) {
@@ -281,6 +396,57 @@ fn put_messages(out: &mut Vec<u8>, messages: &[StoredMessage]) {
         put_addr(out, &m.from);
         put_bytes(out, &encode(&m.envelope).expect("envelope encodes"));
     }
+}
+
+/// Encode held entries: `[u32 count]`, then per entry `0 | addr | lp
+/// envelope` or `1 | lp item`. A sealed item's tag is never written.
+fn put_held(out: &mut Vec<u8>, held: &[Held]) {
+    put_u32(
+        out,
+        u32::try_from(held.len()).expect("message count fits u32"),
+    );
+    for h in held {
+        match h {
+            Held::Plain(m) => {
+                out.push(0);
+                put_addr(out, &m.from);
+                put_bytes(out, &encode(&m.envelope).expect("envelope encodes"));
+            }
+            Held::Sealed(s) => {
+                out.push(1);
+                put_bytes(out, &s.item);
+            }
+        }
+    }
+}
+
+fn take_held(bytes: &[u8]) -> Option<(Vec<Held>, &[u8])> {
+    let (count, mut rest) = take_u32(bytes)?;
+    let mut held = Vec::new();
+    for _ in 0..count {
+        let (&kind, r) = rest.split_first()?;
+        rest = match kind {
+            0 => {
+                let (from, r) = take_addr(r)?;
+                let (env_bytes, r) = take_bytes(r)?;
+                held.push(Held::Plain(StoredMessage {
+                    from,
+                    envelope: decode(env_bytes)?,
+                }));
+                r
+            }
+            1 => {
+                let (item, r) = take_bytes(r)?;
+                held.push(Held::Sealed(SealedItem {
+                    item: item.to_vec(),
+                    tag: None,
+                }));
+                r
+            }
+            _ => return None,
+        };
+    }
+    Some((held, rest))
 }
 
 fn take_messages(bytes: &[u8]) -> Option<(Vec<StoredMessage>, &[u8])> {
@@ -329,6 +495,23 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
                 put_addr(&mut out, device);
             }
         }
+        Request::SetPush { push } => {
+            out.push(5);
+            match push {
+                None => out.push(0),
+                Some(PushToken { platform, token }) => {
+                    out.push(match platform {
+                        Platform::Apple => 1,
+                        Platform::Google => 2,
+                    });
+                    put_bytes(&mut out, token.as_bytes());
+                }
+            }
+        }
+        Request::SetRecordsKey { key } => {
+            out.push(6);
+            out.extend_from_slice(key);
+        }
     }
     out
 }
@@ -373,12 +556,38 @@ pub fn decode_request(bytes: &[u8]) -> Option<Request> {
             }
             rest.is_empty().then_some(Request::Delivered { devices })
         }
+        5 => match rest {
+            [0] => Some(Request::SetPush { push: None }),
+            [p @ (1 | 2), rest @ ..] => {
+                let (token, rest) = take_bytes(rest)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                Some(Request::SetPush {
+                    push: Some(PushToken {
+                        platform: if *p == 1 {
+                            Platform::Apple
+                        } else {
+                            Platform::Google
+                        },
+                        token: String::from_utf8(token.to_vec()).ok()?,
+                    }),
+                })
+            }
+            _ => None,
+        },
+        6 => {
+            let key: [u8; 32] = rest.try_into().ok()?;
+            Some(Request::SetRecordsKey { key })
+        }
         _ => None,
     }
 }
 
 /// Encode a response. Tags: 1 = Ok, 2 = Delivered, 3 = Acked,
-/// 4 = Unauthorized.
+/// 4 = Unauthorized, 5 = DeliveredCount, 6 = UnknownRecipient,
+/// 7 = QueueFull, 8 = TooLarge, 9 = PushSet, 10 = DeliveredSealed,
+/// 11 = RecordsKeySet.
 pub fn encode_response(response: &Response) -> Vec<u8> {
     let mut out = Vec::new();
     match response {
@@ -400,6 +609,25 @@ pub fn encode_response(response: &Response) -> Vec<u8> {
         Response::UnknownRecipient => out.push(6),
         Response::QueueFull => out.push(7),
         Response::TooLarge => out.push(8),
+        Response::PushSet { accepted } => {
+            out.push(9);
+            out.push(u8::from(*accepted));
+        }
+        Response::DeliveredSealed { from, items } => {
+            out.push(10);
+            out.extend_from_slice(&from.to_be_bytes());
+            put_u32(
+                &mut out,
+                u32::try_from(items.len()).expect("item count fits u32"),
+            );
+            for item in items {
+                put_bytes(&mut out, item);
+            }
+        }
+        Response::RecordsKeySet { accepted } => {
+            out.push(11);
+            out.push(u8::from(*accepted));
+        }
     }
     out
 }
@@ -426,6 +654,30 @@ pub fn decode_response(bytes: &[u8]) -> Option<Response> {
         6 => rest.is_empty().then_some(Response::UnknownRecipient),
         7 => rest.is_empty().then_some(Response::QueueFull),
         8 => rest.is_empty().then_some(Response::TooLarge),
+        9 => match rest {
+            [0] => Some(Response::PushSet { accepted: false }),
+            [1] => Some(Response::PushSet { accepted: true }),
+            _ => None,
+        },
+        10 => {
+            let (from_bytes, rest) = rest.split_at_checked(8)?;
+            let (count, mut rest) = take_u32(rest)?;
+            let mut items = Vec::new();
+            for _ in 0..count {
+                let (item, r) = take_bytes(rest)?;
+                items.push(item.to_vec());
+                rest = r;
+            }
+            rest.is_empty().then(|| Response::DeliveredSealed {
+                from: u64::from_be_bytes(from_bytes.try_into().unwrap()),
+                items,
+            })
+        }
+        11 => match rest {
+            [0] => Some(Response::RecordsKeySet { accepted: false }),
+            [1] => Some(Response::RecordsKeySet { accepted: true }),
+            _ => None,
+        },
         5 => {
             let (count_bytes, rest) = rest.split_at_checked(8)?;
             rest.is_empty().then(|| Response::DeliveredCount {
@@ -493,9 +745,54 @@ mod tests {
                 devices: vec![DeviceAddr::new("+alice", 1), DeviceAddr::new("+alice", 2)],
             },
             Request::Delivered { devices: vec![] },
+            Request::SetPush { push: None },
+            Request::SetPush {
+                push: Some(PushToken {
+                    platform: Platform::Apple,
+                    token: "ab01".into(),
+                }),
+            },
+            Request::SetPush {
+                push: Some(PushToken {
+                    platform: Platform::Google,
+                    token: "f:x-1".into(),
+                }),
+            },
         ] {
             assert_eq!(decode_request(&encode_request(&r)), Some(r));
         }
+        // Another platform, a trailing byte, or a token that is not UTF-8.
+        for bad in [
+            vec![5, 3, 0, 0, 0, 0],
+            vec![5, 0, 0],
+            vec![5, 1, 0, 0, 0, 1, 0xff],
+        ] {
+            assert_eq!(decode_request(&bad), None, "{bad:?}");
+        }
+    }
+
+    /// The relay never stores a token: a `SetPush` that reaches it is refused.
+    #[test]
+    fn the_relay_takes_no_push_token() {
+        let mut relay = Relay::new();
+        let push = Some(PushToken {
+            platform: Platform::Apple,
+            token: "ab01".into(),
+        });
+        assert_eq!(
+            relay.handle(&addr(), Request::SetPush { push }),
+            Response::PushSet { accepted: false }
+        );
+        assert!(
+            !format!(
+                "{:?}",
+                PushToken {
+                    platform: Platform::Apple,
+                    token: "secret".into()
+                }
+            )
+            .contains("secret")
+        );
     }
 
     #[test]
@@ -518,6 +815,8 @@ mod tests {
             Response::UnknownRecipient,
             Response::QueueFull,
             Response::TooLarge,
+            Response::PushSet { accepted: true },
+            Response::PushSet { accepted: false },
         ] {
             assert_eq!(decode_response(&encode_response(&r)), Some(r));
         }
@@ -788,5 +1087,239 @@ mod tests {
         // legacy snapshot could not have dropped.
         assert!(relay.ack(&bob, 3));
         assert!(relay.pending(&bob).is_empty());
+    }
+
+    /// A snapshot written before sealed items (version 2, v1.15.1 and
+    /// earlier) still restores, and an unknown version does not.
+    #[test]
+    fn a_version_2_snapshot_still_restores() {
+        let bob = DeviceAddr::new("+bob", 1);
+        let alice = DeviceAddr::new("+alice", 1);
+        // [marker][2][u32 count], then per queue [addr][u64 base]
+        // [u64 cursor past base][lp messages]. No records keys.
+        let mut v2 = vec![SNAPSHOT_MARKER, 2];
+        put_u32(&mut v2, 1);
+        put_addr(&mut v2, &bob);
+        v2.extend_from_slice(&5u64.to_be_bytes());
+        v2.extend_from_slice(&0u64.to_be_bytes());
+        let mut log = Vec::new();
+        put_messages(&mut log, &[msg(&alice, 0xb1), msg(&alice, 0xb2)]);
+        put_bytes(&mut v2, &log);
+
+        let mut relay = Relay::restore(&v2).expect("a version 2 snapshot restores");
+        assert_eq!(relay.cursor(&bob), 5);
+        assert_eq!(relay.pending(&bob), &[msg(&alice, 0xb1), msg(&alice, 0xb2)]);
+        assert_eq!(relay.records_key(&bob), None);
+        assert!(relay.ack(&bob, 7));
+        assert!(relay.pending(&bob).is_empty());
+
+        assert!(Relay::restore(&v2[..v2.len() - 1]).is_none());
+        for unknown in [0, 1, 4, 0xff] {
+            v2[1] = unknown;
+            assert!(Relay::restore(&v2).is_none(), "version {unknown}");
+        }
+    }
+
+    /// Metadata protection, M1: a device with a records key gets sealed
+    /// items only; its plain backlog is sealed when it registers; a resend
+    /// is recognised by its tag while the server runs and never after; the
+    /// snapshot keeps items and keys, never tags.
+    #[test]
+    fn a_device_with_a_records_key_holds_only_sealed_items() {
+        let alice = DeviceAddr::new("acme/alice", 1);
+        let bob = DeviceAddr::new("acme/bob", 1);
+        let mut relay = Relay::new();
+        relay.enqueue(&bob, &alice, env(0x01));
+        // Registration: refused while a plain message waits; taken once
+        // the backlog is sealed.
+        assert_eq!(
+            relay.handle(&bob, Request::SetRecordsKey { key: [7; 32] }),
+            Response::RecordsKeySet { accepted: false }
+        );
+        assert_eq!(relay.records_key(&bob), None);
+        assert!(relay.reseal(&bob, |m| Some(vec![0xee, m.envelope.payload[0]])));
+        assert_eq!(
+            relay.handle(&bob, Request::SetRecordsKey { key: [7; 32] }),
+            Response::RecordsKeySet { accepted: true }
+        );
+        assert_eq!(relay.records_key(&bob), Some(&[7; 32]));
+        // A plain message for a keyed device is refused, never stored.
+        assert_eq!(relay.enqueue(&bob, &alice, env(0x09)), Enqueued::TooLarge);
+        assert_eq!(relay.pending(&bob).len(), 1);
+        assert!(matches!(&relay.pending(&bob)[0], Held::Sealed(s) if s.item == vec![0xee, 0x01]));
+        // New items, and a resend by tag.
+        assert_eq!(
+            relay.enqueue_sealed(&bob, vec![0xaa], Some([1; 32])),
+            Enqueued::Ok
+        );
+        assert_eq!(
+            relay.enqueue_sealed(&bob, vec![0xab], Some([1; 32])),
+            Enqueued::Ok
+        );
+        assert_eq!(relay.pending(&bob).len(), 2, "the resend is not stored");
+        assert_eq!(relay.enqueue_sealed(&bob, vec![0xac], None), Enqueued::Ok);
+        assert_eq!(relay.enqueue_sealed(&bob, vec![0xac], None), Enqueued::Ok);
+        assert_eq!(relay.pending(&bob).len(), 4, "no tag, no resend match");
+        // A poll gets the items, sealed.
+        let Response::DeliveredSealed { from, items } = relay.handle(
+            &bob,
+            Request::Poll {
+                device: bob.clone(),
+            },
+        ) else {
+            panic!("expected sealed items");
+        };
+        assert_eq!(from, 0);
+        assert_eq!(
+            items,
+            vec![vec![0xee, 0x01], vec![0xaa], vec![0xac], vec![0xac]]
+        );
+        // The snapshot keeps items and the key, not tags: after a restore
+        // the tagged item no longer matches its resend.
+        let bytes = relay.snapshot();
+        assert!(
+            !bytes.windows(32).any(|w| w == [1u8; 32]),
+            "no tag in the snapshot"
+        );
+        let mut back = Relay::restore(&bytes).unwrap();
+        assert_eq!(back.records_key(&bob), Some(&[7; 32]));
+        assert_eq!(back.pending(&bob).len(), 4);
+        assert_eq!(
+            back.enqueue_sealed(&bob, vec![0xab], Some([1; 32])),
+            Enqueued::Ok
+        );
+        assert_eq!(back.pending(&bob).len(), 5);
+        // A device without a key is untouched.
+        back.enqueue(&alice, &bob, env(0x02));
+        assert!(matches!(
+            back.handle(&alice, Request::Poll { device: alice.clone() }),
+            Response::Delivered { messages, .. } if messages == vec![msg(&bob, 0x02)]
+        ));
+    }
+
+    #[test]
+    fn records_messages_round_trip_and_refuse_malformed_bytes() {
+        let set = Request::SetRecordsKey { key: [3; 32] };
+        assert_eq!(decode_request(&encode_request(&set)), Some(set));
+        let mut short = encode_request(&Request::SetRecordsKey { key: [3; 32] });
+        short.pop();
+        assert_eq!(decode_request(&short), None);
+        for r in [
+            Response::DeliveredSealed {
+                from: 9,
+                items: vec![vec![1, 2], vec![]],
+            },
+            Response::RecordsKeySet { accepted: true },
+            Response::RecordsKeySet { accepted: false },
+        ] {
+            let bytes = encode_response(&r);
+            assert_eq!(decode_response(&bytes), Some(r));
+            for n in 0..bytes.len() {
+                let _ = decode_response(&bytes[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reseal_that_fails_changes_nothing() {
+        let alice = DeviceAddr::new("acme/alice", 1);
+        let bob = DeviceAddr::new("acme/bob", 1);
+        let mut relay = Relay::new();
+        relay.enqueue(&bob, &alice, env(0x01));
+        relay.enqueue(&bob, &alice, env(0x02));
+        let mut n = 0;
+        assert!(!relay.reseal(&bob, |_| {
+            n += 1;
+            (n == 1).then(|| vec![1])
+        }));
+        assert_eq!(relay.pending(&bob), &[msg(&alice, 0x01), msg(&alice, 0x02)]);
+    }
+
+    /// Code read 1, MA-2: a long queue is handed over in pages that a
+    /// client can read (each response well under the 16 MiB frame), plain
+    /// or sealed, and acknowledging a page brings the next.
+    #[test]
+    fn a_long_queue_is_polled_in_pages() {
+        let alice = DeviceAddr::new("acme/alice", 1);
+        for sealed in [false, true] {
+            let bob = DeviceAddr::new("acme/bob", 1);
+            let mut relay = Relay::new();
+            if sealed {
+                assert!(relay.set_records_key(&bob, [7; 32]));
+            }
+            let count = if sealed { 20_000 } else { 12 };
+            for i in 0..count {
+                let r = if sealed {
+                    relay.enqueue_sealed(&bob, vec![i as u8; 600], None)
+                } else {
+                    let big = Envelope {
+                        kind: Kind::Dm,
+                        payload: vec![i as u8; crate::MAX_ENVELOPE_BYTES - 64],
+                    };
+                    relay.enqueue(&bob, &alice, big)
+                };
+                assert_eq!(r, Enqueued::Ok);
+            }
+            let mut taken = 0u64;
+            let mut pages = 0;
+            while taken < count as u64 {
+                let response = relay.handle(
+                    &bob,
+                    Request::Poll {
+                        device: bob.clone(),
+                    },
+                );
+                let size = encode_response(&response).len();
+                assert!(size < 12 << 20, "a page of {size} bytes");
+                let n = match response {
+                    Response::Delivered { from, messages } => {
+                        assert_eq!(from, taken);
+                        messages.len()
+                    }
+                    Response::DeliveredSealed { from, items } => {
+                        assert_eq!(from, taken);
+                        items.len()
+                    }
+                    other => panic!("{other:?}"),
+                };
+                assert!(n > 0);
+                taken += n as u64;
+                pages += 1;
+                assert_eq!(
+                    relay.handle(
+                        &bob,
+                        Request::Ack {
+                            device: bob.clone(),
+                            up_to: taken
+                        }
+                    ),
+                    Response::Acked { accepted: true }
+                );
+            }
+            assert!(pages > 1, "sealed={sealed}: more than one page");
+            assert!(relay.pending(&bob).is_empty());
+        }
+    }
+
+    /// Code read 1, MA-2: a reseal that would pass the node's ceiling is
+    /// refused and changes nothing; the key is then not taken.
+    #[test]
+    fn a_reseal_past_the_node_ceiling_is_refused() {
+        let alice = DeviceAddr::new("acme/alice", 1);
+        let bob = DeviceAddr::new("acme/bob", 1);
+        let mut relay = Relay::new().with_max_total_bytes(crate::MAX_USER_BYTES as u64);
+        for i in 0..130u8 {
+            relay.enqueue(&bob, &alice, env(i));
+        }
+        let before: Vec<Held> = relay.pending(&bob).to_vec();
+        assert!(!relay.reseal(&bob, |_| Some(vec![0; crate::MAX_SEALED_BYTES])));
+        assert_eq!(relay.pending(&bob), &before[..]);
+        assert_eq!(
+            relay.handle(&bob, Request::SetRecordsKey { key: [7; 32] }),
+            Response::RecordsKeySet { accepted: false }
+        );
+        // Within the ceiling it is taken, even past the device's own budget.
+        assert!(relay.reseal(&bob, |_| Some(vec![0; 600_000])));
+        assert!(relay.set_records_key(&bob, [7; 32]));
     }
 }

@@ -160,6 +160,16 @@ Machine-checked in `spec/` about the Lean model itself:
   correctness of the state machine, not cryptographic security — forward
   secrecy and post-compromise security remain with the published protocol
   analyses, outside this repository's claims.
+- **Multi-device device list, a design model** (`Tacenta.MultiDevice`,
+  `Tacenta.MultiDeviceProperties`; decision record 0162): the
+  contact-side rules for an account key that signs a device list of one phone
+  and at most one computer, with handover, recovery and a 14-day computer
+  lapse. Ten properties are proven over arbitrary event traces chosen by the
+  server, with signatures abstract and assumed unforgeable (P1-P10, listed in
+  0162). The proofs are about the model, not the shipped code: release 2.0.0
+  implements these rules in `tacenta-devicelist`, whose tests replay the
+  model's traces (`contracts/vectors/contact-v1.json`), and no theorem
+  connects the two.
 
 ## Proven — implementation level
 
@@ -301,11 +311,13 @@ not in our proofs' dependency cone.
   tested — not a proof; keyed-by-identifier and existence-oracle-freedom are
   design properties argued in `docs/side-channels.md` (decision record 0042).
 - **Session expiry** (`tacenta-accounts`): a session token is valid only for a
-  fixed lifetime after sign-in (24h, `SESSION_TTL_SECS`); after that
+  bounded lifetime after sign-in (at least 24h, `SESSION_TTL_SECS`, rounded up
+  to the hour, so under 25h; decision 0172); after that
   `validate_session` returns `None`, exactly as for an unknown token, bounding a
   leaked token's window. Deterministically tested with an injected clock
-  (`tests/session_expiry.rs`): valid up to but not including the TTL boundary,
-  expired at and after it, measured from issue time, and the expiry survives a
+  (`tests/session_expiry.rs`): valid through the TTL and up to but not
+  including the rounded expiry, expired at and after it, measured from issue
+  time, two sign-ins in one hour storing the same expiry, and the expiry survives a
   snapshot/restore round trip. The **Postgres store** enforces the same expiry
   (an `expires_at` column, migration `0002`; `validate_session` filters on it),
   exercised against a real database in `tests/pg.rs`. Refresh/sliding sessions
@@ -545,7 +557,7 @@ not in our proofs' dependency cone.
   modeled, not about emitted machine code.
 - Platform model: `usize` is at least 32 bits.
 - **tacenta-core** is consumed as a dependency pinned by revision
-  (`f9225cd8`); this repository makes no verification claims about it. Its
+  (`2e8a1c0f`); this repository makes no verification claims about it. Its
   claims are its own, on a separate axiom baseline, and are not inherited
   here.
 

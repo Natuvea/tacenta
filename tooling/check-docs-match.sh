@@ -221,7 +221,7 @@ missing_features=$(
   { grep -rhoE -- '--features [a-z][a-z0-9-]+' $docs 2>/dev/null || true
     grep -rhoE 'feature = "[a-z][a-z0-9-]+"' $docs 2>/dev/null || true
   } | sed 's/--features //; s/feature = //; s/"//g' | sort -u | while read -r f; do
-        printf '%s\n' "$declared" | grep -qx "$f" || echo "$f"
+        grep -qx -- "$f" <<<"$declared" || echo "$f"
       done
 )
 if [ -n "$missing_features" ]; then

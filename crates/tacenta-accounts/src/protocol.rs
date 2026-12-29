@@ -110,6 +110,9 @@ pub enum AccountResponse {
     RateLimited,
     /// The password was changed, and every session the user held ended.
     PasswordChanged,
+    /// The password was right, but the user has a device list: only its
+    /// phone changes the password (increment 15). Nothing changed.
+    NeedsPhone,
 }
 
 /// Redacts the API key and the session token: a reply in a log line or an
@@ -140,6 +143,7 @@ impl std::fmt::Debug for AccountResponse {
             AccountResponse::ServerError => f.write_str("ServerError"),
             AccountResponse::RateLimited => f.write_str("RateLimited"),
             AccountResponse::PasswordChanged => f.write_str("PasswordChanged"),
+            AccountResponse::NeedsPhone => f.write_str("NeedsPhone"),
         }
     }
 }
@@ -304,7 +308,7 @@ pub fn decode_account_request(bytes: &[u8]) -> Option<AccountRequest> {
 
 /// Encode a response. Tags: 1 = TenantCreated, 2 = UserCreated, 3 = SignedIn,
 /// 4 = SignupRefused, 5 = SignInRefused, 6 = UnknownTenant, 7 = ServerError,
-/// 8 = RateLimited, 9 = PasswordChanged.
+/// 8 = RateLimited, 9 = PasswordChanged, 10 = NeedsPhone.
 pub fn encode_account_response(response: &AccountResponse) -> Vec<u8> {
     let mut out = Vec::new();
     match response {
@@ -331,6 +335,7 @@ pub fn encode_account_response(response: &AccountResponse) -> Vec<u8> {
         AccountResponse::ServerError => out.push(7),
         AccountResponse::RateLimited => out.push(8),
         AccountResponse::PasswordChanged => out.push(9),
+        AccountResponse::NeedsPhone => out.push(10),
     }
     out
 }
@@ -368,6 +373,7 @@ pub fn decode_account_response(bytes: &[u8]) -> Option<AccountResponse> {
         7 => rest.is_empty().then_some(AccountResponse::ServerError),
         8 => rest.is_empty().then_some(AccountResponse::RateLimited),
         9 => rest.is_empty().then_some(AccountResponse::PasswordChanged),
+        10 => rest.is_empty().then_some(AccountResponse::NeedsPhone),
         _ => None,
     }
 }
@@ -490,6 +496,7 @@ mod tests {
         response_round_trips(AccountResponse::ServerError);
         response_round_trips(AccountResponse::RateLimited);
         response_round_trips(AccountResponse::PasswordChanged);
+        response_round_trips(AccountResponse::NeedsPhone);
     }
 
     #[test]

@@ -120,6 +120,44 @@ pub enum DirRequest {
         signature: Vec<u8>,
         record: Vec<u8>,
     },
+    /// Publish a device list for `device`'s user (decision 0162). `publish`
+    /// is the encoded publication (a list, and a rotation, handover or
+    /// recovery that authorises a key change); `signature` proves possession
+    /// of the identity bound to `device` over the challenge, as for
+    /// `Witness`. Answered [`ListStored`](DirResponse::ListStored) or
+    /// [`ListRefused`](DirResponse::ListRefused). The server's checks are
+    /// defence in depth: contacts check every list themselves.
+    PublishList {
+        device: DeviceAddr,
+        publish: Vec<u8>,
+        signature: Vec<u8>,
+    },
+    /// Fetch `user`'s device list record for account id `account`, as
+    /// `caller`, proven like `LookupAs`. Answered within the caller's own
+    /// tenant only; another tenant's user, an unknown user and another
+    /// account id all get the same `NotFound`. A device bound under `user`
+    /// itself may give the list's recovery key in place of the account id:
+    /// a new phone bound by the words knows its card, not its account
+    /// (decision 0162, increment 14).
+    FetchList {
+        user: String,
+        account: Vec<u8>,
+        caller: DeviceAddr,
+        signature: Vec<u8>,
+    },
+    /// The device numbers under which `user`'s listed devices are bound,
+    /// for account id `account`, as `caller`: how a contact sends to each
+    /// of them (decision 0162, increment 10). Gated exactly as
+    /// [`FetchList`](DirRequest::FetchList). Answered
+    /// [`Devices`](DirResponse::Devices) with only the devices the stored
+    /// list names, or `NotFound`. The contact checks each identity against
+    /// the list it holds, so a wrong answer can only stop a delivery.
+    FetchDevices {
+        user: String,
+        account: Vec<u8>,
+        caller: DeviceAddr,
+        signature: Vec<u8>,
+    },
 }
 
 /// The directory's response.
@@ -209,6 +247,17 @@ pub enum DirResponse {
     /// record verifies under its own identity key, for its own address, at a
     /// generation above the one it presented; otherwise it is ignored.
     Older { generation: u64, record: Vec<u8> },
+    /// The publication was accepted and stored (decision 0162).
+    ListStored,
+    /// The publication was refused; the code names why (the server's
+    /// authority defines the codes).
+    ListRefused(u8),
+    /// The answer to `FetchList`: the account's record, its current list and
+    /// key log.
+    List { record: Vec<u8> },
+    /// The answer to `FetchDevices`: each listed device's number and the
+    /// identity bound under it.
+    Devices { devices: Vec<(u32, Vec<u8>)> },
 }
 
 impl From<Registration> for DirResponse {
@@ -325,7 +374,8 @@ pub(crate) fn take_addr(bytes: &[u8]) -> Option<(DeviceAddr, &[u8])> {
 }
 
 /// Encode a request. Tags: 1 = Register, 2 = Lookup, 3 = Rotate, ...,
-/// 8 = WitnessAnchor, 9 = LookupAs, 10 = WitnessRecord.
+/// 8 = WitnessAnchor, 9 = LookupAs, 10 = WitnessRecord, 11 = PublishList,
+/// 12 = FetchList, 13 = FetchDevices.
 pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
     let mut out = Vec::new();
     match request {
@@ -442,6 +492,40 @@ pub fn encode_dir_request(request: &DirRequest) -> Vec<u8> {
             out.extend_from_slice(&generation.to_be_bytes());
             put_bytes(&mut out, signature);
             put_bytes(&mut out, record);
+        }
+        DirRequest::PublishList {
+            device,
+            publish,
+            signature,
+        } => {
+            out.push(11);
+            put_addr(&mut out, device);
+            put_bytes(&mut out, publish);
+            put_bytes(&mut out, signature);
+        }
+        DirRequest::FetchList {
+            user,
+            account,
+            caller,
+            signature,
+        } => {
+            out.push(12);
+            put_bytes(&mut out, user.as_bytes());
+            put_bytes(&mut out, account);
+            put_addr(&mut out, caller);
+            put_bytes(&mut out, signature);
+        }
+        DirRequest::FetchDevices {
+            user,
+            account,
+            caller,
+            signature,
+        } => {
+            out.push(13);
+            put_bytes(&mut out, user.as_bytes());
+            put_bytes(&mut out, account);
+            put_addr(&mut out, caller);
+            put_bytes(&mut out, signature);
         }
     }
     out
@@ -572,6 +656,42 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
                 record: record.to_vec(),
             })
         }
+        11 => {
+            let (device, rest) = take_addr(rest)?;
+            let (publish, rest) = take_bytes(rest)?;
+            let (signature, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::PublishList {
+                device,
+                publish: publish.to_vec(),
+                signature: signature.to_vec(),
+            })
+        }
+        12 => {
+            let (user, rest) = take_bytes(rest)?;
+            let user = std::str::from_utf8(user).ok()?.to_owned();
+            let (account, rest) = take_bytes(rest)?;
+            let (caller, rest) = take_addr(rest)?;
+            let (signature, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::FetchList {
+                user,
+                account: account.to_vec(),
+                caller,
+                signature: signature.to_vec(),
+            })
+        }
+        13 => {
+            let (user, rest) = take_bytes(rest)?;
+            let user = std::str::from_utf8(user).ok()?.to_owned();
+            let (account, rest) = take_bytes(rest)?;
+            let (caller, rest) = take_addr(rest)?;
+            let (signature, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirRequest::FetchDevices {
+                user,
+                account: account.to_vec(),
+                caller,
+                signature: signature.to_vec(),
+            })
+        }
         _ => None,
     }
 }
@@ -579,7 +699,8 @@ pub fn decode_dir_request(bytes: &[u8]) -> Option<DirRequest> {
 /// Encode a response. Tags: 1 = Registered, 2 = Refreshed, 3 = Rejected,
 /// 4 = PossessionFailed, 5 = Found, 6 = NotFound, 7 = Rotated,
 /// 8 = Unauthorized, 9 = Unregistered, 10 = RecoverySet, 11 = NoRecovery,
-/// 12 = Deposited, 13 = DepositRejected, ..., 19 = Witnessed, 20 = Older.
+/// 12 = Deposited, 13 = DepositRejected, ..., 19 = Witnessed, 20 = Older,
+/// 21 = ListStored, 22 = ListRefused, 23 = List, 24 = Devices.
 pub fn encode_dir_response(response: &DirResponse) -> Vec<u8> {
     let mut out = Vec::new();
     match response {
@@ -620,6 +741,23 @@ pub fn encode_dir_response(response: &DirResponse) -> Vec<u8> {
             out.push(20);
             out.extend_from_slice(&generation.to_be_bytes());
             put_bytes(&mut out, record);
+        }
+        DirResponse::ListStored => out.push(21),
+        DirResponse::ListRefused(code) => {
+            out.push(22);
+            out.push(*code);
+        }
+        DirResponse::List { record } => {
+            out.push(23);
+            put_bytes(&mut out, record);
+        }
+        DirResponse::Devices { devices } => {
+            out.push(24);
+            put_u32(&mut out, u32::try_from(devices.len()).unwrap_or(u32::MAX));
+            for (device, identity) in devices {
+                put_u32(&mut out, *device);
+                put_bytes(&mut out, identity);
+            }
         }
     }
     out
@@ -680,6 +818,32 @@ pub fn decode_dir_response(bytes: &[u8]) -> Option<DirResponse> {
                 record: record.to_vec(),
             })
         }
+        21 => rest.is_empty().then_some(DirResponse::ListStored),
+        22 => match rest {
+            [code] => Some(DirResponse::ListRefused(*code)),
+            _ => None,
+        },
+        23 => {
+            let (record, rest) = take_bytes(rest)?;
+            rest.is_empty().then(|| DirResponse::List {
+                record: record.to_vec(),
+            })
+        }
+        24 => {
+            let (count, mut rest) = take_u32(rest)?;
+            // Two devices at most are listed; a long count is malformed.
+            if count > 16 {
+                return None;
+            }
+            let mut devices = Vec::new();
+            for _ in 0..count {
+                let (device, r) = take_u32(rest)?;
+                let (identity, r) = take_bytes(r)?;
+                devices.push((device, identity.to_vec()));
+                rest = r;
+            }
+            rest.is_empty().then_some(DirResponse::Devices { devices })
+        }
         _ => None,
     }
 }
@@ -737,6 +901,23 @@ mod tests {
                 signature: b"sig".to_vec(),
                 record: b"record".to_vec(),
             },
+            DirRequest::PublishList {
+                device: addr(),
+                publish: b"publish".to_vec(),
+                signature: b"sig".to_vec(),
+            },
+            DirRequest::FetchList {
+                user: "acme/bob".into(),
+                account: vec![7; 16],
+                caller: addr(),
+                signature: b"sig".to_vec(),
+            },
+            DirRequest::FetchDevices {
+                user: "acme/bob".into(),
+                account: vec![7; 16],
+                caller: addr(),
+                signature: b"sig".to_vec(),
+            },
         ] {
             assert_eq!(decode_dir_request(&encode_dir_request(&r)), Some(r));
         }
@@ -745,6 +926,15 @@ mod tests {
     #[test]
     fn responses_round_trip() {
         for r in [
+            DirResponse::ListStored,
+            DirResponse::ListRefused(4),
+            DirResponse::List {
+                record: b"record".to_vec(),
+            },
+            DirResponse::Devices { devices: vec![] },
+            DirResponse::Devices {
+                devices: vec![(1, vec![1; 32]), (7, vec![7; 32])],
+            },
             DirResponse::Registered,
             DirResponse::Refreshed,
             DirResponse::Rejected,

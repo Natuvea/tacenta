@@ -35,7 +35,7 @@
 ///
 /// See the module documentation in `secure_store.rs` for the guarantees an
 /// implementation must meet (the module is private, so rustdoc does not show it);
-/// they are the entirety of what anchor B is worth.
+/// they are the whole of what sealing is worth.
 pub trait SecureStore {
     /// Return the wrapping key, creating and persisting it on first use.
     ///
@@ -50,39 +50,50 @@ pub trait SecureStore {
     /// restored is older than the newest this device produced.
     ///
     /// The counter must be **rollback-resistant to a file-rewriter** — kept in
-    /// secure storage, never beside the state blob — and it must survive
+    /// secure storage, never beside the state — and it must survive
     /// restarts. This is the freshness anchor that catches a same-generation
     /// rollback: an attacker who keeps an old sealed file and restores it later
     /// presents a counter below this high-water mark.
     fn rollback_counter(&self) -> Result<u64, SecureStoreError>;
 
-    /// Atomically increment the rollback counter, persist it, and return the new
-    /// value. **Never decreases.** Called on **every send and every
+    /// Atomically increment the rollback counter, persist it, and return the
+    /// new value. **Never decreases.** Called on **every send and every
     /// ratchet-advancing receive** (the client commits one advance each; a
-    /// receive's with the next poll or send, decision 0151), *not*
-    /// on export — [`export_state_sealed`](crate::Engine::export_state_sealed)
-    /// binds the *current* value read via [`rollback_counter`](Self::rollback_counter).
-    /// Because the counter tracks ratchet advances rather than export cadence, a
-    /// later restore of any state older than the latest send presents a lower
-    /// counter than this store now holds and is caught as a rollback.
+    /// receive's with the next poll or send), *not* on export —
+    /// [`export_state_sealed`](crate::Engine::export_state_sealed) binds the
+    /// *current* value read via [`rollback_counter`](Self::rollback_counter).
+    /// Because the counter tracks ratchet advances rather than export cadence,
+    /// a later restore of any state older than the latest send presents a
+    /// lower counter than this store now holds and is caught as a rollback.
     fn bump_rollback_counter(&self) -> Result<u64, SecureStoreError>;
 }
 
 /// Why a [`SecureStore`] could not produce a key.
 #[derive(Debug)]
 pub enum SecureStoreError {
-    /// This platform or build has no secure storage to hold the key. **A caller
-    /// that meets this must not silently fall back to an unprotected key** —
-    /// that would look like anchor B while being none. It should use the
-    /// unsealed path (which makes no rollback claim) and say so. A store
-    /// that exists but cannot be reached right now (a Keychain before first
-    /// unlock, a Keystore that needs the user) is this too, with the reason:
-    /// the client reports it as its own kind, so the app can retry after
-    /// the unlock rather than treat it as tampering.
+    /// This platform or build has no secure storage to hold the key. **A
+    /// caller that meets this must not silently fall back to an unprotected
+    /// key** — that would look protected and not be. It should keep nothing
+    /// and say so. A store that exists but cannot be reached right now (a
+    /// Keychain before first unlock, a Keystore that needs the user) is this
+    /// too, with the reason: the client reports it as its own kind, so the app
+    /// can retry after the unlock rather than treat it as tampering.
     Unavailable(String),
     /// The secure-storage backend was present but failed. The string is for a
     /// log line, not for matching on.
     Backend(String),
+    /// This device can't keep the key safe the way it is now: it has no
+    /// security chip, this user may not use it, or it fails a check. The
+    /// reason is one of the codes the store documents, for the app to match
+    /// on and explain; nothing was created.
+    DeviceNotSecureEnough(String),
+    /// The fingers on this computer changed since the key was made, so the
+    /// key no longer works. What was kept can't be opened again: the phone
+    /// adds this computer again.
+    DeviceLockChanged,
+    /// The app passed something the store can't take, such as a PIN with
+    /// letters in it. Nothing was touched.
+    InvalidArgument(&'static str),
 }
 
 impl std::fmt::Display for SecureStoreError {
@@ -92,6 +103,16 @@ impl std::fmt::Display for SecureStoreError {
                 write!(f, "secure storage is not available: {reason}")
             }
             SecureStoreError::Backend(e) => write!(f, "secure storage failed: {e}"),
+            SecureStoreError::DeviceNotSecureEnough(reason) => {
+                write!(
+                    f,
+                    "this device can't keep the key safe the way it is now: {reason}"
+                )
+            }
+            SecureStoreError::DeviceLockChanged => f.write_str(
+                "the faces or fingers on this device changed, so its key no longer works",
+            ),
+            SecureStoreError::InvalidArgument(why) => write!(f, "invalid argument: {why}"),
         }
     }
 }

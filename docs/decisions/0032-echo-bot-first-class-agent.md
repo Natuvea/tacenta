@@ -1,5 +1,8 @@
 # 0032 — the echo bot as a first-class reference agent
 
+Superseded by decision 0174 (2026-12-18): the echo bot is retired, and its
+crate removed. The links below point at code that no longer exists.
+
 ## Decision
 
 The echo bot is its own crate, `tacenta-echo`, with a library

@@ -17,12 +17,17 @@ use tacenta_relay::DeviceAddr;
 ///
 /// v2 (2026-08-04) added the one-time-bundle pool. v3 (2026-08-14) adds the
 /// generations section. v4 (decision 0163) adds the generation records
-/// section. All three are read: a running server's `directory.snapshot` is in
-/// an earlier version and must still load, or restart would be fatal (a
-/// corrupt snapshot stops startup). An earlier snapshot restores with no
-/// records, which is correct: the signed anchor starts at each device's next
-/// witness. A server older than v4 refuses a v4 snapshot.
-const SNAPSHOT_VERSION: u8 = 0x04;
+/// section, and v5 (decision 0162) the device list records and each
+/// handle's highest device number. All four are read:
+/// a running server's `directory.snapshot` is in an earlier version and must
+/// still load, or restart would be fatal (a corrupt snapshot stops startup).
+/// An earlier snapshot restores with no records and no lists, which is
+/// correct: the signed anchor starts at each device's next witness, and no
+/// account had a list. A server older than v5 refuses a v5 snapshot.
+const SNAPSHOT_VERSION: u8 = 0x05;
+
+/// v4, still accepted on restore: no lists section.
+const SNAPSHOT_VERSION_V4: u8 = 0x04;
 
 /// v3, still accepted on restore: no records section.
 const SNAPSHOT_VERSION_V3: u8 = 0x03;
@@ -104,6 +109,34 @@ impl Directory {
             out.extend_from_slice(&generation.to_be_bytes());
             put_bytes(&mut out, record);
         }
+
+        // Device list records (decision 0162), by handle. Lost across a
+        // restart, an account's list would be refused as a first list again
+        // and its contacts could not fetch it.
+        let mut users: Vec<&String> = self.lists.keys().collect();
+        users.sort();
+        put_u32(
+            &mut out,
+            u32::try_from(users.len()).expect("list count fits u32"),
+        );
+        for user in users {
+            put_bytes(&mut out, user.as_bytes());
+            put_bytes(&mut out, &self.lists[user]);
+        }
+
+        // The highest device number ever bound per handle (G1). Rebuilt from
+        // the entries otherwise, it would fall when a device is unbound and a
+        // number could be given out twice.
+        let mut handles: Vec<&String> = self.highest_device.keys().collect();
+        handles.sort();
+        put_u32(
+            &mut out,
+            u32::try_from(handles.len()).expect("handle count fits u32"),
+        );
+        for user in handles {
+            put_bytes(&mut out, user.as_bytes());
+            put_u32(&mut out, self.highest_device[user]);
+        }
         out
     }
 
@@ -117,11 +150,19 @@ impl Directory {
         // v2 (no generations section), v3 (with it) and v4 (with records too)
         // are accepted; a running server's snapshot is older and must still
         // load.
-        if ![SNAPSHOT_VERSION, SNAPSHOT_VERSION_V3, SNAPSHOT_VERSION_V2].contains(&version) {
+        if ![
+            SNAPSHOT_VERSION,
+            SNAPSHOT_VERSION_V4,
+            SNAPSHOT_VERSION_V3,
+            SNAPSHOT_VERSION_V2,
+        ]
+        .contains(&version)
+        {
             return None;
         }
         let has_generations = version != SNAPSHOT_VERSION_V2;
-        let has_records = version == SNAPSHOT_VERSION;
+        let has_records = version == SNAPSHOT_VERSION || version == SNAPSHOT_VERSION_V4;
+        let has_lists = version == SNAPSHOT_VERSION;
         let (count, mut rest) = take_u32(rest)?;
         let mut directory = Directory::new();
         for _ in 0..count {
@@ -176,6 +217,25 @@ impl Directory {
                 r = next;
             }
             rest = r;
+        }
+        if has_lists {
+            let (count, mut r) = take_u32(rest)?;
+            for _ in 0..count {
+                let (user, next) = take_bytes(r)?;
+                let user = std::str::from_utf8(user).ok()?;
+                let (record, next) = take_bytes(next)?;
+                directory.restore_list(user, record.to_vec());
+                r = next;
+            }
+            let (count, mut next_r) = take_u32(r)?;
+            for _ in 0..count {
+                let (user, next) = take_bytes(next_r)?;
+                let user = std::str::from_utf8(user).ok()?;
+                let (highest, next) = take_u32(next)?;
+                directory.restore_highest_device(user, highest);
+                next_r = next;
+            }
+            rest = next_r;
         }
         rest.is_empty().then_some(directory)
     }
@@ -253,6 +313,103 @@ mod tests {
             crate::Recorded::Fresh,
             "an unsigned anchor never stands behind a signed verdict"
         );
+    }
+
+    /// Device list records survive a restart (decision 0162), and a v4
+    /// snapshot, written before them, still loads with none.
+    #[test]
+    fn list_records_survive_a_restart_and_v4_still_loads() {
+        let bob = DeviceAddr::new("acme/bob", 1);
+        let mut dir = Directory::new();
+        dir.register(&bob, b"bob-id".to_vec(), b"bundle".to_vec());
+        dir.witness_record(&bob, 12, b"sig-12".to_vec());
+        assert!(dir.set_list("acme/bob", b"bob-list".to_vec()));
+        let snap = dir.snapshot();
+        assert_eq!(snap[0], SNAPSHOT_VERSION);
+        let restored = Directory::restore(&snap).expect("v5 restores");
+        assert_eq!(restored.list("acme/bob"), Some(&b"bob-list"[..]));
+        assert_eq!(restored.snapshot(), snap);
+
+        // The same directory written as v4: no lists section.
+        let mut v4 = Vec::new();
+        v4.push(SNAPSHOT_VERSION_V4);
+        put_u32(&mut v4, 1);
+        put_addr(&mut v4, &bob);
+        put_bytes(&mut v4, b"bob-id");
+        put_bytes(&mut v4, b"bundle");
+        put_u32(&mut v4, 0); // pool
+        put_u32(&mut v4, 0); // recovery keys
+        put_u32(&mut v4, 0); // generations
+        put_u32(&mut v4, 1); // records
+        put_addr(&mut v4, &bob);
+        v4.extend_from_slice(&12u64.to_be_bytes());
+        put_bytes(&mut v4, b"sig-12");
+        let old = Directory::restore(&v4).expect("a v4 snapshot restores");
+        assert_eq!(old.list("acme/bob"), None);
+        assert!(!old.has_list("acme/bob"));
+
+        // The highest device number survives too, and a v4 snapshot rebuilds
+        // it from its entries.
+        assert_eq!(restored.next_device("acme/bob"), Some(2));
+        assert_eq!(old.next_device("acme/bob"), Some(2));
+
+        // A v5 snapshot with a byte left over, or a list cut short, does not.
+        let mut longer = snap.clone();
+        longer.push(0);
+        assert!(Directory::restore(&longer).is_none());
+        assert!(Directory::restore(&snap[..snap.len() - 1]).is_none());
+    }
+
+    /// Device numbers are never handed out twice (G1): the highest ever bound
+    /// is kept apart from the entries, survives a restart, and never falls.
+    #[test]
+    fn device_numbers_are_never_reused() {
+        let mut dir = Directory::new();
+        assert_eq!(dir.next_device("acme/bob"), Some(1));
+        dir.register(
+            &DeviceAddr::new("acme/bob", 1),
+            b"a".to_vec(),
+            b"b".to_vec(),
+        );
+        dir.register(
+            &DeviceAddr::new("acme/bob", 4),
+            b"c".to_vec(),
+            b"b".to_vec(),
+        );
+        dir.register(
+            &DeviceAddr::new("acme/bob", 2),
+            b"d".to_vec(),
+            b"b".to_vec(),
+        );
+        assert_eq!(dir.next_device("acme/bob"), Some(5));
+        assert_eq!(dir.next_device("acme/ann"), Some(1));
+        // A snapshot whose entries no longer hold device 4 (as after an
+        // unbinding) still remembers it.
+        let mut snap = Directory::new();
+        snap.register(
+            &DeviceAddr::new("acme/bob", 1),
+            b"a".to_vec(),
+            b"b".to_vec(),
+        );
+        snap.restore_highest_device("acme/bob", 4);
+        let restored = Directory::restore(&snap.snapshot()).unwrap();
+        assert_eq!(restored.next_device("acme/bob"), Some(5));
+        // Restoring never lowers it.
+        let mut d = Directory::new();
+        d.register(
+            &DeviceAddr::new("acme/bob", 9),
+            b"a".to_vec(),
+            b"b".to_vec(),
+        );
+        d.restore_highest_device("acme/bob", 3);
+        assert_eq!(d.next_device("acme/bob"), Some(10));
+        // 255 is the last number.
+        d.register(
+            &DeviceAddr::new("acme/bob", 255),
+            b"z".to_vec(),
+            b"b".to_vec(),
+        );
+        assert_eq!(d.next_device("acme/bob"), None);
     }
 
     /// A pre-0078 snapshot (v2, no generations section) still restores — the

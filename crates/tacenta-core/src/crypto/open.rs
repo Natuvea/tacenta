@@ -33,10 +33,10 @@
 //! generator, draws bytes through the bridge and directly, and requires them to
 //! be equal.
 
-use super::provider::{Address, CryptoProvider, Failure};
+use super::provider::{Address, CryptoProvider, Failure, IdentityEc};
 use open_tacenta::sessions::{
-    self, Expectation, Identity, InitiatorError, PrekeyStore, PublishedBundle, Record, Session,
-    establish_initiator, establish_responder,
+    self, Expectation, Identity, InitiatorError, PrekeyStore, PublishedBundle, Record, RetireError,
+    Retired, Session, establish_initiator, establish_responder, retire_one_time_prekeys,
 };
 use open_tacenta::{primitives::dh, serialization};
 use rand::{CryptoRng, Rng};
@@ -95,6 +95,10 @@ pub enum OpenError {
     /// A bundle's identity key is not one this party accepts for that peer,
     /// given the sessions it holds.
     UnexpectedIdentity,
+    /// open-tacenta refused to retire old one-time prekeys
+    /// (`retire_one_time_prekeys`). The prekey store is unchanged and no
+    /// batch was offered.
+    PrekeyRetirement,
 }
 
 /// A party backed by open-tacenta.
@@ -178,123 +182,6 @@ const RETIRED_KEPT: usize = ONE_TIME_PREKEYS;
 /// from bundles fetched before it, and the retired key keeps that remainder as
 /// its own budget for one more rotation.
 const ROTATE_LAST_RESORT_AT: usize = 256;
-
-/// The prekey store encoding `keep_newest_retired` reads: open-tacenta's
-/// current `PrekeyStore::to_bytes` version (session-persistence.md).
-const PREKEY_STORE_V5: u8 = 0x05;
-
-/// Delete all but the newest `keep` one-time prekeys of each kind whose
-/// identifier is below `below` (decision 0161), returning the store.
-///
-/// **Works on the store's encoding**, because the pinned open-tacenta deletes
-/// a one-time key only when a handshake consumes it and offers no call to
-/// delete one otherwise. The encoding is specified (session-persistence.md):
-/// a fixed head, the curve one-time entries (`id`, 32-byte secret), the
-/// last-resort KEM key, the KEM one-time entries (`id`, length-prefixed key
-/// pair, 64-byte signature), then the rest, which is copied unchanged. The
-/// survivors keep their order, so the result is canonical, and
-/// `PrekeyStore::from_bytes` checks it in full (identifiers, canonical form,
-/// every signature) before it replaces the store.
-///
-/// Returns the store unchanged when there is nothing to delete, and also when
-/// the encoding is not the version this reads, so a core that changes it
-/// stops the deletion rather than corrupting the store;
-/// `retired_keys_are_capped` fails if that happens.
-fn keep_newest_retired(store: PrekeyStore, below: u32, keep: usize) -> PrekeyStore {
-    let bytes = store.to_bytes();
-    match without_oldest_retired(&bytes, below, keep) {
-        Some(pruned) => match PrekeyStore::from_bytes(&pruned) {
-            Ok(smaller) => smaller,
-            Err(_) => store,
-        },
-        None => store,
-    }
-}
-
-/// The byte half of `keep_newest_retired`: `None` when nothing is deleted or
-/// the encoding is not one this reads. Bounds-checked throughout.
-fn without_oldest_retired(bytes: &[u8], below: u32, keep: usize) -> Option<Zeroizing<Vec<u8>>> {
-    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
-    }
-    // Which of `ids` to delete: the oldest retired ones past `keep`.
-    fn doomed(ids: &[u32], below: u32, keep: usize) -> Vec<u32> {
-        let mut retired: Vec<u32> = ids.iter().copied().filter(|id| *id < below).collect();
-        retired.sort_unstable();
-        let excess = retired.len().saturating_sub(keep);
-        retired.truncate(excess);
-        retired
-    }
-
-    if *bytes.first()? != PREKEY_STORE_V5 {
-        return None;
-    }
-    // version, identity key, signed prekey secret, its id, its signature.
-    let curve_count_at = 1 + 32 + 32 + 4 + 64;
-    let curve_count = u32_at(bytes, curve_count_at)? as usize;
-    let curve_at = curve_count_at + 4;
-    let curve_end = curve_at.checked_add(curve_count.checked_mul(36)?)?;
-    let curve: Vec<(u32, &[u8])> = (0..curve_count)
-        .map(|i| {
-            let at = curve_at + i * 36;
-            Some((u32_at(bytes, at)?, bytes.get(at..at + 36)?))
-        })
-        .collect::<Option<_>>()?;
-    // The last-resort KEM key: length-prefixed pair, id, signature.
-    let kem_len = u32_at(bytes, curve_end)? as usize;
-    let kem_count_at = curve_end
-        .checked_add(4)?
-        .checked_add(kem_len)?
-        .checked_add(4 + 64)?;
-    let kem_count = u32_at(bytes, kem_count_at)? as usize;
-    let mut kem = Vec::with_capacity(kem_count.min(1 << 16));
-    let mut at = kem_count_at + 4;
-    for _ in 0..kem_count {
-        let id = u32_at(bytes, at)?;
-        let pair_len = u32_at(bytes, at + 4)? as usize;
-        let end = at
-            .checked_add(4 + 4)?
-            .checked_add(pair_len)?
-            .checked_add(64)?;
-        kem.push((id, bytes.get(at..end)?));
-        at = end;
-    }
-    let rest = bytes.get(at..)?;
-
-    let curve_ids: Vec<u32> = curve.iter().map(|(id, _)| *id).collect();
-    let kem_ids: Vec<u32> = kem.iter().map(|(id, _)| *id).collect();
-    let drop_curve = doomed(&curve_ids, below, keep);
-    let drop_kem = doomed(&kem_ids, below, keep);
-    if drop_curve.is_empty() && drop_kem.is_empty() {
-        return None;
-    }
-
-    // Sized before the first write, so the buffer holding secrets never
-    // reallocates and leaves an unwiped copy behind.
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len()));
-    out.extend_from_slice(&bytes[..curve_count_at]);
-    let kept_curve: Vec<&[u8]> = curve
-        .iter()
-        .filter(|(id, _)| !drop_curve.contains(id))
-        .map(|(_, entry)| *entry)
-        .collect();
-    out.extend_from_slice(&(kept_curve.len() as u32).to_be_bytes());
-    for entry in kept_curve {
-        out.extend_from_slice(entry);
-    }
-    out.extend_from_slice(&bytes[curve_end..kem_count_at]);
-    let kept_kem: Vec<&[u8]> = kem
-        .iter()
-        .filter(|(id, _)| !drop_kem.contains(id))
-        .map(|(_, entry)| *entry)
-        .collect();
-    out.extend_from_slice(&(kept_kem.len() as u32).to_be_bytes());
-    for entry in kept_kem {
-        out.extend_from_slice(entry);
-    }
-    out.extend_from_slice(rest);
-    Some(out)
-}
 
 impl OpenParty {
     /// Every peer this party currently holds a session with. For a caller
@@ -380,6 +267,82 @@ impl OpenParty {
     }
 }
 
+impl OpenParty {
+    /// The body of `publish_one_time_batch`, with the retirement call passed
+    /// in so that a test can make it refuse (`a_refused_retirement_fails_the_batch`).
+    fn one_time_batch<R: Rng + CryptoRng>(
+        &mut self,
+        csprng: &mut R,
+        retire: impl FnOnce(&mut PrekeyStore, u32, usize) -> Result<Retired, RetireError>,
+    ) -> Result<Vec<Vec<u8>>, OpenError> {
+        // Prekeys are created on first publish, so a caller that asks for a
+        // batch before ever publishing gets one rather than an empty vector
+        // and a silent loss of forward secrecy.
+        if self.prekeys.is_none() {
+            self.prekeys = Some(
+                self.identity
+                    .create_prekeys(ONE_TIME_PREKEYS, &mut RngBridge(csprng)),
+            );
+        }
+        // Decision 0161: offer only keys never offered before. The store keeps
+        // a one-time key until a handshake naming it arrives, so a key the
+        // directory handed out and whose first message is still queued is
+        // still here; offering it again would hand it to a second peer, whose
+        // first message would then be refused. Older keys stay, up to
+        // `RETIRED_KEPT`, for the messages still queued; new ones are made so
+        // that the batch is a full pool.
+        let below = self.deposited_below;
+        let fresh = |id: u32| id >= below;
+        let mut store = self.prekeys.take().expect("just created");
+        // open-tacenta's own call (key-deletion.md, Prekeys at rest). A
+        // refusal is returned, not ignored: carrying on would publish a batch
+        // while retired keys pile up past `RETIRED_KEPT`, and the deletion
+        // the cap promises would stop without anyone being told. The store
+        // comes back unchanged and the batch is not offered; the caller's
+        // deposit then reports that the pool does not hold it.
+        if retire(&mut store, below, RETIRED_KEPT).is_err() {
+            // open-tacenta leaves the store unchanged when it refuses.
+            self.prekeys = Some(store);
+            return Err(OpenError::PrekeyRetirement);
+        }
+        let batch = store.publish_one_time_batch();
+        let offered = batch
+            .iter()
+            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
+            .count();
+        if offered < ONE_TIME_PREKEYS {
+            store.replenish(
+                &self.identity,
+                ONE_TIME_PREKEYS - offered,
+                &mut RngBridge(csprng),
+            );
+        }
+        // Raised before the batch leaves: a deposit the directory applied but
+        // reported as failed must not be offered again on the retry.
+        self.deposited_below = store.next_id();
+        let out = store
+            .publish_one_time_batch()
+            .into_iter()
+            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
+            .map(|published| {
+                Ok(serialization::encode_bundle(&serialization::WireBundle {
+                    identity_key: *published.bundle.identity_key.as_bytes(),
+                    signed_prekey: *published.bundle.signed_prekey.as_bytes(),
+                    signed_prekey_signature: published.bundle.signed_prekey_signature,
+                    kem_prekey: published.bundle.kem_prekey.clone(),
+                    kem_prekey_signature: published.bundle.kem_prekey_signature,
+                    one_time_prekey: published.bundle.one_time_prekey.map(|k| *k.as_bytes()),
+                    signed_prekey_id: published.signed_prekey_id,
+                    one_time_prekey_id: published.one_time_prekey_id,
+                    kem_prekey_id: published.kem_prekey_id,
+                }))
+            })
+            .collect();
+        self.prekeys = Some(store);
+        out
+    }
+}
+
 impl CryptoProvider for OpenParty {
     type Error = OpenError;
 
@@ -394,7 +357,8 @@ impl CryptoProvider for OpenParty {
             OpenError::Identity
             | OpenError::NoPrekeys
             | OpenError::Sessions
-            | OpenError::Prekeys => Failure::Other,
+            | OpenError::Prekeys
+            | OpenError::PrekeyRetirement => Failure::Other,
         }
     }
 
@@ -461,6 +425,19 @@ impl CryptoProvider for OpenParty {
             .to_vec()
     }
 
+    fn sign_password_statement<R: Rng + CryptoRng>(
+        &self,
+        message: &[u8],
+        csprng: &mut R,
+    ) -> Vec<u8> {
+        self.identity
+            .sign_message(
+                &super::provider::password_statement(message),
+                &mut RngBridge(csprng),
+            )
+            .to_vec()
+    }
+
     fn verify_challenge(identity: &[u8], challenge: &[u8], signature: &[u8]) -> bool {
         let Ok(key) = <[u8; 32]>::try_from(identity) else {
             return false;
@@ -515,61 +492,7 @@ impl CryptoProvider for OpenParty {
         &mut self,
         csprng: &mut R,
     ) -> Result<Vec<Vec<u8>>, OpenError> {
-        // Prekeys are created on first publish, so a caller that asks for a
-        // batch before ever publishing gets one rather than an empty vector
-        // and a silent loss of forward secrecy.
-        if self.prekeys.is_none() {
-            self.prekeys = Some(
-                self.identity
-                    .create_prekeys(ONE_TIME_PREKEYS, &mut RngBridge(csprng)),
-            );
-        }
-        // Decision 0161: offer only keys never offered before. The store keeps
-        // a one-time key until a handshake naming it arrives, so a key the
-        // directory handed out and whose first message is still queued is
-        // still here; offering it again would hand it to a second peer, whose
-        // first message would then be refused. Older keys stay, up to
-        // `RETIRED_KEPT`, for the messages still queued; new ones are made so
-        // that the batch is a full pool.
-        let below = self.deposited_below;
-        let fresh = |id: u32| id >= below;
-        let mut store = self.prekeys.take().expect("just created");
-        store = keep_newest_retired(store, below, RETIRED_KEPT);
-        let batch = store.publish_one_time_batch();
-        let offered = batch
-            .iter()
-            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
-            .count();
-        if offered < ONE_TIME_PREKEYS {
-            store.replenish(
-                &self.identity,
-                ONE_TIME_PREKEYS - offered,
-                &mut RngBridge(csprng),
-            );
-        }
-        // Raised before the batch leaves: a deposit the directory applied but
-        // reported as failed must not be offered again on the retry.
-        self.deposited_below = store.next_id();
-        let out = store
-            .publish_one_time_batch()
-            .into_iter()
-            .filter(|p| fresh(p.one_time_prekey_id) && fresh(p.kem_prekey_id))
-            .map(|published| {
-                Ok(serialization::encode_bundle(&serialization::WireBundle {
-                    identity_key: *published.bundle.identity_key.as_bytes(),
-                    signed_prekey: *published.bundle.signed_prekey.as_bytes(),
-                    signed_prekey_signature: published.bundle.signed_prekey_signature,
-                    kem_prekey: published.bundle.kem_prekey.clone(),
-                    kem_prekey_signature: published.bundle.kem_prekey_signature,
-                    one_time_prekey: published.bundle.one_time_prekey.map(|k| *k.as_bytes()),
-                    signed_prekey_id: published.signed_prekey_id,
-                    one_time_prekey_id: published.one_time_prekey_id,
-                    kem_prekey_id: published.kem_prekey_id,
-                }))
-            })
-            .collect();
-        self.prekeys = Some(store);
-        out
+        self.one_time_batch(csprng, retire_one_time_prekeys)
     }
 
     async fn establish_session<R: Rng + CryptoRng>(
@@ -604,6 +527,71 @@ impl CryptoProvider for OpenParty {
             &self.identity,
             &published,
             &expectation,
+            &mut RngBridge(csprng),
+        )
+        .map_err(|e| match e {
+            InitiatorError::UnexpectedIdentity | InitiatorError::RetiredIdentity => {
+                OpenError::UnexpectedIdentity
+            }
+            _ => OpenError::Bundle,
+        })?;
+        self.replace_session(peer, session);
+        Ok(())
+    }
+
+    fn identity_ec(&self) -> IdentityEc {
+        ec_form(self.identity.public().as_bytes())
+    }
+
+    fn bundle_identity_ec(bundle: &[u8]) -> Option<IdentityEc> {
+        serialization::decode_bundle(bundle)
+            .ok()
+            .map(|wire| ec_form(&wire.identity_key))
+    }
+
+    fn session_identity_ec(&self, peer: &Address) -> Option<IdentityEc> {
+        self.sessions
+            .get(peer)
+            .map(|held| ec_form(held.peer_identity().as_bytes()))
+    }
+
+    fn sender_identity_ec(&self, peer: &Address, framed: &[u8]) -> Option<IdentityEc> {
+        match serialization::message_type(framed)? {
+            // The key the initial message names is the one `decrypt` opens it
+            // under, whether as a repeat on a held session or as a new one.
+            serialization::MessageType::Initial => serialization::decode_initial(framed)
+                .ok()?
+                .identity
+                .try_into()
+                .ok(),
+            serialization::MessageType::Ratchet => self.session_identity_ec(peer),
+        }
+    }
+
+    async fn establish_session_known<R: Rng + CryptoRng>(
+        &mut self,
+        peer: &Address,
+        bundle: &[u8],
+        current: &[IdentityEc],
+        retired: &[IdentityEc],
+        csprng: &mut R,
+    ) -> Result<(), OpenError> {
+        let wire = serialization::decode_bundle(bundle).map_err(|_| OpenError::Bundle)?;
+        let published = Self::bundle_from_wire(&wire);
+        // The record is the caller's, and it decides: core opens the bundle
+        // only under a key in `current` (core #267, *known*). A key the list
+        // form cannot carry is left out, so an empty record is refused.
+        let keys = |set: &[IdentityEc]| -> Vec<dh::PublicKeyBytes> {
+            set.iter().filter_map(raw_key).collect()
+        };
+        let record = Record::new(keys(current), keys(retired));
+        if record.current.is_empty() {
+            return Err(OpenError::UnexpectedIdentity);
+        }
+        let session = establish_initiator(
+            &self.identity,
+            &published,
+            &Expectation::known(&record),
             &mut RngBridge(csprng),
         )
         .map_err(|e| match e {
@@ -839,6 +827,20 @@ impl CryptoProvider for OpenParty {
     }
 }
 
+/// A 32-byte curve key in the device-list form, `0x05 || key`.
+fn ec_form(key: &[u8; 32]) -> IdentityEc {
+    let mut out = [0u8; 33];
+    out[0] = 0x05;
+    out[1..].copy_from_slice(key);
+    out
+}
+
+/// The curve key of a device-list identity, or `None` without the `0x05`.
+fn raw_key(ec: &IdentityEc) -> Option<dh::PublicKeyBytes> {
+    let (&tag, key) = ec.split_first()?;
+    (tag == 0x05).then(|| dh::PublicKeyBytes::from_bytes(key.try_into().expect("32 bytes")))
+}
+
 impl OpenParty {
     /// Hold `session` as the current one for `peer`, keeping the one it
     /// replaces (see `previous`).
@@ -906,6 +908,17 @@ mod tests {
         let challenge = [0x42u8; 32];
         let sig = bob.sign_challenge(&challenge, &mut rng);
         assert!(OpenParty::verify_challenge(&key, &challenge, &sig));
+
+        // Nor a new password's statement, which only its own call signs.
+        let statement = crate::crypto::password_statement(b"a password message");
+        assert!(bob.sign_challenge(&statement, &mut rng).is_empty());
+        let sig = bob.sign_password_statement(b"a password message", &mut rng);
+        assert!(OpenParty::verify_challenge(&key, &statement, &sig));
+        assert!(!OpenParty::verify_challenge(
+            &key,
+            b"a password message",
+            &sig
+        ));
 
         let sig = bob.sign_generation_record("acme/bob", 1, 1 << 40, &mut rng);
         assert!(OpenParty::verify_challenge(&key, &record, &sig));
@@ -1617,6 +1630,122 @@ mod tests {
         );
     }
 
+    /// Decision 0162: a session opened to a checked contact takes only a key
+    /// the contact's list names. A bundle under any other key (a server's
+    /// substitute) or under a retired one is refused as an unexpected
+    /// identity, and the party's sessions are byte-identical afterwards; the
+    /// listed key opens, and the far end reads the message.
+    #[test]
+    fn a_known_session_takes_only_a_listed_key() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let mut mallory = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let carol = OpenParty::generate("carol", 1, &mut rng).expect("generate");
+        let bob_addr = Address::new("bob", 1);
+        let carol_addr = Address::new("carol", 1);
+        let real = now(bob.publish_bundle(&mut rng)).expect("publish");
+        let substitute = now(mallory.publish_bundle(&mut rng)).expect("publish");
+        let listed = [bob.identity_ec()];
+        assert_eq!(
+            OpenParty::bundle_identity_ec(&real),
+            Some(bob.identity_ec())
+        );
+
+        // A held session with someone else, so "unchanged" covers it too.
+        let mut carol = carol;
+        let carols = now(carol.publish_bundle(&mut rng)).expect("publish");
+        now(alice.establish_session_known(
+            &carol_addr,
+            &carols,
+            &[carol.identity_ec()],
+            &[],
+            &mut rng,
+        ))
+        .expect("carol is listed");
+        let peers = [bob_addr.clone(), carol_addr.clone()];
+        let before = now(alice.export_sessions(&peers)).unwrap();
+
+        for (bundle, current, retired) in [
+            (&substitute, &listed[..], &[][..]),
+            (&real, &[][..], &[][..]),
+            (&real, &[mallory.identity_ec()][..], &listed[..]),
+        ] {
+            let refused =
+                now(alice.establish_session_known(&bob_addr, bundle, current, retired, &mut rng));
+            assert!(
+                matches!(refused, Err(OpenError::UnexpectedIdentity)),
+                "{refused:?}"
+            );
+            assert_eq!(now(alice.export_sessions(&peers)).unwrap(), before);
+            assert_eq!(alice.session_identity_ec(&bob_addr), None);
+        }
+
+        now(alice.establish_session_known(&bob_addr, &real, &listed, &[], &mut rng))
+            .expect("the listed key opens");
+        assert_eq!(
+            alice.session_identity_ec(&bob_addr),
+            Some(bob.identity_ec())
+        );
+        let framed = now(alice.encrypt(&bob_addr, b"checked", &mut rng)).unwrap();
+        let alice_addr = Address::new("alice", 1);
+        assert_eq!(
+            bob.sender_identity_ec(&alice_addr, &framed),
+            Some(alice.identity_ec()),
+            "an initial message names its sender"
+        );
+        assert_eq!(
+            now(bob.decrypt(&alice_addr, &framed, &mut rng)).unwrap(),
+            b"checked"
+        );
+        let reply = now(bob.encrypt(&alice_addr, b"ok", &mut rng)).unwrap();
+        assert_eq!(
+            alice.sender_identity_ec(&bob_addr, &reply),
+            Some(bob.identity_ec()),
+            "a ratchet message is read under the held session"
+        );
+        assert_eq!(alice.sender_identity_ec(&carol_addr, b"\x00junk"), None);
+    }
+
+    /// Decision 0162: the identity an initial message names passes the
+    /// engine's list check, so a message that names a listed key it does not
+    /// hold must fail inside core and spend nothing. Carol's first message to
+    /// Bob, rewritten to name Alice's key: it is reported under Alice's key,
+    /// does not decrypt, and Bob's prekey store and sessions are
+    /// byte-identical afterwards; Carol's own message still opens.
+    #[test]
+    fn an_initial_message_naming_a_key_it_does_not_hold_spends_nothing() {
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let alice = OpenParty::generate("alice", 1, &mut rng).expect("generate");
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        let mut carol = OpenParty::generate("carol", 1, &mut rng).expect("generate");
+        let bundle = now(bob.publish_bundle(&mut rng)).expect("publish");
+        let bob_addr = Address::new("bob", 1);
+        now(carol.establish_session(&bob_addr, &bundle, &mut rng)).unwrap();
+        let framed = now(carol.encrypt(&bob_addr, b"from carol", &mut rng)).unwrap();
+        let mut forged = framed.clone();
+        let named = alice.identity_ec();
+        forged[2..2 + named.len()].copy_from_slice(&named);
+        let from = Address::new("alice", 1);
+        assert_eq!(bob.sender_identity_ec(&from, &forged), Some(named));
+
+        let prekeys = bob.export_prekeys();
+        let sessions = now(bob.export_sessions(std::slice::from_ref(&from))).unwrap();
+        assert!(now(bob.decrypt(&from, &forged, &mut rng)).is_err());
+        assert_eq!(bob.export_prekeys(), prekeys, "no prekey spent");
+        assert_eq!(
+            now(bob.export_sessions(std::slice::from_ref(&from))).unwrap(),
+            sessions
+        );
+        assert_eq!(bob.session_identity_ec(&from), None);
+
+        let carol_addr = Address::new("carol", 1);
+        assert_eq!(
+            now(bob.decrypt(&carol_addr, &framed, &mut rng)).unwrap(),
+            b"from carol"
+        );
+    }
+
     #[test]
     fn import_prekeys_rejects_a_truncated_buffer() {
         let mut rng = rand::rngs::OsRng.unwrap_err();
@@ -1796,22 +1925,65 @@ mod tests {
         }
     }
 
-    /// The deletion leaves nothing to do, and touches nothing, while the
-    /// retired keys are within the cap.
+    /// A refused retirement is not ignored: the batch fails with
+    /// `PrekeyRetirement`, the party keeps its store unchanged, and nothing is
+    /// marked as deposited, so the caller's deposit reports that the pool does
+    /// not hold it. A store `PrekeyStore` produces never makes open-tacenta
+    /// refuse, so the batch's own body is run with a retirement call that
+    /// does; dropping the refusal anywhere in that body fails this test.
     #[test]
-    fn within_the_cap_nothing_is_deleted() {
+    fn a_refused_retirement_fails_the_batch() {
+        use open_tacenta::sessions::RetireError;
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
         now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
-        let store = bob.prekeys.as_ref().expect("store");
-        let bytes = store.to_bytes();
-        assert!(without_oldest_retired(&bytes, store.next_id(), RETIRED_KEPT).is_none());
-        let cut = without_oldest_retired(&bytes, store.next_id(), 3).expect("cut");
-        let cut = PrekeyStore::from_bytes(&cut).expect("the cut encoding is a valid store");
-        assert_eq!(cut.one_time_remaining(), (3, 3));
-        // Truncations are refused rather than read past.
-        for len in [0, 1, 100, 140, bytes.len() / 2, bytes.len() - 1] {
-            let _ = without_oldest_retired(&bytes[..len], u32::MAX, 0);
+        let before = CryptoProvider::export_prekeys(&bob).expect("exported");
+        let below = bob.deposited_below;
+
+        for refusal in [RetireError::UnsupportedEncoding, RetireError::Inconsistent] {
+            let out = bob.one_time_batch(&mut rng, |_, _, _| Err(refusal));
+            assert!(matches!(out, Err(OpenError::PrekeyRetirement)), "{out:?}");
+            assert_eq!(
+                CryptoProvider::export_prekeys(&bob).expect("the store is kept"),
+                before,
+                "the store is unchanged"
+            );
+            assert_eq!(bob.deposited_below, below, "nothing marked as deposited");
         }
+
+        // The same body with open-tacenta's call offers a full fresh batch.
+        let batch = bob
+            .one_time_batch(&mut rng, retire_one_time_prekeys)
+            .expect("batch");
+        assert_eq!(batch.len(), ONE_TIME_PREKEYS);
+        assert!(bob.deposited_below > below);
+    }
+
+    /// The deletion leaves nothing to do, and touches nothing, while the
+    /// retired keys are within the cap, and cuts to `keep` past it.
+    #[test]
+    fn within_the_cap_nothing_is_deleted() {
+        use open_tacenta::sessions::Retired;
+        let mut rng = rand::rngs::OsRng.unwrap_err();
+        let mut bob = OpenParty::generate("bob", 1, &mut rng).expect("generate");
+        now(CryptoProvider::publish_one_time_batch(&mut bob, &mut rng)).expect("batch");
+        let store = bob.prekeys.as_mut().expect("store");
+        let below = store.next_id();
+        let before = store.to_bytes();
+        assert_eq!(
+            retire_one_time_prekeys(store, below, RETIRED_KEPT),
+            Ok(Retired::default())
+        );
+        assert_eq!(store.to_bytes(), before);
+        let cut = ONE_TIME_PREKEYS - 3;
+        assert_eq!(
+            retire_one_time_prekeys(store, below, 3),
+            Ok(Retired {
+                curve: cut,
+                kem: cut
+            })
+        );
+        assert_eq!(store.one_time_remaining(), (3, 3));
+        PrekeyStore::from_bytes(&store.to_bytes()).expect("the cut store restores");
     }
 }

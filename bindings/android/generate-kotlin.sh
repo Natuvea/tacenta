@@ -38,6 +38,9 @@ esac
 # `--library` mode reads, so bindgen would silently emit nothing. Disable
 # stripping for this one build; the shipped per-ABI libraries (built by
 # build-aar.sh) stay stripped.
+# In target/, whatever the shell says, and never an old one left there.
+export CARGO_TARGET_DIR="$PWD/target"
+rm -f "target/$profile"/libtacenta_ffi.{dylib,so}
 # shellcheck disable=SC2086
 CARGO_PROFILE_RELEASE_STRIP=none cargo build --quiet $flag $features -p "$crate"
 # The host library is a .dylib on macOS and a .so on Linux; pick whichever

@@ -2,6 +2,7 @@ import Tacenta.Wire
 import Tacenta.Stream
 import Tacenta.Session
 import Tacenta.User
+import Tacenta.MultiDevice
 
 /-!
 Conformance-vector extraction. `lake exe vectors envelope` and
@@ -201,12 +202,208 @@ def printStreamVectors : IO Unit := do
   IO.println "  ]"
   IO.println "}"
 
+
+/-! ## Contact (device-list) trace vectors
+
+Each trace starts from a person's check of a list at a clock, then feeds
+events through `Tacenta.MultiDevice.step`. Every event records whether it
+was accepted (or the refusal), and the contact afterwards. Keys and
+signatures are abstract here: a signature names its signer key id and the
+message it covers, and a runner signs that message's canonical encoding
+with the key it derives for that id. `talks` lists, after each event, which
+devices the contact talks with at the given probe clocks. -/
+
+namespace ContactVectors
+open Tacenta.MultiDevice
+
+def roleJson : Role → String
+  | .phone => "\"phone\""
+  | .computer => "\"computer\""
+
+def bodyJson (b : ListBody) : String :=
+  "{\"deployment\": " ++ toString b.deployment ++ ", \"account\": " ++ toString b.account
+    ++ ", \"user\": " ++ toString b.user ++ ", \"version\": " ++ toString b.version
+    ++ ", \"issued\": " ++ toString b.issued ++ ", \"account_key\": " ++ toString b.accountKey
+    ++ ", \"recovery\": " ++ toString b.recovery ++ ", \"devices\": ["
+    ++ String.intercalate ", " (b.devices.map fun d =>
+        "{\"ident\": " ++ toString d.ident ++ ", \"role\": " ++ roleJson d.role ++ "}")
+    ++ "]}"
+
+def handoverBodyJson (h : HandoverBody) : String :=
+  "{\"deployment\": " ++ toString h.deployment ++ ", \"account\": " ++ toString h.account
+    ++ ", \"user\": " ++ toString h.user ++ ", \"old_key\": " ++ toString h.oldKey
+    ++ ", \"new_key\": " ++ toString h.newKey ++ ", \"new_list\": " ++ bodyJson h.newList ++ "}"
+
+def recoverBodyJson (r : RecoverBody) : String :=
+  "{\"deployment\": " ++ toString r.deployment ++ ", \"account\": " ++ toString r.account
+    ++ ", \"user\": " ++ toString r.user ++ ", \"old_key\": " ++ toString r.oldKey
+    ++ ", \"new_list\": " ++ bodyJson r.newList ++ "}"
+
+def msgJson : Msg → String
+  | .list b => "{\"label\": \"list\", \"body\": " ++ bodyJson b ++ "}"
+  | .handover h => "{\"label\": \"handover\", \"body\": " ++ handoverBodyJson h ++ "}"
+  | .recover r => "{\"label\": \"recover\", \"body\": " ++ recoverBodyJson r ++ "}"
+  | .rotate b => "{\"label\": \"rotate\", \"body\": " ++ bodyJson b ++ "}"
+
+def sigJson (s : Sig) : String :=
+  "{\"signer\": " ++ toString s.signer ++ ", \"msg\": " ++ msgJson s.msg ++ "}"
+
+def listJson (l : SignedList) : String :=
+  "{\"body\": " ++ bodyJson l.body ++ ", \"sig\": " ++ sigJson l.sig ++ "}"
+
+def refusalName : Refusal → String
+  | .otherAccount => "otherAccount" | .badShape => "badShape"
+  | .versionOutOfRange => "versionOutOfRange" | .staleVersion => "staleVersion"
+  | .badListSignature => "badListSignature" | .badRotate => "badRotate"
+  | .unknownKey => "unknownKey" | .badRecover => "badRecover"
+  | .handoverUnchecked => "handoverUnchecked" | .badHandover => "badHandover"
+  | .recoveryChanged => "recoveryChanged" | .fromComputer => "fromComputer"
+  | .noComputer => "noComputer" | .badAuthorisation => "badAuthorisation"
+  | .computerInRecovery => "computerInRecovery"
+
+def eventJson : Event → String
+  | .list l rot clk => "{\"event\": \"list\", \"clock\": " ++ toString clk ++ ", \"list\": "
+      ++ listJson l ++ ", \"rotate\": " ++ (match rot with | some s => sigJson s | none => "null") ++ "}"
+  | .handover l h clk => "{\"event\": \"handover\", \"clock\": " ++ toString clk ++ ", \"list\": "
+      ++ listJson l ++ ", \"handover\": {\"body\": " ++ handoverBodyJson h.body
+      ++ ", \"acc_sig\": " ++ sigJson h.accSig ++ ", \"rec_sig\": " ++ sigJson h.recSig ++ "}}"
+  | .recover l r clk => "{\"event\": \"recover\", \"clock\": " ++ toString clk ++ ", \"list\": "
+      ++ listJson l ++ ", \"recover\": {\"body\": " ++ recoverBodyJson r.body
+      ++ ", \"sig\": " ++ sigJson r.sig ++ "}}"
+  | .check l clk => "{\"event\": \"check\", \"clock\": " ++ toString clk ++ ", \"list\": " ++ listJson l ++ "}"
+
+def statusName : Status → String
+  | .ok => "ok" | .held => "held"
+
+/-- Devices this contact talks with at each probe clock. -/
+def talksJson (c : Contact) (probes : List Clock) (devs : List Ident) : String :=
+  "[" ++ String.intercalate ", " (probes.map fun t =>
+    "{\"clock\": " ++ toString t ++ ", \"devices\": ["
+      ++ String.intercalate ", " ((devs.filter fun d => talksWith c t d).map toString) ++ "]}") ++ "]"
+
+def contactJson (c : Contact) (probes : List Clock) (devs : List Ident) : String :=
+  "{\"account_key\": " ++ toString c.accountKey ++ ", \"recovery\": " ++ toString c.recovery
+    ++ ", \"held_version\": " ++ toString c.held.body.version
+    ++ ", \"rec_issued\": " ++ toString c.recIssued ++ ", \"received_at\": " ++ toString c.receivedAt
+    ++ ", \"status\": \"" ++ statusName c.status ++ "\", \"pending_version\": "
+    ++ (match c.pending with | some l => toString l.body.version | none => "null")
+    ++ ", \"talks\": " ++ talksJson c probes devs ++ "}"
+
+/-! Fixtures: deployment 1, account 7, user 3. Keys: 10 and 11 are account
+keys, 20 and 21 recovery keys, 99 an attacker's. Devices: 100 the phone,
+101 the next phone, 200 a computer, 666 the attacker's. -/
+
+def dev (i : Ident) (r : Role) : Device := ⟨i, r⟩
+
+def body (v issued ak rk : Nat) (ds : List Device) : ListBody :=
+  { deployment := 1, account := 7, user := 3, version := v, issued := issued,
+    accountKey := ak, recovery := rk, devices := ds }
+
+def signed (b : ListBody) (k : KeyId) : SignedList := ⟨b, ⟨k, .list b⟩⟩
+def own (b : ListBody) : SignedList := signed b b.accountKey
+
+def phoneOnly (v t : Nat) : ListBody := body v t 10 20 [dev 100 .phone]
+def withComputer (v t : Nat) : ListBody := body v t 10 20 [dev 100 .phone, dev 200 .computer]
+
+def handover (newB : ListBody) (accK recK : KeyId) : Handover :=
+  let hb : HandoverBody := { deployment := 1, account := 7, user := 3, oldKey := 10,
+                             newKey := newB.accountKey, newList := newB }
+  ⟨hb, ⟨accK, .handover hb⟩, ⟨recK, .handover hb⟩⟩
+
+def recover (newB : ListBody) (oldKey recK : KeyId) : Recover :=
+  let rb : RecoverBody := { deployment := 1, account := 7, user := 3, oldKey := oldKey,
+                            newList := newB }
+  ⟨rb, ⟨recK, .recover rb⟩⟩
+
+def day : Nat := 24 * 60
+
+structure Trace where
+  name : String
+  start : SignedList
+  startClock : Clock
+  events : List Event
+  probes : List Clock
+
+def devs : List Ident := [100, 101, 200, 666]
+
+def samples : List Trace :=
+  [ ⟨"computer lapses 14 days after the list was received", own (withComputer 1 0), 0,
+      [], [0, lapse - 1, lapse]⟩,
+    ⟨"a list dated far ahead is clamped to the contact's clock", own (phoneOnly 1 0), 0,
+      [.list (own (withComputer 2 (100 * day))) none day], [day, day + lapse - 1, day + lapse]⟩,
+    ⟨"renewal extends the window; a replay of the same or an older list is stale",
+      own (withComputer 1 0), 0,
+      [.list (own (withComputer 2 (7 * day))) none (7 * day),
+       .list (own (withComputer 2 (7 * day))) none (8 * day),
+       .list (own (withComputer 1 0)) none (8 * day)], [13 * day, 20 * day, 21 * day]⟩,
+    ⟨"removal stops the computer at once", own (withComputer 1 0), 0,
+      [.list (own (phoneOnly 2 day)) none day], [day]⟩,
+    ⟨"refusals: other account, bad shape, wrong signer, unknown key", own (phoneOnly 1 0), 0,
+      [.list (own { phoneOnly 2 0 with user := 4 }) none 1,
+       .list (own (body 2 0 10 20 [dev 100 .phone, dev 101 .phone])) none 1,
+       .list (signed (phoneOnly 2 0) 99) none 1,
+       .list (own (body 2 0 99 20 [dev 666 .phone])) none 1,
+       .list (own (body (maxVersion + 1) 0 10 20 [dev 100 .phone])) none 1], [1]⟩,
+    ⟨"a new recovery key needs the held one's rotation signature", own (phoneOnly 1 0), 0,
+      [.list (own (body 2 0 10 21 [dev 100 .phone])) none 1,
+       .list (own (body 2 0 10 21 [dev 100 .phone])) (some ⟨99, .rotate (body 2 0 10 21 [dev 100 .phone])⟩) 2,
+       .list (own (body 2 0 10 21 [dev 100 .phone])) (some ⟨20, .rotate (body 2 0 10 21 [dev 100 .phone])⟩) 3], [3]⟩,
+    ⟨"handover needs both held keys and keeps the recovery key", own (phoneOnly 5 0), 0,
+      [.handover (own (body 1 day 11 20 [dev 101 .phone])) (handover (body 1 day 11 20 [dev 101 .phone]) 10 99) day,
+       .handover (own (body 1 day 11 20 [dev 101 .phone])) (handover (body 1 day 11 20 [dev 101 .phone]) 99 20) day,
+       .handover (own (body 1 day 11 21 [dev 101 .phone])) (handover (body 1 day 11 21 [dev 101 .phone]) 10 20) day,
+       .handover (own (body 1 day 11 20 [dev 101 .phone])) (handover (body 1 day 11 20 [dev 101 .phone]) 10 20) day],
+      [day]⟩,
+    ⟨"recovery holds the contact until a check", own (phoneOnly 3 0), 0,
+      [.recover (own (body 1 day 11 20 [dev 101 .phone])) (recover (body 1 day 11 20 [dev 101 .phone]) 10 99) day,
+       .recover (own (body 2 day 11 20 [dev 101 .phone])) (recover (body 2 day 11 20 [dev 101 .phone]) 10 20) day,
+       .recover (own (body 1 day 11 20 [dev 101 .phone])) (recover (body 1 day 11 20 [dev 101 .phone]) 10 20) day,
+       .list (own (body 4 day 10 20 [dev 100 .phone])) none (day + 1),
+       .check (own (body 1 day 11 20 [dev 101 .phone])) (2 * day)],
+      [day + 1, 2 * day]⟩,
+    ⟨"a recovery naming another old key is ignored", own (phoneOnly 3 0), 0,
+      [.recover (own (body 1 day 11 20 [dev 101 .phone])) (recover (body 1 day 11 20 [dev 101 .phone]) 12 20) day],
+      [day]⟩,
+    ⟨"a rotation during a hold drops the pending list", own (phoneOnly 3 0), 0,
+      [.recover (own (body 1 day 11 20 [dev 101 .phone])) (recover (body 1 day 11 20 [dev 101 .phone]) 10 20) day,
+       .list (own (body 4 day 10 21 [dev 100 .phone])) (some ⟨20, .rotate (body 4 day 10 21 [dev 100 .phone])⟩) (day + 1)],
+      [day + 1]⟩ ]
+
+def traceJson (t : Trace) : String :=
+  let c0 := Contact.ofCheck t.start t.startClock
+  let (lines, final) := t.events.foldl
+    (fun (acc : List String × Contact) e =>
+      let (ls, c) := acc
+      let (res, c') := match step c e with
+        | .ok c' => ("\"accepted\"", c')
+        | .error r => ("\"" ++ refusalName r ++ "\"", c)
+      (ls ++ ["      {\"input\": " ++ eventJson e ++ ", \"result\": " ++ res
+               ++ ", \"after\": " ++ contactJson c' t.probes devs ++ "}"], c'))
+    ([], c0)
+  let evBlock := if lines.isEmpty then "" else "\n" ++ String.intercalate ",\n" lines ++ "\n    "
+  "    {\"name\": \"" ++ t.name ++ "\", \"start\": {\"check\": " ++ listJson t.start
+    ++ ", \"clock\": " ++ toString t.startClock ++ ", \"contact\": "
+    ++ contactJson c0 t.probes devs ++ "}, \"events\": [" ++ evBlock ++ "], \"final\": "
+    ++ contactJson final t.probes devs ++ "}"
+
+def print : IO Unit := do
+  IO.println "{"
+  IO.println "  \"format\": \"contact-v1\","
+  IO.println ("  \"lapse_minutes\": " ++ toString lapse ++ ",")
+  IO.println "  \"traces\": ["
+  IO.println (String.intercalate ",\n" (samples.map traceJson))
+  IO.println "  ]"
+  IO.println "}"
+
+end ContactVectors
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["envelope"] => printEnvelopeVectors; return 0
   | ["session"] => printSessionVectors; return 0
   | ["user"] => printUserVectors; return 0
   | ["stream"] => printStreamVectors; return 0
+  | ["contact"] => ContactVectors.print; return 0
   | _ =>
-    IO.eprintln "usage: vectors (envelope|session|user|stream)"
+    IO.eprintln "usage: vectors (envelope|session|user|stream|contact)"
     return 1

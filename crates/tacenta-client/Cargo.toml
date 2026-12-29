@@ -30,6 +30,8 @@ hmac = "0.12"
 # The sealed state's inbox is encrypted with open-tacenta's own primitives.
 tacenta-boundary = { workspace = true }
 tacenta-kdf = { workspace = true }
+# Checked contacts and their device lists (decision 0162).
+tacenta-devicelist = { path = "../tacenta-devicelist" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["net", "rt", "time"] }
@@ -37,15 +39,24 @@ tokio = { version = "1", features = ["net", "rt", "time"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The reconnect backoff sleeps on the browser's timer (decision 0090).
 gloo-timers = { version = "0.3", features = ["futures"] }
+# The checked contacts' minute clock (decision 0162).
+js-sys = "0.3"
 
 [features]
 # Build this client against the open-tacenta provider as well, so the seam is
 # exercised rather than merely declared. Off by default, like the provider it
 # forwards to.
 open-provider = ["tacenta-core/open-provider"]
+# An account key held in memory, for tests and the harness builds only
+# (decision 0162). Shipped builds must not carry it: the account key lives
+# in the phone's security chip.
+test-signer = ["tacenta-devicelist/test-signer"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "io-util", "io-std", "rt", "rt-multi-thread", "sync", "macros", "time"] }
+tacenta-devicelist = { path = "../tacenta-devicelist", features = ["test-signer"] }
+# The software account key for the multi-device facade tests (decision 0162).
+tacenta-client = { path = ".", features = ["test-signer"] }
+tokio = { version = "1", features = ["net", "io-util", "io-std", "rt", "rt-multi-thread", "sync", "macros", "time", "test-util"] }
 tacenta-server = { workspace = true }
 tacenta-gateway = { workspace = true }
 tacenta-accounts = { workspace = true }

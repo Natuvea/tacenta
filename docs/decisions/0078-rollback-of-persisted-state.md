@@ -352,9 +352,13 @@ counter.** The layers, in order of what each shut:
   (`Client::commit_ratchet_advance`), and a sealed export
   binds its *current* value. On restore, a blob whose counter is below the store's
   high-water mark is caught and its sessions discarded — locally, without the
-  server, so this holds offline too. Because the counter advances with the
-  ratchet rather than only at export, a restore of any state older than the latest
-  send is caught: the per-send window the external review named is closed
+  server, so this holds offline too. Since 26 December 2026 a client with a
+  sink saves the state first and moves the counter after, still before the
+  message goes: a send whose save fails no longer leaves the counter ahead of
+  the saved state, which cost every session at the next start. This holds for
+  every message, also one kept for a held friend and sent later. Because the
+  counter advances with the ratchet rather than only at export, a restore of
+  any state older than the latest send is caught: the per-send window the external review named is closed
   (`resilience.rs::a_send_after_the_latest_seal_is_caught_by_the_per_send_counter`,
   and `a_same_generation_older_seal_is_caught_by_the_counter`).
 

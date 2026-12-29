@@ -58,6 +58,7 @@ async fn server_serves_the_whole_flow_over_tls() {
         close_tenant_lookup: true,
         max_connections: None,
         user_signups_per_tenant_hour: None,
+        open_tenant_signup: false,
     };
     let server = Server::bind(&config).await.unwrap();
     assert!(server.is_tls());

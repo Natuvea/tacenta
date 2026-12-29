@@ -39,17 +39,21 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 mod journal;
+pub mod link;
+pub mod lists;
+pub mod push;
+pub mod push_http;
 use journal::FileJournal;
 
 use rand::{RngCore as _, TryRngCore as _};
-use tacenta_accounts::{AccountStore, Accounts};
+use tacenta_accounts::{AccountStore, Accounts, AuthError, StoreError};
 use tacenta_core::crypto::{verify_challenge, verify_generation_record};
 use tacenta_core::persist::{create_dir_all_private, write_atomically};
 use tacenta_directory::{DEFAULT_MAX_PER_WINDOW, Directory, Registration};
 use tacenta_relay::{DeviceAddr, Relay};
 use tacenta_transport::{
     Authenticator, Possession, ProvisionOutcome, ProvisionRequest, Provisioner, ServeLimits,
-    Server as RelayServer, ServerTls, account_server, dir_server_gated,
+    Server as RelayServer, ServerTls, account_server_with_lists, dir_server_gated,
     serve_accounts_tls_with_limits, serve_accounts_with_limits, serve_directory_tls_with_limits,
     serve_directory_with_limits, serve_provisioning_tls_with_limits,
     serve_provisioning_with_limits, serve_tls_with_limits, serve_with_limits, server,
@@ -69,6 +73,8 @@ const ACCOUNTS_SNAPSHOT: &str = "accounts.snapshot";
 /// written as one file, so they always come back from the same moment.
 /// The two files above are still written beside it, for an older server.
 const STATE_SNAPSHOT: &str = "state.snapshot";
+/// Phones' push tokens (decision 0162, increment 16).
+const PUSH_SNAPSHOT: &str = "push.snapshot";
 const STATE_MAGIC: &[u8; 4] = b"TSS1";
 
 fn encode_state(next_seq: u64, directory: &[u8], relay: &[u8]) -> Vec<u8> {
@@ -104,6 +110,23 @@ fn decode_state(bytes: &[u8]) -> Option<(u64, Directory, Relay)> {
     ))
 }
 
+/// The largest encoded envelope: the relay's payload limit and the wire
+/// header. Items are padded up to the item for it, never past.
+const MAX_ENCODED_ENVELOPE: usize = tacenta_relay::MAX_ENVELOPE_BYTES + 16;
+
+/// A message and its sender, sealed to the records key `key`, as the
+/// relay stores it for a device that has one. Used live and in replay.
+fn seal_stored(
+    key: &[u8; 32],
+    from: &DeviceAddr,
+    envelope: &tacenta_relay::Envelope,
+) -> Option<Vec<u8>> {
+    let bytes = tacenta_wire::encode(envelope)?;
+    let item =
+        tacenta_core::records::encode_item(&from.user, from.device, &bytes, MAX_ENCODED_ENVELOPE)?;
+    tacenta_core::records::seal_to(key, &item)
+}
+
 /// A fresh 32-byte challenge for one connection.
 fn fresh_challenge() -> Vec<u8> {
     let mut c = vec![0u8; 32];
@@ -116,11 +139,26 @@ fn fresh_challenge() -> Vec<u8> {
 /// directory holds only public bytes; the cryptography is here.
 pub struct IdentityAuth {
     directory: Arc<Mutex<Directory>>,
+    windows: Arc<link::LinkWindows>,
+    /// The key for resend tags, made at start and never stored.
+    tag_key: zeroize::Zeroizing<[u8; 32]>,
 }
 
 impl IdentityAuth {
     pub fn new(directory: Arc<Mutex<Directory>>) -> IdentityAuth {
-        IdentityAuth { directory }
+        IdentityAuth::with_windows(directory, Arc::default())
+    }
+
+    /// With the link windows the provisioner opens (decision 0162).
+    pub fn with_windows(
+        directory: Arc<Mutex<Directory>>,
+        windows: Arc<link::LinkWindows>,
+    ) -> IdentityAuth {
+        IdentityAuth {
+            directory,
+            windows,
+            tag_key: tacenta_core::records::random_key(),
+        }
     }
 }
 
@@ -146,6 +184,41 @@ impl Authenticator for IdentityAuth {
     /// the permissive default and refuses sends to strangers.
     fn knows_recipient(&self, device: &DeviceAddr) -> bool {
         self.is_registered(device)
+    }
+
+    fn records_key_ok(&self, key: &[u8; 32]) -> bool {
+        tacenta_core::records::acceptable(key)
+    }
+
+    fn seal(
+        &self,
+        key: &[u8; 32],
+        from: &DeviceAddr,
+        envelope: &tacenta_relay::Envelope,
+    ) -> Option<Vec<u8>> {
+        seal_stored(key, from, envelope)
+    }
+
+    fn dedupe_tag(&self, from: &DeviceAddr, envelope: &tacenta_relay::Envelope) -> [u8; 32] {
+        let bytes = tacenta_wire::encode(envelope).unwrap_or_default();
+        tacenta_core::records::dedupe_tag(&self.tag_key, &from.user, from.device, &bytes)
+    }
+
+    /// A device its account's list does not name sends and receives only
+    /// link messages with its own phone, for ten minutes ([`link`]).
+    fn may_send(&self, from: &DeviceAddr, to: &DeviceAddr, payload: &[u8]) -> bool {
+        let dir = self.directory.lock().expect("directory mutex poisoned");
+        link::may_send(
+            &dir,
+            &self.windows,
+            from,
+            to,
+            payload,
+            std::time::Instant::now(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() / 60),
+        )
     }
 }
 
@@ -185,6 +258,29 @@ impl Possession for PossessionCheck {
     ) -> bool {
         verify_generation_record(identity, &device.user, device.device, generation, record)
     }
+
+    fn accept_list(
+        &self,
+        user: &str,
+        current: Option<&[u8]>,
+        publish: &[u8],
+        publisher: &[u8],
+        bound: &[Vec<u8>],
+    ) -> Result<Vec<u8>, u8> {
+        lists::accept(user, current, publish, publisher, bound)
+    }
+
+    fn list_account(&self, record: &[u8]) -> Option<Vec<u8>> {
+        lists::account(record)
+    }
+
+    fn list_recovery(&self, record: &[u8]) -> Option<Vec<u8>> {
+        lists::recovery(record)
+    }
+
+    fn list_names(&self, record: &[u8], identity: &[u8]) -> bool {
+        lists::names(record, identity)
+    }
 }
 
 /// Device provisioning: validate a session token, verify the device's proof of
@@ -197,6 +293,7 @@ pub struct AccountProvisioner {
     accounts: Arc<AccountStore>,
     directory: Arc<Mutex<Directory>>,
     journal: Option<Arc<FileJournal>>,
+    windows: Arc<link::LinkWindows>,
 }
 
 impl AccountProvisioner {
@@ -208,7 +305,14 @@ impl AccountProvisioner {
             accounts,
             directory,
             journal: None,
+            windows: Arc::default(),
         }
+    }
+
+    /// Opens a device's link window in `windows` each time it is bound.
+    pub fn with_windows(mut self, windows: Arc<link::LinkWindows>) -> AccountProvisioner {
+        self.windows = windows;
+        self
     }
 }
 
@@ -218,16 +322,232 @@ impl Provisioner for AccountProvisioner {
     }
 
     async fn provision(&self, request: &ProvisionRequest, challenge: &[u8]) -> ProvisionOutcome {
-        // Resolve the session to its directory handle.
-        let handle = match self.accounts.validate_session(&request.session_token).await {
-            Ok(Some((tenant, username))) => match self.accounts.handle(&tenant, &username).await {
+        if let Some(p) = &request.set_password {
+            return self.set_password(request, p, challenge).await;
+        }
+        // A new phone with no password (increment 12): the recovery key in
+        // the user's stored list is the authority, and the handle is the
+        // list's own user. An account with no list, or a signature by any
+        // other key, binds nothing.
+        let handle = if let Some(r) = &request.by_recovery {
+            // The user as a sign-in finds it: the tenant the API key
+            // selects, the username trimmed and lowercased.
+            let tenant = match self.accounts.tenant_by_api_key(&r.api_key).await {
+                Ok(Some(tenant)) => tenant,
+                Ok(None) => return ProvisionOutcome::BadSession,
+                Err(_) => return ProvisionOutcome::ServerError,
+            };
+            let username = r.username.trim().to_lowercase();
+            let handle = match self.accounts.handle(&tenant, &username).await {
                 Ok(Some(handle)) => handle,
                 Ok(None) => return ProvisionOutcome::BadSession,
                 Err(_) => return ProvisionOutcome::ServerError,
-            },
+            };
+            let by_card = {
+                let directory = self.directory.lock().expect("directory mutex poisoned");
+                lists::recovery_signed(
+                    directory.list(&handle),
+                    challenge,
+                    &request.identity,
+                    &r.sig,
+                )
+            };
+            if !by_card {
+                return ProvisionOutcome::BadSession;
+            }
+            handle
+        } else if let Some(user) = &request.by_phone {
+            // A phone coming back (a kept state): only the identity the
+            // user's list names as its phone, only as the number it is
+            // already bound as. Possession is checked in `bind`.
+            let is_the_phone = {
+                let directory = self.directory.lock().expect("directory mutex poisoned");
+                let addr = DeviceAddr::new(user.clone(), request.device);
+                directory.identity(&addr) == Some(request.identity.as_slice())
+                    && directory
+                        .list(user)
+                        .is_some_and(|record| lists::names_phone(record, &request.identity))
+            };
+            if !is_the_phone {
+                return ProvisionOutcome::BadSession;
+            }
+            user.clone()
+        } else {
+            match self.session_handle(&request.session_token).await {
+                Ok(handle) => handle,
+                Err(outcome) => return outcome,
+            }
+        };
+        self.bind(&handle, request, challenge).await
+    }
+}
+
+/// The record `handle`'s list becomes with the publication `list` by the
+/// device whose identity is `phone`, under the directory service's own rules
+/// ([`lists::accept`]), or its refusal code.
+fn next_list(
+    directory: &Directory,
+    handle: &str,
+    list: &[u8],
+    phone: &[u8],
+) -> Result<Vec<u8>, u8> {
+    let bound: Vec<Vec<u8>> = directory
+        .devices_of(handle)
+        .iter()
+        .filter_map(|&d| {
+            directory
+                .identity(&DeviceAddr::new(handle.to_owned(), d))
+                .map(<[u8]>::to_vec)
+        })
+        .collect();
+    lists::accept(handle, directory.list(handle), list, phone, &bound)
+}
+
+impl AccountProvisioner {
+    /// Set a user's password from the phone its list names (increment 15).
+    /// The phone proves its identity key over the challenge; the list's
+    /// account key signs the new password, and either the current password
+    /// is right (under the sign-in throttle) or, for a forgotten one, the
+    /// list's recovery key signs it too. Every session the user held ends.
+    /// A user with no list, or any other device, sets nothing.
+    ///
+    /// With a list in the request, which must name the phone alone, the
+    /// computer is signed out by the same request: the account key signed
+    /// that list, the phone's identity key the password, and nothing changes
+    /// unless both can. The password is stored first, so the phone's exact
+    /// list, once stored, tells it that the password is set too, whatever
+    /// answer it got. (With accounts kept in memory between snapshots, a
+    /// crash can lose the password and keep the list; PostgreSQL does not.)
+    /// While a computer is listed, a request without a list is refused.
+    async fn set_password(
+        &self,
+        request: &ProvisionRequest,
+        p: &tacenta_transport::SetPassword,
+        challenge: &[u8],
+    ) -> ProvisionOutcome {
+        let tenant = match self.accounts.tenant_by_api_key(&p.api_key).await {
+            Ok(Some(tenant)) => tenant,
             Ok(None) => return ProvisionOutcome::BadSession,
             Err(_) => return ProvisionOutcome::ServerError,
         };
+        let username = p.username.trim().to_lowercase();
+        let handle = match self.accounts.handle(&tenant, &username).await {
+            Ok(Some(handle)) => handle,
+            Ok(None) => return ProvisionOutcome::BadSession,
+            Err(_) => return ProvisionOutcome::ServerError,
+        };
+        if !verify_challenge(&request.identity, challenge, &request.possession_sig) {
+            return ProvisionOutcome::PossessionFailed;
+        }
+        let by = match &p.list {
+            None => lists::PasswordBy::AccountKey(&p.sig),
+            Some(list) if lists::only_a_phone(list) => lists::PasswordBy::Phone {
+                identity: &request.identity,
+                sig: &p.sig,
+            },
+            Some(_) => return ProvisionOutcome::BadSession,
+        };
+        let signed = {
+            let directory = self.directory.lock().expect("directory mutex poisoned");
+            if let Some(list) = &p.list
+                && next_list(&directory, &handle, list, &request.identity).is_err()
+            {
+                return ProvisionOutcome::BadSession;
+            }
+            // A phone that does not know its computer, or is too old to sign
+            // it out, may not leave it signed in without a word.
+            if p.list.is_none() && directory.list(&handle).is_some_and(lists::has_computer) {
+                return ProvisionOutcome::BadSession;
+            }
+            let addr = DeviceAddr::new(handle.clone(), request.device);
+            directory.identity(&addr) == Some(request.identity.as_slice())
+                && directory.list(&handle).is_some_and(|record| {
+                    lists::names_phone(record, &request.identity)
+                        && lists::password_signed(
+                            record,
+                            challenge,
+                            &p.new_password,
+                            &by,
+                            p.current
+                                .is_none()
+                                .then(|| p.card_sig.as_deref().unwrap_or_default()),
+                        )
+                })
+        };
+        if !signed {
+            return ProvisionOutcome::BadSession;
+        }
+        let set = match &p.current {
+            Some(current) => {
+                self.accounts
+                    .change_password(&tenant, &username, current, &p.new_password)
+                    .await
+            }
+            None => {
+                self.accounts
+                    .reset_password(&tenant, &username, &p.new_password)
+                    .await
+            }
+        };
+        match set {
+            Ok(()) => match &p.list {
+                Some(list) => self.store_list(&handle, list, &request.identity).await,
+                None => ProvisionOutcome::PasswordSet,
+            },
+            Err(StoreError::Auth(AuthError::RateLimited)) => ProvisionOutcome::RateLimited,
+            Err(StoreError::Auth(_)) => ProvisionOutcome::WrongPassword,
+            Err(StoreError::Signup(_)) => ProvisionOutcome::WeakPassword,
+            Err(_) => ProvisionOutcome::ServerError,
+        }
+    }
+
+    /// Stores the list a new password came with, now that the password is
+    /// set, durable before the reply. `ServerError` if it was refused after
+    /// all, another list having come in between: the computer is then still
+    /// on the list, and the phone sees that.
+    async fn store_list(&self, handle: &str, list: &[u8], phone: &[u8]) -> ProvisionOutcome {
+        tacenta_transport::journal::take_noted();
+        {
+            let mut directory = self.directory.lock().expect("directory mutex poisoned");
+            let stored = next_list(&directory, handle, list, phone)
+                .is_ok_and(|record| directory.set_list(handle, record));
+            if !stored {
+                return ProvisionOutcome::ServerError;
+            }
+        }
+        if let (Some(seq), Some(journal)) =
+            (tacenta_transport::journal::take_noted(), &self.journal)
+        {
+            use tacenta_transport::journal::Journal as _;
+            if journal.durable(seq).await.is_err() {
+                return ProvisionOutcome::ServerError;
+            }
+        }
+        ProvisionOutcome::PasswordSet
+    }
+
+    /// The directory handle a session token resolves to.
+    async fn session_handle(&self, token: &str) -> Result<String, ProvisionOutcome> {
+        match self.accounts.validate_session(token).await {
+            Ok(Some((tenant, username))) => match self.accounts.handle(&tenant, &username).await {
+                Ok(Some(handle)) => Ok(handle),
+                Ok(None) => Err(ProvisionOutcome::BadSession),
+                Err(_) => Err(ProvisionOutcome::ServerError),
+            },
+            Ok(None) => Err(ProvisionOutcome::BadSession),
+            Err(_) => Err(ProvisionOutcome::ServerError),
+        }
+    }
+
+    /// Bind `request`'s device under `handle`, once its possession of the
+    /// identity key is proved.
+    async fn bind(
+        &self,
+        handle: &str,
+        request: &ProvisionRequest,
+        challenge: &[u8],
+    ) -> ProvisionOutcome {
+        let handle = handle.to_owned();
         // Verify possession of the identity key — synchronous crypto.
         let proven = verify_challenge(&request.identity, challenge, &request.possession_sig);
         if !proven {
@@ -236,13 +556,31 @@ impl Provisioner for AccountProvisioner {
         // Bind the identity to the handle in the directory (trust on first use).
         // The client chose neither the handle (it comes from the session) nor
         // gets to overwrite a binding it does not own.
-        let addr = DeviceAddr::new(handle.clone(), request.device);
+        // With `assign`, the number is one never bound under the handle,
+        // chosen and bound under one lock (decision 0162, G1); or, for an
+        // identity already bound under it, its own number again, so a
+        // request whose answer was lost and is made again under the same
+        // key binds no second device.
         tacenta_transport::journal::take_noted();
-        let outcome = self
-            .directory
-            .lock()
-            .expect("directory mutex poisoned")
-            .register(&addr, request.identity.clone(), request.bundle.clone());
+        let (device, outcome) = {
+            let mut directory = self.directory.lock().expect("directory mutex poisoned");
+            let device = if request.assign {
+                let already = directory.devices_of(&handle).iter().copied().find(|&d| {
+                    directory.identity(&DeviceAddr::new(handle.clone(), d))
+                        == Some(request.identity.as_slice())
+                });
+                match already.or_else(|| directory.next_device(&handle)) {
+                    Some(device) => device,
+                    None => return ProvisionOutcome::Rejected,
+                }
+            } else {
+                request.device
+            };
+            let addr = DeviceAddr::new(handle.clone(), device);
+            let outcome =
+                directory.register(&addr, request.identity.clone(), request.bundle.clone());
+            (device, outcome)
+        };
         // Durable before the reply, as on the directory service.
         if let (Some(seq), Some(journal)) =
             (tacenta_transport::journal::take_noted(), &self.journal)
@@ -252,7 +590,14 @@ impl Provisioner for AccountProvisioner {
                 return ProvisionOutcome::ServerError;
             }
         }
+        if matches!(outcome, Registration::Registered | Registration::Refreshed) {
+            self.windows
+                .opened(&DeviceAddr::new(handle.clone(), device));
+        }
         match outcome {
+            Registration::Registered | Registration::Refreshed if request.assign => {
+                ProvisionOutcome::Assigned { handle, device }
+            }
             Registration::Registered | Registration::Refreshed => {
                 ProvisionOutcome::Provisioned { handle }
             }
@@ -324,6 +669,11 @@ pub struct Config {
     /// refuses every user signup. An app's API key ships in the app, so this,
     /// not the key, is what bounds how many accounts a script can make.
     pub user_signups_per_tenant_hour: Option<u32>,
+    /// Let the account service create tenants (decision 0175). Off by default:
+    /// it cannot limit a caller by address, so tenants are created through the
+    /// gateway, which can. `TACENTA_TENANT_SIGNUP=open` turns it on, for local
+    /// development and tests only.
+    pub open_tenant_signup: bool,
 }
 
 impl Default for Config {
@@ -346,6 +696,7 @@ impl Default for Config {
             close_tenant_lookup: true,
             max_connections: None,
             user_signups_per_tenant_hour: None,
+            open_tenant_signup: false,
         }
     }
 }
@@ -397,6 +748,10 @@ async fn connect_accounts(_url: &str) -> std::io::Result<Arc<AccountStore>> {
 pub struct Server {
     directory: Arc<Mutex<Directory>>,
     relay: Arc<RelayServer<IdentityAuth>>,
+    /// Shared by the relay's authenticator and the provisioner (decision 0162).
+    windows: Arc<link::LinkWindows>,
+    /// Phones' push tokens and the push services (increment 16).
+    push: Arc<push::PushWaker>,
     accounts: Arc<AccountStore>,
     dir_listener: TcpListener,
     relay_listener: TcpListener,
@@ -411,6 +766,7 @@ pub struct Server {
     registration_max_per_hour: usize,
     registration_policy: RegistrationPolicy,
     close_tenant_lookup: bool,
+    open_tenant_signup: bool,
     limits: ServeLimits,
 }
 
@@ -446,7 +802,12 @@ impl Server {
                         ),
                         Err(e) => return Err(e),
                     };
-                // Replay what happened after the snapshot, in order.
+                // Replay what happened after the snapshot, in order, with no
+                // ceiling: each change was taken live under the ceiling then
+                // configured, and replay must hold what was taken, even if
+                // the ceiling was lowered since (a reseal refused here would
+                // stop the start). The configured ceiling is applied below.
+                relay = relay.with_max_total_bytes(u64::MAX);
                 let (records, dropped) = journal::replay(dir, next_seq)?;
                 if dropped > 0 {
                     eprintln!(
@@ -464,7 +825,21 @@ impl Server {
                                         format!("journal record {seq} is not a relay request"),
                                     )
                                 })?;
+                            // A records key seals the backlog first, as it
+                            // did live, so the queue holds what it held.
+                            if let tacenta_relay::Request::SetRecordsKey { key } = &request
+                                && !relay
+                                    .reseal(&device, |m| seal_stored(key, &m.from, &m.envelope))
+                            {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("journal record {seq}: the backlog does not seal"),
+                                ));
+                            }
                             relay.handle(&device, request);
+                        }
+                        journal::Record::Sealed { to, item } => {
+                            relay.enqueue_sealed(&to, item, None);
                         }
                         journal::Record::Directory(change) => directory.apply(change),
                     }
@@ -493,10 +868,11 @@ impl Server {
         // The whole-node memory ceiling is deployment configuration, not
         // persisted state, so it is applied here to whichever relay we built —
         // freshly or restored — rather than carried in the snapshot.
-        let relay = match config.relay_max_total_bytes {
-            Some(limit) => relay.with_max_total_bytes(limit),
-            None => relay,
-        };
+        let relay = relay.with_max_total_bytes(
+            config
+                .relay_max_total_bytes
+                .unwrap_or(tacenta_relay::MAX_TOTAL_BYTES),
+        );
 
         let tls = match &config.tls {
             Some(files) => {
@@ -508,10 +884,33 @@ impl Server {
         };
 
         let directory = Arc::new(Mutex::new(directory));
-        let relay = server(relay, IdentityAuth::new(directory.clone()));
+        let windows = Arc::new(link::LinkWindows::default());
+        let relay = server(
+            relay,
+            IdentityAuth::with_windows(directory.clone(), windows.clone()),
+        );
         if let Some(journal) = &journal {
             relay.set_journal(journal.clone());
         }
+        // Push tokens: refused until a push service is set
+        // ([`Server::push`]), and kept with the other snapshots. Lost since
+        // the last snapshot on a crash; a phone sets its token again each
+        // time it connects.
+        let push = Arc::new(push::PushWaker::new(directory.clone()));
+        if let Some(dir) = &config.data_dir {
+            match std::fs::read(dir.join(PUSH_SNAPSHOT)) {
+                Ok(bytes) if !push.restore(&bytes) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt snapshot at {}", dir.join(PUSH_SNAPSHOT).display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        relay.set_waker(push.clone());
         // Accounts snapshot alongside the directory and relay (decision record
         // 0022): loaded on bind, saved on shutdown and on the periodic tick, so
         // tenants, users, API keys, and sessions survive a restart. The durable
@@ -540,6 +939,8 @@ impl Server {
         Ok(Server {
             directory,
             relay,
+            windows,
+            push,
             accounts,
             dir_listener,
             relay_listener,
@@ -554,6 +955,7 @@ impl Server {
                 .unwrap_or(DEFAULT_MAX_PER_WINDOW),
             registration_policy: config.registration_policy.unwrap_or_default(),
             close_tenant_lookup: config.close_tenant_lookup,
+            open_tenant_signup: config.open_tenant_signup,
             limits: ServeLimits {
                 max_connections: config
                     .max_connections
@@ -569,6 +971,13 @@ impl Server {
     #[doc(hidden)]
     pub fn directory_for_test(&self) -> Arc<Mutex<Directory>> {
         self.directory.clone()
+    }
+
+    /// Phones' push tokens: set Apple's and Google's push services here
+    /// ([`push::PushWaker::set_sink`]) before serving. With none, a phone's
+    /// token is refused and nothing is woken.
+    pub fn push(&self) -> &Arc<push::PushWaker> {
+        &self.push
     }
 
     /// Change the directory directly and wait until the changes are durable,
@@ -667,7 +1076,22 @@ impl Server {
             )),
             None => Box::pin(serve_with_limits(self.relay_listener, relay_hub, limits)),
         };
-        let accounts_hub = account_server(self.accounts.clone());
+        // A user with a device list changes the password only from its
+        // phone (increment 15).
+        let lists = self.directory.clone();
+        let accounts_hub = account_server_with_lists(
+            self.accounts.clone(),
+            Arc::new(move |handle: &str| {
+                lists
+                    .lock()
+                    .expect("directory mutex poisoned")
+                    .list(handle)
+                    .is_some()
+            }),
+        );
+        if self.open_tenant_signup {
+            accounts_hub.open_tenant_signup();
+        }
         let mut accounts_service: ServiceFuture = match self.tls.clone() {
             Some(tls) => Box::pin(serve_accounts_tls_with_limits(
                 self.accounts_listener,
@@ -684,6 +1108,7 @@ impl Server {
         let provisioner = Arc::new(AccountProvisioner {
             journal: self.journal.clone(),
             ..AccountProvisioner::new(self.accounts.clone(), self.directory.clone())
+                .with_windows(self.windows.clone())
         });
         let mut provisioning_service: ServiceFuture = match self.tls.clone() {
             Some(tls) => Box::pin(serve_provisioning_tls_with_limits(
@@ -735,13 +1160,29 @@ impl Server {
                         _ = &mut sig => break Ok(()),
                         _ = &mut journal_failed => break stopped(),
                         _ = ticker.tick() => {
-                            // Housekeeping first: drop expired sessions so the
-                            // store does not grow without bound. Best-effort —
-                            // a sweep failure is not fatal to serving.
-                            let _ = self.accounts.sweep_expired_sessions().await;
+                            // Housekeeping first: drop expired sessions and
+                            // sign-up times past the hour. Not fatal to
+                            // serving, but logged: times kept past the hour
+                            // break decision 0172.
+                            if let Err(e) = self.accounts.sweep_expired_sessions().await {
+                                eprintln!("tacenta-server: the accounts sweep failed: {e}");
+                            }
                             // A write error ends serving so the operator
-                            // notices, rather than silently drifting.
-                            persist_state(&self.data_dir, &self.journal, &self.directory, &self.relay, &self.accounts)?;
+                            // notices, rather than silently drifting. Out of
+                            // files is no write error: the next tick saves.
+                            // Until then the older snapshot and the journal
+                            // hold the directory and the relay whole, as
+                            // after a crash here. Accounts and push tokens
+                            // are not journaled: a kill before the next good
+                            // save loses their changes since the last one.
+                            // Accounts in Postgres are not affected, and
+                            // clients send their push tokens again.
+                            match persist_state(&self.data_dir, &self.journal, &self.directory, &self.relay, &self.accounts, &self.push) {
+                                Err(e) if self.journal.is_some() && out_of_files(&e) => {
+                                    eprintln!("tacenta-server: the snapshot waits: {e}");
+                                }
+                                saved => saved?,
+                            }
                         }
                     }
                 }
@@ -766,6 +1207,7 @@ impl Server {
             &self.directory,
             &self.relay,
             &self.accounts,
+            &self.push,
         );
         outcome.and(persisted)
     }
@@ -780,8 +1222,15 @@ impl Server {
             &self.directory,
             &self.relay,
             &self.accounts,
+            &self.push,
         )
     }
+}
+
+/// Whether the process, or the machine, may open no more files (`EMFILE`,
+/// `ENFILE`). It passes as connections end.
+fn out_of_files(e: &std::io::Error) -> bool {
+    cfg!(unix) && matches!(e.raw_os_error(), Some(23 | 24))
 }
 
 /// Snapshot the directory and relay to the data directory. Shared by the
@@ -807,10 +1256,12 @@ fn persist_state(
     directory: &Arc<Mutex<Directory>>,
     relay: &Arc<RelayServer<IdentityAuth>>,
     accounts: &Arc<AccountStore>,
+    push: &push::PushWaker,
 ) -> std::io::Result<()> {
     let Some(dir) = data_dir else {
         return Ok(());
     };
+    write_atomically(&dir.join(PUSH_SNAPSHOT), &push.snapshot())?;
     if let Some(journal) = journal {
         // Directory, then relay, then the journal: the order every change
         // takes them in. Under all three, nothing is recorded, so the
@@ -917,6 +1368,7 @@ mod tests {
             close_tenant_lookup: false,
             max_connections: None,
             user_signups_per_tenant_hour: None,
+            open_tenant_signup: false,
         }
     }
 

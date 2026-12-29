@@ -6,14 +6,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const pkg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("the declarations typecheck in a Node-only project", () => {
+/** The README's first example: what a new developer copies must work. */
+const readme = readFileSync(path.join(pkg, "README.md"), "utf8").match(/```ts\n([\s\S]*?)```/)[1];
+
+test("the declarations, and the README's first example, typecheck in a Node-only project", () => {
   const app = mkdtempSync(path.join(tmpdir(), "tacenta-types-"));
   try {
     writeFileSync(path.join(app, "package.json"), '{"type":"module","private":true}\n');
@@ -22,26 +25,33 @@ test("the declarations typecheck in a Node-only project", () => {
     symlinkSync(path.join(pkg, "node_modules", "@types"), path.join(app, "node_modules", "@types"), "dir");
     writeFileSync(
       path.join(app, "app.mts"),
-      `import { Tenant, type Client, type Content, type Incoming } from "@tacenta/sdk";
+      `import { Tenant, type Client, type ComputerSignIn, type Content, type Incoming } from "@tacenta/sdk";
 export async function run(t: Tenant, content: Content): Promise<void> {
-  const a: Client = await t.signIn("alice", "placeholder");
-  const b = await a.find("bob");
-  if (b) await a.send(b, content);
+  const signIn: ComputerSignIn = await t.signInComputer("alice", "placeholder");
+  const a: Client | null = "client" in signIn ? signIn.client : await signIn.link.finish();
+  if (!a) return;
+  const [b] = await a.contacts().list();
+  if (b) await a.send(b.user, content);
+  const profile = await a.devices().profile();
+  if (profile.computerState === "signedOut") return;
+  for (const alert of await a.alerts()) await a.acknowledgeAlert(alert.id);
   for await (const item of a.messages()) {
     const event: Incoming = item;
-    if (event.kind === "message") console.log(event.message.id);
+    if (event.kind === "message") await a.send(event.message.from, content);
+    if (event.kind === "sent") console.log(event.to, event.content.kind, event.id);
   }
   await a.shutdown();
 }
 `,
     );
+    writeFileSync(path.join(app, "readme.mts"), readme);
     const tsc = path.join(pkg, "node_modules", "typescript", "bin", "tsc");
     let out = "";
     try {
       execFileSync(
         process.execPath,
         [tsc, "--noEmit", "--strict", "--target", "es2022", "--module", "nodenext",
-          "--lib", "es2022", "--types", "node", "app.mts"],
+          "--lib", "es2022", "--types", "node", "app.mts", "readme.mts"],
         { cwd: app, encoding: "utf8", stdio: "pipe" },
       );
     } catch (e) {

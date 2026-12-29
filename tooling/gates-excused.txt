@@ -8,3 +8,5 @@ tooling/check-docs-match.sh  resolves citations across this tree and a tacenta-c
 tooling/check-surface-bindings.sh  reads the Swift and Kotlin the UniFFI generator writes, which only the release pipeline builds
 tooling/check-binary-clean.sh  inspects the release binaries, which only the release pipeline builds
 tooling/check-lock-only-exceptions.py  tooling/check-advisories.sh runs it, and a workflow step runs that
+apps/ios/test.sh  needs the Swift package, which only the release pipeline builds
+:app:testDebugUnitTest  needs the Android library, which only the release pipeline builds

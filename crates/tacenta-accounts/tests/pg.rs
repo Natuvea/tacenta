@@ -436,10 +436,12 @@ async fn the_user_signup_cap_holds_under_concurrent_signups_on_postgres() {
         .await
         .expect("another tenant has its own cap");
 
-    // Move acme's users back past the hour: they no longer count.
+    // Move acme's sign-ups back past the hour: they no longer count. (The
+    // cap counts `user_signups`, which keeps the exact time for an hour;
+    // users are kept to the hour, decision 0172.)
     let url = std::env::var("TACENTA_TEST_DATABASE_URL").unwrap();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
-    sqlx::query("update users set created_at = now() - interval '61 minutes' where tenant_id = $1")
+    sqlx::query("update user_signups set at = now() - interval '61 minutes' where tenant_id = $1")
         .bind(acme.id.as_str())
         .execute(&pool)
         .await
@@ -532,6 +534,95 @@ async fn a_password_change_works_on_postgres() {
     ));
 }
 
+/// The two halves of the phone setting a password (decision 0162, increment
+/// 15). The check says yes only to the right password, starts no session, and
+/// is throttled with sign-in. The reset, for a caller that has checked the
+/// phone's keys, changes one user's password and ends that user's sessions; a
+/// weak password or an unknown name changes nothing.
+#[tokio::test]
+async fn the_phone_sets_the_password_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let mut tenants = Vec::new();
+    for name in ["acme", "other"] {
+        let (tenant, _) = store
+            .sign_up_tenant(name, &format!("admin@{name}.example"), "correct horse")
+            .await
+            .unwrap();
+        for user in ["alice", "bob"] {
+            store
+                .sign_up_user(&tenant.id, user, "correct horse")
+                .await
+                .unwrap();
+        }
+        tenants.push(tenant.id);
+    }
+    let (t, other) = (&tenants[0], &tenants[1]);
+    let session = async |tenant, user, password| {
+        store
+            .sign_in(tenant, user, password)
+            .await
+            .map(|(_, token)| token)
+    };
+    let live = async |token: &tacenta_accounts::SessionToken| {
+        let found = store.validate_session(token.as_str()).await.unwrap();
+        found.is_some()
+    };
+    let refused =
+        |r: Result<(), PgError>| matches!(r, Err(PgError::Auth(AuthError::InvalidCredentials)));
+
+    store
+        .check_password(t, "alice", "correct horse")
+        .await
+        .unwrap();
+    assert!(refused(
+        store.check_password(t, "alice", "wrong horse").await
+    ));
+    assert!(refused(
+        store.check_password(t, "nobody", "correct horse").await
+    ));
+
+    let alices = session(t, "alice", "correct horse").await.unwrap();
+    let bobs = session(t, "bob", "correct horse").await.unwrap();
+    let elsewhere = session(other, "alice", "correct horse").await.unwrap();
+    assert!(matches!(
+        store.reset_password(t, "alice", "short").await,
+        Err(PgError::Signup(SignupError::WeakPassword))
+    ));
+    assert!(refused(
+        store
+            .reset_password(t, "nobody", "a new and longer one")
+            .await
+    ));
+    assert!(live(&alices).await, "a refusal ends nothing");
+
+    store
+        .reset_password(t, "Alice", "a new and longer one")
+        .await
+        .expect("the reset");
+    assert!(!live(&alices).await, "her sessions end");
+    assert!(
+        live(&bobs).await && live(&elsewhere).await,
+        "no one else's do"
+    );
+    assert!(session(t, "alice", "correct horse").await.is_err());
+    assert!(session(t, "alice", "a new and longer one").await.is_ok());
+    assert!(session(t, "bob", "correct horse").await.is_ok());
+    assert!(session(other, "alice", "correct horse").await.is_ok());
+
+    // Guesses at the check count against sign-in.
+    for _ in 0..5 {
+        let _ = store.check_password(t, "bob", "guess guess").await;
+    }
+    assert!(matches!(
+        session(t, "bob", "correct horse").await,
+        Err(PgError::Auth(AuthError::RateLimited))
+    ));
+}
+
 /// A password change that lands while a sign-in or another change with the
 /// old password is in flight wins (decision 0169): the sign-in checked the
 /// old password before the change committed, and is still refused rather
@@ -607,4 +698,138 @@ async fn a_password_change_wins_over_a_sign_in_already_in_flight_on_postgres() {
         .await
         .unwrap();
     assert_eq!(sessions, 0);
+}
+
+/// Decision 0172: the account records keep no time finer than the hour. A
+/// user's creation and a session's expiry are on the hour, a session keeps no
+/// creation time, and the sign-up cap counts a true sliding hour, as the
+/// in-memory store does, from rows that hold no name and go after the hour.
+#[tokio::test]
+async fn account_records_keep_times_to_the_hour_on_postgres() {
+    let _serial = db_serial();
+    let Some(store) = store().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    let url = std::env::var("TACENTA_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let (acme, _) = store
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    let (globex, _) = store
+        .sign_up_tenant("globex", "admin@globex.example", "correct horse")
+        .await
+        .unwrap();
+    store
+        .sign_up_user(&acme.id, "alice", "correct horse")
+        .await
+        .unwrap();
+    store
+        .sign_in(&acme.id, "alice", "correct horse")
+        .await
+        .unwrap();
+
+    let user_secs: f64 =
+        sqlx::query_scalar("select extract(epoch from created_at)::float8 from users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(user_secs % 3600.0, 0.0, "a user is kept to the hour");
+    let (expiry_secs, lead): (f64, f64) = sqlx::query_as(
+        "select extract(epoch from expires_at)::float8, \
+                extract(epoch from expires_at - now())::float8 from sessions",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(expiry_secs % 3600.0, 0.0, "a session expires on the hour");
+    // At least a day from sign-in, less than an hour more (a minute's slack
+    // for the time between the sign-in and this read).
+    assert!(
+        (86_400.0 - 60.0..=86_400.0 + 3600.0).contains(&lead),
+        "a session lasts a day and less than an hour more: {lead}"
+    );
+    for (table, column) in [("sessions", "created_at"), ("user_signups", "username")] {
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from information_schema.columns \
+             where table_name = $1 and column_name = $2",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "{table} keeps no {column}");
+    }
+
+    // A sign-up's time for the cap is exact, not rounded.
+    let behind: f64 =
+        sqlx::query_scalar("select abs(extract(epoch from now() - at))::float8 from user_signups")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(behind < 60.0, "the cap counts the exact time: {behind}s");
+    let on_the_hour: bool =
+        sqlx::query_scalar("select at = date_trunc('hour', at) from user_signups")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!on_the_hour, "the cap's time is not rounded to the hour");
+
+    // The cap: a sign-up 59 minutes ago counts, one 61 minutes ago does not,
+    // as in the in-memory store (tests/user_signup_cap.rs).
+    store.set_user_signups_per_hour(1);
+    let age = |minutes: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("update user_signups set at = now() - make_interval(mins => $1)")
+                .bind(minutes)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    age(59).await;
+    assert!(matches!(
+        store.sign_up_user(&acme.id, "bob", "correct horse").await,
+        Err(PgError::Signup(SignupError::RateLimited))
+    ));
+    age(61).await;
+    store
+        .sign_up_user(&acme.id, "bob", "correct horse")
+        .await
+        .unwrap();
+    // Bob's sign-up prunes the rows it aged out, in the background; let that
+    // prune finish, so Carol's sign-up starts one of its own.
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from user_signups")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    for _ in 0..100 {
+        if count().await == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Rows past the hour go at the next sign-up, whatever the tenant.
+    age(61).await;
+    store
+        .sign_up_user(&globex.id, "carol", "correct horse")
+        .await
+        .unwrap();
+    // The prune runs in the background, so wait for it, up to ten seconds.
+    let mut left = -1i64;
+    for _ in 0..100 {
+        left = count().await;
+        if left == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(left, 1, "only the sign-up of the last hour is kept");
 }

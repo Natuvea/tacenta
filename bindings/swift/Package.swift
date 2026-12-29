@@ -58,5 +58,12 @@ let package = Package(
             dependencies: ["Tacenta"],
             path: "harness"
         ),
+        // The hand-written parts' rules, without a chip or a server (the
+        // account key's refusals, decision 0162).
+        .testTarget(
+            name: "TacentaTests",
+            dependencies: ["Tacenta"],
+            path: "Tests/TacentaTests"
+        ),
     ]
 )

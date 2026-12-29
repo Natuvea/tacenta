@@ -30,9 +30,11 @@ sqlx = { version = "0.8", default-features = false, features = [
     "migrate",
     "macros",
 ], optional = true }
+# The Postgres store prunes sign-up times in the background (decision 0172).
+tokio = { version = "1", features = ["rt"], optional = true }
 
 [features]
-postgres = ["dep:sqlx"]
+postgres = ["dep:sqlx", "dep:tokio"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
