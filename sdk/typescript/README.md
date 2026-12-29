@@ -35,11 +35,10 @@ Before you start:
      computer only after that.
    - Check one friend, say `bob`, by scanning his code. He needs an app built
      with your key too.
-3. **This package.** Build it from the source ("Building" below), then add it
-   in a new folder beside the checkout:
+3. **This package**, in a new folder:
 
    ```bash
-   npm init -y && npm install ../tacenta/sdk/typescript
+   npm init -y && npm install @tacenta/sdk
    ```
 
 This is a whole chat with bob. Save it as `chat.mts`:
@@ -403,7 +402,8 @@ try {
 
 ## Building
 
-You need Node, [Rust](https://rustup.rs),
+Only if you want to build the package yourself. You need Node,
+[Rust](https://rustup.rs),
 [wasm-pack](https://github.com/rustwasm/wasm-pack) and
 [protoc](https://protobuf.dev/installation/). In this folder,
 `sdk/typescript`:

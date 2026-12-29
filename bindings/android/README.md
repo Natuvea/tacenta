@@ -49,29 +49,30 @@ the project's private CI compiles it against the `.aar`'s Kotlin on every push.
 
 ## Use it
 
-The package is not on Maven Central yet. Build it, then put it in a folder an
-app can read, `lib/build/maven` here:
+The package is on Maven Central. With `google()` and `mavenCentral()` in
+`settings.gradle.kts`, name it in `app/build.gradle.kts`:
+
+```kotlin
+implementation("com.tacenta:tacenta-android:2.0.0")
+```
+
+To use one you built, put it in a folder an app can read, `lib/build/maven`
+here:
 
 ```bash
 ./build-aar.sh
 ./gradlew :lib:publishReleasePublicationToFolderRepository
 ```
 
-In your app, name the folder in `settings.gradle.kts`, beside `google()` and
-`mavenCentral()`, and the package in `app/build.gradle.kts`:
+In your app, name the folder in `settings.gradle.kts`, before
+`mavenCentral()`:
 
 ```kotlin
 maven { url = uri("/path/to/tacenta/bindings/android/lib/build/maven") }
 ```
 
-```kotlin
-implementation("com.tacenta:tacenta-android:<version>")
-```
-
-`<version>` is the one in `lib/build.gradle.kts`.
-
-It brings the other libraries it needs, and the rules for an app that shrinks
-its code (R8), so you add none.
+The package brings the other libraries it needs, and the rules for an app that
+shrinks its code (R8), so you add none.
 
 Your app makes an account in your own organisation with `signUp`, as below. To
 try things out with a friend's phone, or to have a phone for a computer to
