@@ -23,11 +23,12 @@ policy.
 
 ## What is in scope
 
-This repository is **pre-release**. The crates are not published to a registry
-(`publish = false`), there is no supported-version policy yet, and nothing here
-has been independently audited: the engineering reviews this tree cites were
-commissioned by the project and are not an independent audit. Read that as the
-current state, not as a disclaimer against reports.
+Tacenta is in **early access**. The npm and Android packages are published, and
+the Rust crates are not (`publish = false`). There is no supported-version
+policy yet, and nothing here has been independently audited: the engineering
+reviews this tree cites were commissioned by the project and are not an
+independent audit. Read that as the current state, not as a disclaimer against
+reports.
 
 In scope:
 

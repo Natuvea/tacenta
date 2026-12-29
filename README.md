@@ -40,9 +40,11 @@ organisation. To get one, build the example app with your own API key and make
 the account there: [apps/README.md](apps/README.md) has the steps.
 
 Every head is tested against one surface manifest, so the heads stay at parity;
-[sdk/SURFACE.md](sdk/SURFACE.md) is the rendered grid. It is not yet packaged
-for a registry; today you build from source: each head's linked README above has
-its build steps, or run the Rust end-to-end demo (**Running the demo** below).
+[sdk/SURFACE.md](sdk/SURFACE.md) is the rendered grid. TypeScript is on
+npm (`@tacenta/sdk`) and Kotlin is on Maven Central
+(`com.tacenta:tacenta-android`). Swift and Rust build from this source: their
+linked READMEs above have the steps, or run the Rust end-to-end demo
+(**Running the demo** below).
 
 ## Assurance
 
