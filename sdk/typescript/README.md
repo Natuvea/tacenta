@@ -18,8 +18,8 @@ what arrives and answers a hello:
 ```ts
 import { Tenant, fileStateSink, touchIdStore } from "@tacenta/sdk";
 
-const tenant = await Tenant.connect(apiKey);
-const signIn = await tenant.signInComputer("alice", password, {
+const tenant = await Tenant.connect(process.env.TACENTA_API_KEY!);
+const signIn = await tenant.signInComputer("alice", process.env.TACENTA_PASSWORD!, {
   sink: fileStateSink("alice.state"),
   // On Linux and Windows: tpmStore("alice-chip", "com.example.alice", pin)
   store: touchIdStore("alice-chip", "com.example.alice"),

@@ -82,6 +82,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>NSFaceIDUsageDescription</key><string>Your face unlocks your account key, which never leaves this phone.</string>
 </dict></plist>
 PLIST
+cp TacentaChat/PrivacyInfo.xcprivacy "$root"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES,tooling/notices/MPL-SOURCE-OFFER.txt} "$app/"
 if [ -n "${SIM:-}" ]; then
   codesign --force --sign - --timestamp=none "$app"
   [ "$SIM" = none ] && { echo "==> Built: $app"; exit 0; }

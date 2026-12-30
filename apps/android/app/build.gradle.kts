@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.natuvea.tacenta.chat"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         // Change this to a name of your own before you give the app to others.
@@ -13,9 +13,12 @@ android {
         // Android 11: the account key needs strong biometrics bound to the
         // key (decision 0162).
         minSdk = 30
-        targetSdk = 35
-        versionCode = 1
+        targetSdk = 36
+        // Each upload to Google needs a higher one: apps/store-build.sh gives it.
+        versionCode = (project.findProperty("tacenta.build") as String?)?.toInt() ?: 1
         versionName = "0.1"
+        // The kinds of phone the SDK is built for; JNA brings older ones.
+        ndk.abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
         // The organisation's API key and server, given at build time:
         // -Ptacenta.apiKey=... -Ptacenta.server=localhost:4780
         // Without a key the app asks for the organisation's code.
@@ -34,6 +37,18 @@ android {
         )) {
             buildConfigField("String", name, "\"${project.findProperty(prop) ?: ""}\"")
         }
+    }
+
+    // The upload key stays outside git. Without it a release build is unsigned.
+    val keyFile = System.getenv("TACENTA_KEYSTORE")
+    if (keyFile != null) {
+        signingConfigs.create("upload") {
+            storeFile = file(keyFile)
+            storePassword = System.getenv("TACENTA_KEYSTORE_PASSWORD")
+            keyAlias = "upload"
+            keyPassword = System.getenv("TACENTA_KEYSTORE_PASSWORD")
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("upload")
     }
 
     compileOptions {
@@ -57,9 +72,23 @@ android {
     }
 }
 
+// The licences ask to be shown to whoever has the app (Licences.kt).
+abstract class LicenceTexts : DefaultTask() {
+    @get:InputFiles abstract val texts: ConfigurableFileCollection
+    @get:OutputDirectory abstract val out: DirectoryProperty
+
+    @TaskAction fun copy() = texts.forEach { it.copyTo(out.file("licences/${it.name}").get().asFile, overwrite = true) }
+}
+val licenceTexts = tasks.register<LicenceTexts>("licenceTexts") {
+    val top = projectDir.resolve("../../..")
+    texts.from(listOf("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "tooling/notices/MPL-SOURCE-OFFER.txt",
+                      "apps/android/NOTICES").map(top::resolve))
+}
+androidComponents.onVariants { it.sources.assets?.addGeneratedSourceDirectory(licenceTexts, LicenceTexts::out) }
+
 dependencies {
     implementation(project(":lib"))
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // QR codes drawn on the phone; no network, no Play services.
     implementation("com.google.zxing:core:3.5.3")

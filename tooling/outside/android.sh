@@ -112,6 +112,22 @@ for abi in arm64-v8a armeabi-v7a x86_64 x86; do
   done
 done
 
+# Phones with 16 KB memory pages. JNA before 5.17 crashes there as it loads,
+# and Google Play refuses a 64-bit library laid out for smaller pages.
+jna=$(sed -n '/<artifactId>jna</,/<version>/s/.*<version>\(.*\)<.*/\1/p' "$repo/com/tacenta/tacenta-android/$version/tacenta-android-$version.pom")
+[ "$(printf '%s\n' 5.17.0 "${jna:-0}" | sort -V | head -1)" = 5.17.0 ] \
+  || { echo "outside android: the package brings JNA ${jna:-of no version}, and 16 KB pages need 5.17 or later" >&2; exit 1; }
+python3 - "$work"/apk/lib/{arm64-v8a,x86_64}/*.so <<'P' || exit 1
+import struct, sys
+for path in sys.argv[1:]:
+    elf = open(path, "rb").read()
+    start, size, count = struct.unpack_from("<Q", elf, 32)[0], *struct.unpack_from("<HH", elf, 54)
+    heads = [struct.unpack_from("<IIQQQQQQ", elf, start + i * size) for i in range(count)]
+    loads = [h[7] for h in heads if h[0] == 1]
+    if not loads or min(loads) < 16384:
+        sys.exit(f"outside android: {'/'.join(path.split('/')[-2:])} is not laid out for 16 KB pages")
+P
+
 # The names of the native calls, in the package and in the shrunk app.
 calls() { { grep -oE "'(ffi|uniffi)_tacenta_ffi_[a-z0-9_]+'" || true; } | sort -u; }
 "$dexdump" "$work"/apk/*.dex > "$work/dex"

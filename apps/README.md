@@ -47,7 +47,7 @@ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 A debug build is for your own phone only. To give the app to others, first
 change `applicationId` in `apps/android/app/build.gradle.kts` to your own. In
 `apps/android/app/src/main/AndroidManifest.xml`, change the name
-(`android:label`) and add your own icon (`android:icon`). Then build
+(`android:label`). The icon is Tacenta's: put your own in its place. Then build
 `:app:assembleRelease` in place of `:app:assembleDebug`, and
 [sign it](https://developer.android.com/studio/publish/app-signing) with your
 own key.
@@ -109,6 +109,18 @@ apps/ios/test.sh
 
 `xcodegen` writes the key into the project, so run it again to change it.
 `build-device.sh` builds without Xcode's build service; its first lines say how.
+
+## For the stores
+
+`apps/store-build.sh` builds either app the way the App Store and Google Play
+take it, with no API key in it. It uploads nothing. Run it with no arguments
+to see how. An iPhone store build leaves the Xcode project without a key: run
+`xcodegen` again before you press Run. Before you give the app to others, change the app's name and id as
+above (the iPhone app's name is `INFOPLIST_KEY_CFBundleDisplayName` in
+`ios/project.yml`), and put your own icon in
+`ios/TacentaChat/Assets.xcassets/AppIcon.appiconset/icon.png` and
+`android/app/src/main/res/drawable-nodpi/icon_art.png`: the ones here are
+Tacenta's.
 
 ## A server on your own computer
 

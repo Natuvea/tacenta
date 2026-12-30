@@ -13,7 +13,13 @@ targets:
   TacentaChat:
     type: application
     platform: iOS
-    sources: [TacentaChat]
+    sources:
+      - TacentaChat
+      # The licences ask to be shown to whoever has the app.
+      - {path: ../../LICENSE, buildPhase: resources}
+      - {path: ../../NOTICE, buildPhase: resources}
+      - {path: ../../THIRD_PARTY_NOTICES, buildPhase: resources}
+      - {path: ../../tooling/notices/MPL-SOURCE-OFFER.txt, buildPhase: resources}
     dependencies:
       - package: Tacenta
         product: Tacenta
@@ -41,7 +47,11 @@ targets:
         INFOPLIST_KEY_NSFaceIDUsageDescription: "Your face unlocks your account key, which never leaves this phone."
         INFOPLIST_KEY_NSCameraUsageDescription: "The camera reads codes, and takes a picture for behind a chat if you ask."
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: Tacenta
         MARKETING_VERSION: "0.1"
+        # Each upload to Apple needs a higher one: apps/store-build.sh gives it.
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"

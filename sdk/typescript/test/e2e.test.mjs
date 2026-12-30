@@ -67,11 +67,16 @@ before(async () => {
   const gatewayPort = await freePort();
   const bin = (name) => path.join(repo, "target", "debug", name);
   const serverProcess = spawn(bin("tacenta-server"), [], {
-    env: { ...process.env, ...ports, TACENTA_BIND: "127.0.0.1", TACENTA_TENANT_SIGNUP: "open" },
+    // Every test signs up from this one address, together more than a real
+    // address may in an hour. No test here is about those limits.
+    env: {
+      ...process.env, ...ports, TACENTA_BIND: "127.0.0.1", TACENTA_TENANT_SIGNUP: "open",
+      TACENTA_REGISTRATION_MAX_PER_HOUR: "10000",
+    },
     stdio: ["ignore", "ignore", "inherit"],
   });
   const gateway = spawn(bin("tacenta-gateway"), [], {
-    env: { ...process.env, ...ports, GATEWAY_BIND: `127.0.0.1:${gatewayPort}` },
+    env: { ...process.env, ...ports, GATEWAY_BIND: `127.0.0.1:${gatewayPort}`, GATEWAY_DIRECTORY_UPGRADES_PER_HOUR: "10000" },
     stdio: ["ignore", "ignore", "inherit"],
   });
   processes.push(serverProcess, gateway);
@@ -1196,13 +1201,12 @@ test("a link goes on after a call on it failed", async () => {
 }, { timeout: 120_000 });
 
 /**
- * The README's first example as a program, `chat`, linked by alice's phone
+ * `examples/whole-program.mts` as a program, `chat`, linked by alice's phone
  * `a` in a tenant of its own. Bob's phone is `b`: not checked yet.
  */
-async function readmeChat(tag) {
+async function wholeProgram(tag) {
   const { readFile } = await import("node:fs/promises");
-  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
-  let source = readme.match(/```ts\n([\s\S]*?)```/)[1];
+  let source = await readFile(new URL("../examples/whole-program.mts", import.meta.url), "utf8");
   const key = await h.signUpTenant(server, tag, `admin@${tag}.example`, "correct horse");
   // Only what a test must not touch is changed: the server, the chip
   // and the file.
@@ -1215,7 +1219,7 @@ async function readmeChat(tag) {
     ? touchIdStore("alice-chip", "com.example.alice")
     : tpmStore("alice-chip", "com.example.alice", process.env.TACENTA_PIN!)`, "memoryStore()"],
   ]) {
-    assert.equal(source.split(from).length, 2, `the README has ${from} once`);
+    assert.equal(source.split(from).length, 2, `the program has ${from} once`);
     source = source.replace(from, () => to);
   }
   source += `
@@ -1263,21 +1267,21 @@ async function helloArrives(chat, b) {
   return await arrived;
 }
 
-test("the README's first example, from top to bottom: it links, shows, sends, and ends by itself", async () => {
-  const { a, b, network, chat, close } = await readmeChat("readme");
+test("the whole program, from top to bottom: it links, shows, sends, and ends by itself", async () => {
+  const { a, b, network, chat, close } = await wholeProgram("whole");
   try {
     // Bob is not checked yet: the program says so and goes on.
     chat.say("too early");
-    await chat.line(/Not sent: readme\/bob is not checked on this device: scan their code/);
+    await chat.line(/Not sent: whole\/bob is not checked on this device: scan their code/);
     await check(a, "bob", b, "alice");
     // Later tries work, since the program reads all the while.
     const got = await helloArrives(chat, b);
     assert.equal(got.content.text, "hello");
-    assert.equal(got.from, "readme/alice");
+    assert.equal(got.from, "whole/alice");
     await a.send("bob", "from the phone");
-    await chat.line(/you wrote to readme\/bob on your phone: .*from the phone/);
+    await chat.line(/you wrote to whole\/bob on your phone: .*from the phone/);
     await b.send("alice", "hi alice");
-    await chat.line(/readme\/bob wrote: .*hi alice/);
+    await chat.line(/whole\/bob wrote: .*hi alice/);
     // Bob asks for more, as an app does: his receipts go out.
     void b.messages().next();
     await chat.line(/message [0-9a-f]{32} arrived/);
@@ -1287,7 +1291,7 @@ test("the README's first example, from top to bottom: it links, shows, sends, an
     await chat.line(/Messages can't come in now/);
     network.mend();
     await b.send("alice", "are you back?");
-    await chat.line(/readme\/bob wrote: .*are you back\?/);
+    await chat.line(/whole\/bob wrote: .*are you back\?/);
     chat.end();
     assert.equal(await chat.exits(), 0);
   } finally {
@@ -1295,8 +1299,8 @@ test("the README's first example, from top to bottom: it links, shows, sends, an
   }
 }, { timeout: 120_000 });
 
-test("the README's first example sends what was typed just before Ctrl-D, in order, also on a slow network", async () => {
-  const { a, b, network, chat, close } = await readmeChat("lastlines");
+test("the whole program sends what was typed just before Ctrl-D, in order, also on a slow network", async () => {
+  const { a, b, network, chat, close } = await wholeProgram("lastlines");
   try {
     await check(a, "bob", b, "alice");
     await helloArrives(chat, b);
@@ -1313,8 +1317,8 @@ test("the README's first example sends what was typed just before Ctrl-D, in ord
   }
 }, { timeout: 120_000 });
 
-test("the README's first example ends after Ctrl-D on a silent network, and says what was not sent", async () => {
-  const { a, b, network, chat, close } = await readmeChat("silentlines");
+test("the whole program ends after Ctrl-D on a silent network, and says what was not sent", async () => {
+  const { a, b, network, chat, close } = await wholeProgram("silentlines");
   try {
     await check(a, "bob", b, "alice");
     await helloArrives(chat, b);

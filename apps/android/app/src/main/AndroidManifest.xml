@@ -6,13 +6,17 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application
         android:name=".TacentaApp"
         android:label="Tacenta"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/no_backup"
-        tools:targetApi="31"
+        tools:targetApi="33"
+        android:enableOnBackInvokedCallback="false"
         android:theme="@style/App">
+        <!-- Above: Back still comes to MainActivity.onBackPressed on Android 16. -->
         <!-- One of it only, made once: a step the person has not finished is
              in its screens, so neither the new-message notification nor a
              turned phone may make another. Its views fit any size. -->

@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-accounts"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "argon2",
  "rand 0.9.5",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "qrcode",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-client"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -2948,7 +2948,7 @@ dependencies = [
  "tacenta-boundary",
  "tacenta-client",
  "tacenta-core 0.0.0",
- "tacenta-core 2.0.0",
+ "tacenta-core 2.0.1",
  "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
@@ -2957,7 +2957,7 @@ dependencies = [
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
  "tokio",
  "zeroize",
 ]
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "futures-util",
  "hmac 0.12.1",
@@ -3011,29 +3011,29 @@ dependencies = [
  "tacenta-relay",
  "tacenta-state",
  "tacenta-transport",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "tacenta-demo"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
- "tacenta-core 2.0.0",
+ "tacenta-core 2.0.1",
  "tacenta-directory",
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
  "tokio",
 ]
 
 [[package]]
 name = "tacenta-devicelist"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "crypto-bigint",
  "hkdf 0.13.0",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "tacenta-directory-core",
  "tacenta-relay",
@@ -3054,11 +3054,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory-core"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "tacenta-discovery"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3071,7 +3071,7 @@ source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f11
 
 [[package]]
 name = "tacenta-ffi"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-gateway"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3151,15 +3151,15 @@ dependencies = [
 
 [[package]]
 name = "tacenta-relay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "tacenta-state",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
 ]
 
 [[package]]
 name = "tacenta-server"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64",
@@ -3170,13 +3170,13 @@ dependencies = [
  "ring",
  "serde_json",
  "tacenta-accounts",
- "tacenta-core 2.0.0",
+ "tacenta-core 2.0.1",
  "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
  "tacenta-transport",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
  "tokio",
  "zeroize",
 ]
@@ -3201,11 +3201,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-state"
-version = "2.0.0"
+version = "2.0.1"
 
 [[package]]
 name = "tacenta-transport"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3217,7 +3217,7 @@ dependencies = [
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
- "tacenta-wire 2.0.0",
+ "tacenta-wire 2.0.1",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3238,14 +3238,14 @@ dependencies = [
 
 [[package]]
 name = "tacenta-uniffi-bindgen"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "tacenta-wasm"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -3270,7 +3270,7 @@ source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f11
 
 [[package]]
 name = "tacenta-wire"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde_json",
 ]

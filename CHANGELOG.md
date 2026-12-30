@@ -6,6 +6,21 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
 commits carry their story.
 
+## v2.0.1 (2026-12-29)
+
+- **Android: an app no longer crashes as it starts on a phone with 16 KB memory
+  pages.** The SDK now brings JNA 5.17.0. With 2.0.0, which brings JNA 5.14.0,
+  such a phone closes the app at the SDK's first call. Do: move to 2.0.1.
+- **The README on npm is short**, with an example near the top. The details of
+  the secure stores and of building it yourself have their own pages.
+- The Swift package installs from its address,
+  `https://github.com/Natuvea/tacenta-swift`.
+- The example apps build the way the App Store and Google Play take them
+  (`apps/store-build.sh`), with an icon and their licences in Settings. The
+  Android one targets Android 16.
+
+No call changed, and nothing changed on the server or in what is sent or saved.
+
 ## v2.0.0 (2026-12-29)
 
 ### What breaks, and what to do

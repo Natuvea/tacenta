@@ -1583,6 +1583,32 @@ class MainActivity : Activity() {
                     addView(section("Notifications"))
                     addView(card(listOf(alerts)))
                     addView(footer)
+                    addView(section("About"))
+                    addView(card(listOf(
+                        factRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"),
+                        menuRow("Licences") { push(LicencesScreen()) },
+                    )))
+                }
+            }, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+    }
+
+    /** The licences of the software in the app, in a list that makes only the rows on the screen. */
+    inner class LicencesScreen : Screen() {
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar("Licences"))
+            addView(android.widget.ListView(this@MainActivity).apply {
+                divider = null
+                val parts = Licences.read(assets)
+                adapter = object : android.widget.BaseAdapter() {
+                    override fun getCount() = parts.size
+                    override fun getItem(at: Int) = parts[at]
+                    override fun getItemId(at: Int) = at.toLong()
+                    override fun isEnabled(at: Int) = false
+                    override fun getView(at: Int, old: View?, parent: android.view.ViewGroup) =
+                        ((old as? TextView) ?: label("", 12f, SECONDARY).apply { setPadding(dp(16), dp(6), dp(16), dp(6)) })
+                            .apply { text = parts[at] }
                 }
             }, LinearLayout.LayoutParams(MATCH, 0, 1f))
         }

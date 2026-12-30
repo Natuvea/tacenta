@@ -114,6 +114,6 @@ upload also a tree that is not clean and at the tag. Its first lines say what
 each upload needs. The Rust crate is used from the git repository, and is not
 uploaded.
 
-Uploaded so far: `@tacenta/sdk` 2.0.0 on npm and
-`com.tacenta:tacenta-android` 2.0.0 on Maven Central (29 December 2026). The
-Swift package 2.0.0 is at `Natuvea/tacenta-swift`, the same day.
+Uploaded so far, 2.0.0 on 29 December 2026 and 2.0.1 on 30 December:
+`@tacenta/sdk` on npm, `com.tacenta:tacenta-android` on Maven Central, and the
+Swift package at `Natuvea/tacenta-swift`.

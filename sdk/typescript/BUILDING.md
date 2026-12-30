@@ -76,3 +76,7 @@ TACENTA_API_KEY=tct_... TACENTA_PASSWORD='your computer password' node examples/
 
 The test suite runs it against a local server, and `tacenta init typescript`
 puts the same file in a new project as `chat.mjs`.
+
+`examples/whole-program.mts` is a chat you type into, line by line. It shows how
+to keep reading when the network goes away, and how to end without losing the
+last lines.
