@@ -9,7 +9,7 @@ plugins {
 // The release this .aar belongs to; tooling/check-versions.sh keeps it in
 // step with the workspace and the tag.
 group = "com.tacenta"
-version = "2.0.0"
+version = "2.0.1"
 
 android {
     namespace = "com.tacenta.sdk"
@@ -61,7 +61,7 @@ dependencies {
     // UniFFI's generated Kotlin binds the native library through JNA.
     // JNA is dual-licensed Apache-2.0 or LGPL-2.1; Tacenta uses it under
     // Apache-2.0 (recorded in THIRD_PARTY_NOTICES).
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
     // `api`: messages().asFlow() gives an app a Flow, so it compiles against
     // this library too.
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")

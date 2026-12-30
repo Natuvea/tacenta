@@ -283,7 +283,7 @@ In Xcode, choose File, then Add Package Dependencies, and paste
 `https://github.com/Natuvea/tacenta-swift`. Or in a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Natuvea/tacenta-swift", from: "2.0.0")
+.package(url: "https://github.com/Natuvea/tacenta-swift", from: "2.0.1")
 ```
 
 It has iPhone, and Apple silicon Mac and simulator: no Intel. `make-package.sh`

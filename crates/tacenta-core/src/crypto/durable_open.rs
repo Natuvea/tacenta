@@ -1,4 +1,4 @@
-//! A durable, crash-atomic wrapper around [`OpenParty`](crate::crypto::open::OpenParty).
+//! A durable, crash-atomic wrapper around `OpenParty`.
 //!
 //! Nothing in `open-tacenta` or `OpenParty` writes to disk: `Session::export`,
 //! `PrekeyStore::to_bytes`, and `export_sessions`/`export_prekeys` all produce

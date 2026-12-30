@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The whole picture is the background: Android cuts it to the phone's own shape. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/icon_art" />
+    <foreground android:drawable="@android:color/transparent" />
+</adaptive-icon>

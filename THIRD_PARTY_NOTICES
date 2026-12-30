@@ -5593,24 +5593,24 @@ Used by:
   - tacenta-spqr 0.0.0
   - tacenta-triple 0.0.0
   - tacenta-wire 0.0.0
-  - tacenta-accounts 2.0.0
-  - tacenta-cli 2.0.0
-  - tacenta-client 2.0.0
-  - tacenta-core 2.0.0
-  - tacenta-demo 2.0.0
-  - tacenta-devicelist 2.0.0
-  - tacenta-directory 2.0.0
-  - tacenta-directory-core 2.0.0
-  - tacenta-discovery 2.0.0
-  - tacenta-ffi 2.0.0
-  - tacenta-gateway 2.0.0
-  - tacenta-relay 2.0.0
-  - tacenta-server 2.0.0
-  - tacenta-state 2.0.0
-  - tacenta-transport 2.0.0
-  - tacenta-wasm 2.0.0
-  - tacenta-wire 2.0.0
-  - tacenta-uniffi-bindgen 2.0.0
+  - tacenta-accounts 2.0.1
+  - tacenta-cli 2.0.1
+  - tacenta-client 2.0.1
+  - tacenta-core 2.0.1
+  - tacenta-demo 2.0.1
+  - tacenta-devicelist 2.0.1
+  - tacenta-directory 2.0.1
+  - tacenta-directory-core 2.0.1
+  - tacenta-discovery 2.0.1
+  - tacenta-ffi 2.0.1
+  - tacenta-gateway 2.0.1
+  - tacenta-relay 2.0.1
+  - tacenta-server 2.0.1
+  - tacenta-state 2.0.1
+  - tacenta-transport 2.0.1
+  - tacenta-wasm 2.0.1
+  - tacenta-wire 2.0.1
+  - tacenta-uniffi-bindgen 2.0.1
   - anyhow 1.0.104
   - basic-toml 0.1.10
   - gloo-timers 0.3.0

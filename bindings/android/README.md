@@ -53,7 +53,7 @@ The package is on Maven Central. With `google()` and `mavenCentral()` in
 `settings.gradle.kts`, name it in `app/build.gradle.kts`:
 
 ```kotlin
-implementation("com.tacenta:tacenta-android:2.0.0")
+implementation("com.tacenta:tacenta-android:2.0.1")
 ```
 
 To use one you built, put it in a folder an app can read, `lib/build/maven`

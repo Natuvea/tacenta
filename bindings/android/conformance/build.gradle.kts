@@ -22,7 +22,7 @@ repositories {
 
 dependencies {
     // UniFFI's generated Kotlin binds the native library through JNA.
-    implementation("net.java.dev.jna:jna:5.14.0")
+    implementation("net.java.dev.jna:jna:5.17.0")
     // The generated Kotlin's suspend functions ride on coroutines.
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")
     // The harness driver's wire format (Driver.kt).

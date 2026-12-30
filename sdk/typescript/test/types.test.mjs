@@ -13,10 +13,11 @@ import path from "node:path";
 
 const pkg = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** The README's first example: what a new developer copies must work. */
+/** What a new developer copies must work: the README's example, and the whole program. */
 const readme = readFileSync(path.join(pkg, "README.md"), "utf8").match(/```ts\n([\s\S]*?)```/)[1];
+const whole = readFileSync(path.join(pkg, "examples", "whole-program.mts"), "utf8");
 
-test("the declarations, and the README's first example, typecheck in a Node-only project", () => {
+test("the declarations, the README's example and the whole program typecheck in a Node-only project", () => {
   const app = mkdtempSync(path.join(tmpdir(), "tacenta-types-"));
   try {
     writeFileSync(path.join(app, "package.json"), '{"type":"module","private":true}\n');
@@ -45,13 +46,14 @@ export async function run(t: Tenant, content: Content): Promise<void> {
 `,
     );
     writeFileSync(path.join(app, "readme.mts"), readme);
+    writeFileSync(path.join(app, "whole.mts"), whole);
     const tsc = path.join(pkg, "node_modules", "typescript", "bin", "tsc");
     let out = "";
     try {
       execFileSync(
         process.execPath,
         [tsc, "--noEmit", "--strict", "--target", "es2022", "--module", "nodenext",
-          "--lib", "es2022", "--types", "node", "app.mts", "readme.mts"],
+          "--lib", "es2022", "--types", "node", "app.mts", "readme.mts", "whole.mts"],
         { cwd: app, encoding: "utf8", stdio: "pipe" },
       );
     } catch (e) {

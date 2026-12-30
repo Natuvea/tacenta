@@ -36,6 +36,11 @@ abis=(arm64-v8a armeabi-v7a x86_64 x86)
 # The NDK's clang wrapper name differs from the Rust triple for 32-bit ARM.
 clangs=(aarch64-linux-android armv7a-linux-androideabi x86_64-linux-android i686-linux-android)
 
+if [[ "$(rustc -V)" == "rustc 1.101.0 "* ]]; then
+  echo "build-aar: Rust 1.101.0 cannot build this for x86; run it again with RUSTUP_TOOLCHAIN=1.100.0" >&2
+  exit 1
+fi
+
 echo "==> Ensuring rustup targets"
 for t in "${targets[@]}"; do rustup target add "$t" >/dev/null; done
 

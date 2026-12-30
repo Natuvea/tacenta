@@ -48,6 +48,10 @@ struct SettingsView: View {
                 Text(model.pushProblem
                     ?? "When the app is closed, Apple wakes it to fetch new messages. Apple learns when, but not who from or what they say.")
             }
+            Section("About") {
+                LabeledContent("Version", value: "\(AppModel.build("CFBundleShortVersionString") ?? "") (\(AppModel.build("CFBundleVersion") ?? ""))")
+                NavigationLink("Licences") { LicencesView() }
+            }
         }
         .navigationTitle("Settings")
     }
