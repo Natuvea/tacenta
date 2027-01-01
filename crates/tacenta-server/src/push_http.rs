@@ -153,10 +153,13 @@ fn blames_token(body: &str) -> bool {
             .any(|violation| violation["field"] == "message.token")
 }
 
-async fn post(client: &reqwest::Client, request: PushRequest, bearer: &str) -> Answer {
+/// Send `request` with `authorization` as its header of that name. Apple's
+/// pages write `bearer` before the token and Google's `Bearer`. Google takes
+/// a small b for no sign-in at all, so each caller gives its own word.
+async fn post(client: &reqwest::Client, request: PushRequest, authorization: &str) -> Answer {
     let mut builder = client
         .post(&request.url)
-        .header("authorization", format!("bearer {bearer}"));
+        .header("authorization", authorization);
     for (name, value) in request.headers {
         builder = builder.header(name, value);
     }
@@ -239,7 +242,7 @@ impl PushSink for Apns {
                 return self.trouble.failed(&None);
             };
             let request = apns_request(&self.base, &self.topic, token, now);
-            match post(&self.client, request, &bearer).await {
+            match post(&self.client, request, &format!("bearer {bearer}")).await {
                 Some((200, _)) => Sent::Delivered,
                 Some((410, _)) => Sent::Gone,
                 // Not DeviceTokenNotForTopic: a wrong topic setting gets that
@@ -346,7 +349,7 @@ impl PushSink for Fcm {
                 Err(answer) => return self.trouble.failed(&answer),
             };
             let request = fcm_request(&self.base, &self.project, token);
-            match post(&self.client, request, &access).await {
+            match post(&self.client, request, &format!("Bearer {access}")).await {
                 Some((200, _)) => Sent::Delivered,
                 Some((404, body)) if body.contains("UNREGISTERED") => Sent::Gone,
                 Some((400, body)) if blames_token(&body) => Sent::Gone,

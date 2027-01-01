@@ -94,7 +94,13 @@ if [ "$upload" = yes ]; then
       case "$address" in https://github.com/*/*) ;; *) refuse "$address is not a repository on github.com" ;; esac
       work=$(mktemp -d)
       trap 'rm -rf "$work"' EXIT
-      package_repository ;;
+      package_repository
+      # Asks for the name on the commit and for the sign-in, and sends nothing.
+      # With a commit of its own, as a new repository has none to push.
+      probe=$(git -C "$work/repo" commit-tree -m probe "$(git -C "$work/repo" hash-object -w -t tree /dev/null)") \
+        || refuse "git has no name for the commit: set GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL, GIT_COMMITTER_NAME and GIT_COMMITTER_EMAIL"
+      git -C "$work/repo" push -q --dry-run origin "$probe:refs/heads/probe" \
+        || refuse "git cannot push to $address from a folder outside this one" ;;
   esac
 fi
 

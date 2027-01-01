@@ -238,8 +238,8 @@ async fn fcm(
 ) -> (StatusCode, &'static str) {
     assert_eq!(
         headers.get("authorization").unwrap(),
-        "bearer ya29.local",
-        "the access token from the exchange"
+        "Bearer ya29.local",
+        "the access token from the exchange, after the word as Google reads it: with a small b it is no sign-in"
     );
     let text = String::from_utf8(body.to_vec()).unwrap();
     g.seen.requests.lock().unwrap().push((
