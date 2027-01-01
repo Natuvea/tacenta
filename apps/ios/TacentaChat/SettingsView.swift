@@ -26,17 +26,19 @@ struct CoveredWhenAway: ViewModifier {
     }
 }
 
-/// Settings: the organisation, the password, a new words card, moving to a new phone.
+/// Settings: the organisation, the password, a new words card, moving to a
+/// new phone, deleting the account.
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         List {
             Section("Account") {
-                LabeledContent("Organisation", value: model.organisation)
+                if model.inOrganisation { LabeledContent("Organisation", value: model.organisation) }
                 NavigationLink("Change password") { PasswordView() }
                 NavigationLink("Make a new secret words card") { NewWordsView() }
                 NavigationLink("Move to a new phone") { MoveAwayView() }
+                NavigationLink { DeleteView() } label: { Text(Policy.shared.delete.open).foregroundStyle(.red) }
             }
             Section {
                 Toggle("New message alerts", isOn: Binding(
@@ -50,6 +52,8 @@ struct SettingsView: View {
             }
             Section("About") {
                 LabeledContent("Version", value: "\(AppModel.build("CFBundleShortVersionString") ?? "") (\(AppModel.build("CFBundleVersion") ?? ""))")
+                Link(Policy.shared.links.terms, destination: Policy.shared.terms)
+                Link(Policy.shared.links.privacy, destination: Policy.shared.privacy)
                 NavigationLink("Licences") { LicencesView() }
             }
         }

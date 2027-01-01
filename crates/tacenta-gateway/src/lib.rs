@@ -21,7 +21,16 @@
 //!
 //! Bad credentials return `401 { "error": "invalid_credentials" }`.
 //!
-//! A gateway whose account store is not the server's answers all four with
+//! For a person whose phone is gone (decision 0177), only on a gateway that is
+//! told to ([`GatewayState::with_account_deletion`]), and otherwise `404`:
+//!
+//! - `POST /v1/account/delete` — `{ "organisation", "username", "password" }`;
+//!   `200 { "due": "YYYY-MM-DD", "was_stopped": bool }`. It deletes nothing by
+//!   itself: the account goes on the day `due`, unless its person opens the app
+//!   before. Whatever is wrong, the answer is the one `401`; `429` after too
+//!   many tries from one address or at one name. It logs nothing.
+//!
+//! A gateway whose account store is not the server's answers all five with
 //! `503 { "error": "no_shared_accounts" }`
 //! ([`GatewayState::without_accounts`]): a key it made would be one the server
 //! has never heard of.
@@ -66,7 +75,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tacenta_accounts::{AccountStore, SignupError, StoreError, TenantId};
+use tacenta_accounts::{AccountStore, AuthError, SignupError, StoreError, TenantId};
 pub use tacenta_discovery::{ServiceDocument, Tls};
 use tacenta_transport::ClientTls;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -88,6 +97,8 @@ pub struct GatewayState {
     /// Whether `store` is the one the server uses; see
     /// [`without_accounts`](GatewayState::without_accounts).
     shares_accounts: bool,
+    /// Whether a person may ask here for their account to be deleted.
+    deletes_accounts: bool,
     /// How long a carriage client may take nothing of what is sent to it.
     stall: Duration,
 }
@@ -204,6 +215,7 @@ impl GatewayState {
             service: Arc::new(service),
             upstream: Arc::new(upstream),
             shares_accounts: true,
+            deletes_accounts: false,
             stall: CLIENT_STALL,
         })
     }
@@ -212,6 +224,14 @@ impl GatewayState {
     /// store the server does not share, where a tenant would exist only here.
     pub fn without_accounts(mut self) -> GatewayState {
         self.shares_accounts = false;
+        self
+    }
+
+    /// Take requests to delete an account (`POST /v1/account/delete`,
+    /// decision 0177). Off by default, and then the path is not there: it
+    /// waits for an app that warns its person of such a request.
+    pub fn with_account_deletion(mut self) -> GatewayState {
+        self.deletes_accounts = true;
         self
     }
 }
@@ -447,22 +467,30 @@ pub fn app(state: GatewayState, origins: &[String]) -> Router {
         .route("/v1/tenants/keys/create", post(create_key))
         .route("/v1/tenants/keys/list", post(list_keys))
         .route("/v1/tenants/keys/revoke", post(revoke_key))
+        .route("/v1/account/delete", post(delete_account))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            tenants_need_shared_accounts,
+            accounts_are_shared_and_deletion_is_on,
         ))
         .layer(cors)
         .with_state(state)
 }
 
-/// Every request about tenants is refused by a gateway whose accounts the
-/// server does not share ([`GatewayState::without_accounts`]).
-async fn tenants_need_shared_accounts(
+/// Every request about tenants or accounts is refused by a gateway whose
+/// accounts the server does not share ([`GatewayState::without_accounts`]).
+/// Where accounts are not deleted, the path for it is as any other that is not
+/// there.
+async fn accounts_are_shared_and_deletion_is_on(
     State(state): State<GatewayState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if !state.shares_accounts && request.uri().path().starts_with("/v1/tenants") {
+    let path = request.uri().path();
+    let deletion = path.starts_with("/v1/account/");
+    if deletion && !state.deletes_accounts {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state.shares_accounts && (deletion || path.starts_with("/v1/tenants")) {
         return error(StatusCode::SERVICE_UNAVAILABLE, "no_shared_accounts");
     }
     next.run(request).await
@@ -737,6 +765,83 @@ async fn revoke_key(
         Ok(revoked) => (StatusCode::OK, Json(KeyRevoked { revoked })).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
     }
+}
+
+// --- Deleting an account -----------------------------------------------------
+
+/// `POST /v1/account/delete` body. No `Debug`: it holds a password.
+#[derive(Deserialize)]
+struct DeleteAccount {
+    organisation: String,
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct DeletionDue {
+    /// The day the account is deleted, unless its person opens the app
+    /// before.
+    due: String,
+    /// Whether an earlier request had been stopped.
+    was_stopped: bool,
+}
+
+/// The longest names and password that are looked at: far past any that can
+/// exist (32 characters, and 1024 bytes).
+const MAX_NAME_BYTES: usize = 256;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Ask for an account to be deleted (decision 0177), for a person whose phone
+/// is gone. One answer for whatever is wrong, and nothing is logged: that
+/// someone asked says something about them.
+async fn delete_account(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(body): Json<DeleteAccount>,
+) -> Response {
+    if throttled(&state, &headers) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+    }
+    let refused = || error(StatusCode::UNAUTHORIZED, "invalid_credentials");
+    if body.organisation.len() > MAX_NAME_BYTES
+        || body.username.len() > MAX_NAME_BYTES
+        || body.password.len() > MAX_PASSWORD_BYTES
+    {
+        return refused();
+    }
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / (24 * 60 * 60));
+    match state
+        .store
+        .request_deletion(&body.organisation, &body.username, &body.password, today)
+        .await
+    {
+        Ok(asked) => Json(DeletionDue {
+            due: date(asked.due),
+            was_stopped: asked.was_stopped,
+        })
+        .into_response(),
+        Err(StoreError::Auth(AuthError::RateLimited)) => {
+            error(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+        }
+        Err(StoreError::Auth(_)) => refused(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    }
+}
+
+/// `YYYY-MM-DD` for a count of days since 1970-01-01, as the client writes
+/// one (the civil-from-days calculation, valid for every date here).
+fn date(days: u64) -> String {
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 #[cfg(test)]
@@ -1065,6 +1170,178 @@ mod tests {
         assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
+    /// A gateway that takes deletions, over a store with `acme/alice`.
+    async fn deleting() -> GatewayState {
+        let st = state().with_account_deletion();
+        let (acme, _) = st
+            .store
+            .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+            .await
+            .unwrap();
+        for user in ["alice", "bob"] {
+            st.store
+                .sign_up_user(&acme.id, user, "correct horse")
+                .await
+                .unwrap();
+        }
+        st
+    }
+
+    async fn ask_deletion(
+        st: &GatewayState,
+        ip: &str,
+        who: [&str; 3],
+    ) -> (StatusCode, serde_json::Value) {
+        let [organisation, username, password] = who;
+        let body = serde_json::json!({
+            "organisation": organisation,
+            "username": username,
+            "password": password,
+        });
+        let app = app(st.clone(), &[]);
+        post_json(app, "/v1/account/delete", ip, &body.to_string()).await
+    }
+
+    #[tokio::test]
+    async fn a_request_to_delete_says_the_day_and_whether_one_was_stopped() {
+        let st = deleting().await;
+        let right = ["acme", "alice", "correct horse"];
+        let today = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / (24 * 60 * 60);
+        let (status, json) = ask_deletion(&st, "1.1.1.1", right).await;
+        assert_eq!(status, StatusCode::OK);
+        // The test may run across midnight.
+        let due = json["due"].as_str().unwrap().to_owned();
+        assert!([date(today + 31), date(today + 32)].contains(&due), "{due}");
+        assert_eq!(json["was_stopped"], false);
+        assert_eq!(json.as_object().unwrap().len(), 2, "{json}");
+
+        let acme = st.store.tenant_by_username("acme").await.unwrap().unwrap();
+        assert!(st.store.opened(&acme, "alice").await.unwrap());
+        let (status, json) = ask_deletion(&st, "1.1.1.2", right).await;
+        assert_eq!(
+            (status, &json["was_stopped"]),
+            (StatusCode::OK, &true.into())
+        );
+        st.store
+            .sign_in(&acme, "alice", "correct horse")
+            .await
+            .unwrap();
+    }
+
+    /// One answer, whatever is wrong; then the store's own throttle, whatever
+    /// address the tries come from.
+    #[tokio::test]
+    async fn a_wrong_request_to_delete_says_nothing_more() {
+        let st = deleting().await;
+        let long = "a".repeat(1025);
+        for (n, who) in [
+            ["acme", "alice", "wrong horse"],
+            ["acme", "nobody", "correct horse"],
+            ["nowhere", "alice", "correct horse"],
+            ["", "", ""],
+            ["acme", "alice\0", "correct horse"],
+            [&long, "alice", "correct horse"],
+            ["acme", &long, "correct horse"],
+            ["acme", "alice", &long],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = ask_deletion(&st, &format!("2.2.2.{n}"), who).await;
+            let refused = serde_json::json!({ "error": "invalid_credentials" });
+            assert_eq!(answer, (StatusCode::UNAUTHORIZED, refused), "case {n}");
+        }
+        // A password too long to be one was not tried, so four are left.
+        for n in 0..4 {
+            let who = ["acme", "alice", "wrong horse"];
+            let (status, _) = ask_deletion(&st, &format!("3.3.3.{n}"), who).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let right = ["acme", "alice", "correct horse"];
+        let limited = serde_json::json!({ "error": "rate_limited" });
+        let answer = ask_deletion(&st, "4.4.4.4", right).await;
+        assert_eq!(answer, (StatusCode::TOO_MANY_REQUESTS, limited.clone()));
+        assert!(st.store.pending_deletions().await.unwrap().is_empty());
+
+        // One address, however many names it tries.
+        for n in 0..5 {
+            let who = ["acme", &format!("user{n}"), "wrong horse"];
+            let (status, _) = ask_deletion(&st, "5.5.5.5", who).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let bob = ["acme", "bob", "correct horse"];
+        let answer = ask_deletion(&st, "5.5.5.5", bob).await;
+        assert_eq!(answer, (StatusCode::TOO_MANY_REQUESTS, limited));
+        assert_eq!(ask_deletion(&st, "5.5.5.6", bob).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn no_request_to_delete_is_taken_unless_it_is_on_and_shared() {
+        let right = ["acme", "alice", "correct horse"];
+        let mut st = deleting().await;
+        st.deletes_accounts = false;
+        assert_eq!(
+            ask_deletion(&st, "1.1.1.1", right).await,
+            (StatusCode::NOT_FOUND, serde_json::Value::Null)
+        );
+        // As a path that is not there.
+        let nowhere = post_json(app(st.clone(), &[]), "/v1/nowhere", "1.1.1.1", "{}").await;
+        assert_eq!(nowhere, (StatusCode::NOT_FOUND, serde_json::Value::Null));
+        let unshared = st.clone().without_accounts();
+        let (status, _) = ask_deletion(&unshared, "1.1.1.1", right).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "off comes first");
+
+        let unshared = unshared.with_account_deletion();
+        let (status, json) = ask_deletion(&unshared, "1.1.1.1", right).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json["error"], "no_shared_accounts");
+        assert!(st.store.pending_deletions().await.unwrap().is_empty());
+    }
+
+    /// A page of an allowed origin may ask, as for the other paths.
+    #[tokio::test]
+    async fn a_deletion_is_open_to_the_allowed_origins_only() {
+        let st = deleting().await;
+        for (origin, allowed) in [
+            ("https://tacenta.com", true),
+            ("https://evil.example", false),
+        ] {
+            let res = app(st.clone(), &["https://tacenta.com".to_owned()])
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/v1/account/delete")
+                        .header("origin", origin)
+                        .header("access-control-request-method", "POST")
+                        .header("access-control-request-headers", "content-type")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let header = res.headers().get("access-control-allow-origin");
+            assert_eq!(header.is_some(), allowed, "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_day_is_written_as_a_date() {
+        for (days, text) in [
+            (0, "1970-01-01"),
+            (59, "1970-03-01"),
+            (11_016, "2000-02-29"),
+            (20_437, "2025-12-15"),
+            (20_818, "2026-12-31"),
+            (20_819, "2027-01-01"),
+        ] {
+            assert_eq!(date(days), text);
+        }
+    }
+
     // Each request uses a distinct IP so the shared per-IP throttle never masks
     // an assertion. Credentials are the tenant's email + password.
     #[tokio::test]
@@ -1164,7 +1441,7 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     #[test]
-    fn the_routes_are_the_six_reviewed_ones() {
+    fn the_routes_are_the_seven_reviewed_ones() {
         let source = include_str!("lib.rs");
         let start = source.find("    Router::new()\n").expect("the router");
         let end = start + source[start..].find(".with_state(state)").expect("its end");
@@ -1182,6 +1459,7 @@ mod route_tests {
                 "\"/v1/tenants/keys/create\"",
                 "\"/v1/tenants/keys/list\"",
                 "\"/v1/tenants/keys/revoke\"",
+                "\"/v1/account/delete\"",
             ],
             "a route changed: check it lets no tenant set a user's password"
         );

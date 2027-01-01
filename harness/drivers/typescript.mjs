@@ -157,6 +157,11 @@ const ops = {
     await changePasswordByPhone(client(id), Uint8Array.from(Buffer.from(scalar, "hex")), { words }, next);
     return {};
   },
+  async deleteAccount({ id, password }) {
+    if (typeof password !== "string") throw Object.assign(new Error("deleteAccount takes password here"), { kind: "badCommand" });
+    await h.deleteAccount(client(id), password);
+    return {};
+  },
   async verifyCode({ id, user }) {
     const check = await checkContact(client(id), user);
     checks.set(`${id}\n${user}`, check);
@@ -261,7 +266,15 @@ const ops = {
     client(id);
     let p = inflight.get(id);
     if (!p) { p = streams.get(id).next(); inflight.set(id, p); }
-    const got = await Promise.race([p, new Promise((r) => setTimeout(() => r(undefined), timeoutMs))]);
+    let got;
+    try {
+      got = await Promise.race([p, new Promise((r) => setTimeout(() => r(undefined), timeoutMs))]);
+    } catch (e) {
+      // An error ends the loop; an app starts another, and so does the next call.
+      inflight.delete(id);
+      streams.set(id, client(id).messages());
+      throw e;
+    }
     if (got === undefined) return { item: null };
     inflight.delete(id);
     if (got.done) return { item: null };

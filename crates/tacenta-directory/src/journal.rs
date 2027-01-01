@@ -4,6 +4,10 @@
 //! Each change is what a mutator did, with the inputs it needs to do it
 //! again: replaying the changes in order on the snapshot they follow gives
 //! back the same directory. Only changes that took effect are recorded.
+//!
+//! [`Directory::retire`](crate::Directory::retire) is not recorded: the
+//! accounts store names the deleted accounts, and the server retires them
+//! again after a replay (decision 0177).
 
 use std::sync::Arc;
 use tacenta_relay::DeviceAddr;

@@ -1,8 +1,8 @@
 import Foundation
 import Tacenta
 
-// The organisation a person joins with its code, in a build that carries no
-// API key of its own. The same rule and words as in Organisation.kt.
+// The organisation a person joins with its code, in place of the app's own.
+// The same rule and words as in Organisation.kt.
 
 private let around = CharacterSet(charactersIn: " \t\r\n")
 
@@ -34,6 +34,34 @@ let passwordNeedsCode = "Your organisation's code doesn't work any more, so you 
 /// An organisation's code where another is asked for; each place adds what to do instead.
 let organisationsCode = "That's your organisation's code."
 
+/// Where one account is kept on this phone: its files and its settings. There
+/// are two places, for an account in an organisation beside the one with
+/// Tacenta. The first is where the only account always was.
+struct AccountPlace {
+    let second: Bool
+    let docs: URL
+    let settings: UserDefaults
+    /// Before the name, where the keychain has the account's secrets.
+    let service: String
+
+    init(second: Bool) {
+        self.second = second
+        let first = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        docs = second ? first.appendingPathComponent("second", isDirectory: true) : first
+        settings = second ? UserDefaults(suiteName: "com.natuvea.tacenta.chat.second")! : .standard
+        service = second ? "com.natuvea.tacenta.chat-second" : "com.natuvea.tacenta.chat"
+        if second { try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true) }
+    }
+
+    /// The one in use.
+    static func current() -> AccountPlace { AccountPlace(second: UserDefaults.standard.bool(forKey: "second")) }
+    func use() { UserDefaults.standard.set(second, forKey: "second") }
+    var other: AccountPlace { AccountPlace(second: !second) }
+
+    /// It is for another organisation than the app's own, whose code comes first.
+    var asks: Bool { settings.bool(forKey: "asks") }
+}
+
 /// Where the code is kept: beside the SDK's own files, private to the app and
 /// never in a backup, which the app's settings would be.
 struct CodeFile {
@@ -51,6 +79,12 @@ struct CodeFile {
             // Readable while locked: a push may start the app then.
             try Data(code.utf8).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         } catch { throw NotKept() }
+    }
+
+    /// Throws if it is still there.
+    func remove() throws {
+        try? FileManager.default.removeItem(at: file)
+        if FileManager.default.fileExists(atPath: file.path) { throw NotKept() }
     }
 
     struct NotKept: Error {}

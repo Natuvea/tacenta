@@ -16,6 +16,8 @@ use sqlx::{PgPool, Row as _};
 
 use crate::{ApiKey, ApiKeyInfo, AuthError, SessionToken, SignupError, Tenant, TenantId, User};
 
+mod deletion;
+
 /// What can go wrong against the database: an infrastructure error, or one of
 /// the domain refusals the in-memory store also returns.
 #[derive(Debug)]
@@ -66,6 +68,18 @@ fn signup_error(error: sqlx::Error) -> PgError {
         }
     }
     PgError::Database(error)
+}
+
+/// A name or an id someone typed, as a query can take it. PostgreSQL text
+/// cannot hold U+0000 and answers with an error, so such a value is looked up
+/// as the empty one, which nothing here has: it is not found, for the same
+/// work as any other unknown one.
+fn bindable(typed: impl Into<String>) -> String {
+    let typed = typed.into();
+    if typed.contains('\0') {
+        return String::new();
+    }
+    typed
 }
 
 /// Delete the sign-up times past the hour (decision 0172): the cap never
@@ -121,9 +135,12 @@ impl PgAccounts {
 
     /// Remove all data. For tests and dev reset only.
     pub async fn truncate(&self) -> Result<(), sqlx::Error> {
-        sqlx::query("truncate tenants, api_keys, users, sessions, user_signups cascade")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "truncate tenants, api_keys, users, sessions, user_signups, \
+             retired_names, deletion_requests cascade",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -341,6 +358,13 @@ impl PgAccounts {
         .execute(&mut *tx)
         .await
         .map_err(signup_error)?;
+        // A retired name is refused as a taken one (decision 0177). Looked up
+        // after the insert: the insert waits for a deletion of the same name
+        // that is still under way, and this then sees the name it retired.
+        // Before the insert it would see nothing, and the name would be taken.
+        if self.is_retired(&mut tx, tenant, &username).await? {
+            return Err(PgError::Signup(SignupError::UsernameTaken));
+        }
         // The exact time, for the cap (decision 0172).
         sqlx::query("insert into user_signups (tenant_id, at) values ($1, now())")
             .bind(tenant.as_str())
@@ -418,7 +442,7 @@ impl PgAccounts {
         if !self.tenant_exists(tenant).await? {
             return Err(PgError::Auth(AuthError::UnknownTenant));
         }
-        let username = crate::normalize(username);
+        let username = bindable(crate::normalize(username));
         let row = sqlx::query(
             "select username, password_hash from users where tenant_id = $1 and username = $2",
         )
@@ -731,7 +755,7 @@ impl PgAccounts {
 
     async fn tenant_exists(&self, tenant: &TenantId) -> Result<bool, PgError> {
         let id: Option<String> = sqlx::query_scalar("select id from tenants where id = $1")
-            .bind(tenant.as_str())
+            .bind(bindable(tenant.as_str()))
             .fetch_optional(&self.pool)
             .await?;
         Ok(id.is_some())

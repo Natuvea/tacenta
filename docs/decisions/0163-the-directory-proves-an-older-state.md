@@ -51,7 +51,7 @@ ratchet and reuse message keys. Only the directory sees both copies.
    own address, at a generation strictly above the one it presented. Only a
    copy of this device can have signed it. The client then discards sessions
    and prekeys as before (decision 0078, 3b) and adopts the record's
-   generation plus one, so the two copies are told apart from then on.
+   generation plus one (since decision 0176, much further), so the two copies are told apart from then on.
 4. **An unproven "older" changes nothing.** An `Older` with no record or one
    that fails any check, and an old-style `RolledBack` or `Witnessed`, are
    ignored: sessions and prekeys are kept, the account client is not asked to

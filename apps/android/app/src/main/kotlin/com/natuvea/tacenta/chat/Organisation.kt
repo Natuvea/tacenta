@@ -1,5 +1,7 @@
 package com.natuvea.tacenta.chat
 
+import android.content.Context
+import android.content.SharedPreferences
 import uniffi.tacenta_ffi.AccountSigner
 import uniffi.tacenta_ffi.ClientException
 import uniffi.tacenta_ffi.Tenant
@@ -34,6 +36,69 @@ const val PASSWORD_NEEDS_CODE = "Your organisation's code doesn't work any more,
 const val ORGANISATIONS_CODE = "That's your organisation's code."
 
 /**
+ * Where one account is kept on this phone: its files and its settings. There
+ * are two places, for an account in an organisation beside the one with
+ * Tacenta. The first is where the only account always was.
+ */
+class AccountPlace(private val context: Context, val second: Boolean) {
+    val files: File = if (second) File(context.filesDir, "second").apply { mkdirs() } else context.filesDir
+    val noBackup: File by lazy {
+        if (second) File(context.noBackupFilesDir, "second").apply { mkdirs() } else context.noBackupFilesDir
+    }
+    val settings: SharedPreferences = context.getSharedPreferences(if (second) "second" else "app", Context.MODE_PRIVATE)
+    /** Before the name, where the key store has the account's secrets. */
+    val secrets = if (second) "chat-second" else "chat"
+
+    val other get() = AccountPlace(context, !second)
+
+    val username: String? get() = settings.getString("username", null)
+
+    /**
+     * The person asked to delete the account here, and the app has yet to
+     * clear what it kept or to learn that nothing was deleted. Written before
+     * the server is asked, and gone last.
+     */
+    val deleting get() = settings.getBoolean("deleting", false)
+
+    /** Whether it could be kept. */
+    fun setDeleting(on: Boolean) = settings.edit().run { if (on) putBoolean("deleting", true) else remove("deleting") }.commit()
+
+    /** The SDK's state of the account [name]. */
+    fun state(name: String) = File(files, "state-$name")
+
+    /**
+     * What a deleted account leaves in files goes, once the SDK has let go of
+     * its state. That goes first: with the note there and no state, the next
+     * start ends what was cut short. By name, because the second place is
+     * inside the first.
+     */
+    fun clearFiles() {
+        files.listFiles()?.forEach { if (it.name.startsWith("state-")) it.delete() }
+        username?.let { ChatStore(files, it).delete() }
+        runCatching { CodeFile(noBackup).remove() }
+    }
+
+    /** Then the settings, and the note with them, in one write. What is the app's, and no account's, stays. */
+    fun clearSettings() {
+        settings.edit().apply { (settings.all.keys - APP_WIDE).forEach { remove(it) } }.commit()
+    }
+
+    /** It is for another organisation than the app's own, whose code comes first. */
+    val asks get() = settings.getBoolean("asks", false)
+
+    fun use() = AccountPlace(context, false).settings.edit().putBoolean("second", second).commit()
+
+    companion object {
+        /** Kept beside the first account's settings. */
+        private val APP_WIDE = setOf("second", "push", "askedNotify", "said", "forgetPush")
+
+        /** The one in use. */
+        fun current(context: Context) =
+            AccountPlace(context, AccountPlace(context, false).settings.getBoolean("second", false))
+    }
+}
+
+/**
  * Where the code is kept: private to the app and never in a backup, like the
  * SDK's own files.
  */
@@ -47,6 +112,12 @@ class CodeFile(folder: File) {
     fun save(code: String) {
         tmp.writeText(code)
         if (!tmp.renameTo(file)) throw IOException("the code was not kept")
+    }
+
+    /** Throws [IOException] if it is still there. */
+    fun remove() {
+        tmp.delete()
+        if (!file.delete() && file.exists()) throw IOException("the code is still kept")
     }
 }
 

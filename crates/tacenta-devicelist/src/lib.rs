@@ -42,8 +42,8 @@ pub use list::{
 };
 pub use published::{MAX_LOG, Publish, Published, Step};
 pub use sig::{
-    Label, SIG_LEN, SignError, Signer, password_message, provision_message, signature_from_der,
-    verify,
+    Label, SIG_LEN, SignError, Signer, delete_message, password_message, provision_message,
+    signature_from_der, verify,
 };
 pub use words::{RecoveryKey, RecoveryWords, SEED_LEN, WORD_COUNT, WordsError};
 

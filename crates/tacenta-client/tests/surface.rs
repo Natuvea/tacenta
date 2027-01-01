@@ -213,6 +213,7 @@ fn the_kind_names_are_the_manifests_typescript_column() {
         ErrorKind::WeakPassword,
         ErrorKind::SignUpRefused,
         ErrorKind::SignInRefused,
+        ErrorKind::AccountDeleted,
         ErrorKind::IdentityMismatch,
         ErrorKind::NotFound,
         ErrorKind::RateLimited,

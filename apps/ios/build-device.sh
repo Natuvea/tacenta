@@ -7,6 +7,7 @@
 # Usage: TEAM=<team id> PROFILE=<path to .mobileprovision> DEVICE=<id> ./build-device.sh
 #        SIM=<simulator udid> ./build-device.sh      (the simulator; no profile)
 #        SIM=none ./build-device.sh                  (build for it, install nowhere)
+# BUNDLE names another app, to leave one that holds an account as it is.
 # TACENTA_API_KEY and TACENTA_SERVER (default tacenta.com) go into the
 # app's Info.plist. Without a key the app asks for the organisation's code.
 # For the dev server: TACENTA_SERVER=localhost:4780.
@@ -23,7 +24,7 @@ fi
 ffi="$dist/TacentaFFI.xcframework/$slice"
 app="$out/TacentaChat.app"
 sdk=$(xcrun --sdk "$platform" --show-sdk-path)
-bundle=com.natuvea.tacenta.chat
+bundle=${BUNDLE:-com.natuvea.tacenta.chat}
 rm -rf "$out"; mkdir -p "$app" "$out/mod"
 
 echo "==> The Tacenta module"
@@ -74,6 +75,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>MinimumOSVersion</key><string>16.0</string>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 <key>UILaunchScreen</key><dict/>
+<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
 <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 <key>NSCameraUsageDescription</key><string>The camera reads codes, and takes a picture for behind a chat if you ask.</string>
@@ -82,7 +84,7 @@ cat > "$app/Info.plist" <<PLIST
 <key>NSFaceIDUsageDescription</key><string>Your face unlocks your account key, which never leaves this phone.</string>
 </dict></plist>
 PLIST
-cp TacentaChat/PrivacyInfo.xcprivacy "$root"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES,tooling/notices/MPL-SOURCE-OFFER.txt} "$app/"
+cp TacentaChat/PrivacyInfo.xcprivacy ../policy.json "$root"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES,tooling/notices/MPL-SOURCE-OFFER.txt} "$app/"
 if [ -n "${SIM:-}" ]; then
   codesign --force --sign - --timestamp=none "$app"
   [ "$SIM" = none ] && { echo "==> Built: $app"; exit 0; }

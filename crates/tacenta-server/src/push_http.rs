@@ -11,11 +11,14 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, RSA_PKCS1_SHA256, RsaKeyPair,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tacenta_relay::{Platform, PushToken};
+use tokio::time::Instant;
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -44,7 +47,7 @@ fn jwt(header: &str, claims: &str, sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>) 
 /// HTTPS with HTTP/2 negotiated, or HTTP/2 with no TLS for a local test
 /// service (`http://`).
 fn client(base: &str) -> reqwest::Client {
-    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    let builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
     let builder = if base.starts_with("http://") {
         builder.http2_prior_knowledge()
     } else {
@@ -53,18 +56,115 @@ fn client(base: &str) -> reqwest::Client {
     builder.build().expect("an HTTP client builds")
 }
 
-async fn post(
-    client: &reqwest::Client,
-    request: PushRequest,
-    bearer: &str,
-) -> Option<(u16, String)> {
+/// A service's status and body, or `None` if no answer came.
+type Answer = Option<(u16, String)>;
+
+/// Where a line for the server's log goes.
+type Log = dyn Fn(&str) + Send + Sync;
+
+/// How long until the same line is said again.
+const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
+
+/// Says in the log that a push service did not take a wake: each failure as
+/// it first comes, and the same line at most once an hour, so that one phone
+/// that always fails does not fill the log. A line names the service, the
+/// status and the service's own word for the reason; never a token, a key or
+/// an account.
+struct Trouble {
+    service: &'static str,
+    /// The lines of the last hour, and when each was said.
+    said: Mutex<HashMap<String, Instant>>,
+    log: Mutex<Arc<Log>>,
+}
+
+impl Trouble {
+    fn new(service: &'static str) -> Trouble {
+        Trouble {
+            service,
+            said: Mutex::default(),
+            log: Mutex::new(Arc::new(|line| eprintln!("tacenta-server: {line}"))),
+        }
+    }
+
+    fn failed(&self, answer: &Answer) -> Sent {
+        let service = self.service;
+        let line = match answer {
+            None => format!("a wake got no answer from {service}: a network failure"),
+            Some((status, body)) => {
+                let what = if (400..500).contains(status) {
+                    "refused a wake"
+                } else {
+                    "could not take a wake"
+                };
+                let word = reason(body).map(|word| format!(" {word}"));
+                format!("{service} {what}: {status}{}", word.unwrap_or_default())
+            }
+        };
+        let new = {
+            let mut said = self.said.lock().expect("push mutex poisoned");
+            said.retain(|_, at| at.elapsed() < SAY_AGAIN);
+            let new = !said.contains_key(&line);
+            if new {
+                said.insert(line.clone(), Instant::now());
+            }
+            new
+        };
+        if new {
+            let log = self.log.lock().expect("push mutex poisoned").clone();
+            log(&line);
+        }
+        Sent::Failed
+    }
+}
+
+/// The one word a service gives as its reason. Anything but at most 40
+/// letters and `_` is left out, so that nothing it repeats gets into the log.
+fn reason(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = &body["error"];
+    let code = details(error).find_map(|detail| detail["errorCode"].as_str());
+    // Apple's, Google's for the key, Google's for a wake: its push service's
+    // own code, or else the general one.
+    let word = body["reason"]
+        .as_str()
+        .or(error.as_str())
+        .or(code)
+        .or(error["status"].as_str())?;
+    let short = (1..=40).contains(&word.len())
+        && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+    short.then(|| word.to_owned())
+}
+
+/// The details of Google's `error`.
+fn details(error: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    error["details"].as_array().into_iter().flatten()
+}
+
+/// Whether Google's answer to a request it calls invalid blames the phone's
+/// token: by the field, or in the words Google documents, which come with no
+/// field. Anything else is wrong with what is sent to every phone.
+fn blames_token(body: &str) -> bool {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &body["error"];
+    error["message"] == "The registration token is not a valid FCM registration token"
+        || details(error)
+            .filter_map(|detail| detail["fieldViolations"].as_array())
+            .flatten()
+            .any(|violation| violation["field"] == "message.token")
+}
+
+async fn post(client: &reqwest::Client, request: PushRequest, bearer: &str) -> Answer {
     let mut builder = client
         .post(&request.url)
         .header("authorization", format!("bearer {bearer}"));
     for (name, value) in request.headers {
         builder = builder.header(name, value);
     }
-    let response = builder.body(request.body).send().await.ok()?;
+    answer(builder.body(request.body)).await
+}
+
+async fn answer(request: reqwest::RequestBuilder) -> Answer {
+    let response = request.send().await.ok()?;
     let status = response.status().as_u16();
     Some((status, response.text().await.unwrap_or_default()))
 }
@@ -81,6 +181,7 @@ pub struct Apns {
     /// The provider token and when it was made: Apple takes one for an
     /// hour and refuses one made again within 20 minutes.
     bearer: Mutex<Option<(String, u64)>>,
+    trouble: Trouble,
 }
 
 impl Apns {
@@ -100,7 +201,14 @@ impl Apns {
             key,
             client: client(base),
             bearer: Mutex::new(None),
+            trouble: Trouble::new("Apple"),
         })
+    }
+
+    /// Give what it would log to `log`, for tests.
+    #[doc(hidden)]
+    pub fn set_log(&self, log: Arc<Log>) {
+        *self.trouble.log.lock().expect("push mutex poisoned") = log;
     }
 
     fn bearer(&self, now: u64) -> Option<String> {
@@ -128,14 +236,16 @@ impl PushSink for Apns {
         Box::pin(async move {
             let now = now_secs();
             let Some(bearer) = self.bearer(now) else {
-                return Sent::Failed;
+                return self.trouble.failed(&None);
             };
             let request = apns_request(&self.base, &self.topic, token, now);
             match post(&self.client, request, &bearer).await {
                 Some((200, _)) => Sent::Delivered,
                 Some((410, _)) => Sent::Gone,
+                // Not DeviceTokenNotForTopic: a wrong topic setting gets that
+                // for every phone, and would drop everyone's token.
                 Some((400, body)) if body.contains("BadDeviceToken") => Sent::Gone,
-                _ => Sent::Failed,
+                answer => self.trouble.failed(&answer),
             }
         })
     }
@@ -151,6 +261,7 @@ pub struct Fcm {
     client: reqwest::Client,
     /// The OAuth access token and when it stops working.
     access: Mutex<Option<(String, u64)>>,
+    trouble: Trouble,
 }
 
 impl Fcm {
@@ -168,14 +279,22 @@ impl Fcm {
             key,
             client: client(base),
             access: Mutex::new(None),
+            trouble: Trouble::new("Google"),
         })
     }
 
-    async fn access(&self, now: u64) -> Option<String> {
+    /// Give what it would log to `log`, for tests.
+    #[doc(hidden)]
+    pub fn set_log(&self, log: Arc<Log>) {
+        *self.trouble.log.lock().expect("push mutex poisoned") = log;
+    }
+
+    /// The access token, or what Google answered in place of one.
+    async fn access(&self, now: u64) -> Result<String, Answer> {
         if let Some((token, until)) = &*self.access.lock().expect("push mutex poisoned")
             && now + 5 * 60 < *until
         {
-            return Some(token.clone());
+            return Ok(token.clone());
         }
         let header = r#"{"alg":"RS256","typ":"JWT"}"#;
         let claims = format!(
@@ -190,39 +309,48 @@ impl Fcm {
                 .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), m, &mut sig)
                 .ok()?;
             Some(sig)
-        })?;
-        let response = self
+        })
+        .ok_or(None)?;
+        let request = self
             .client
             .post(&self.token_uri)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!(
                 "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
-            ))
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let answer: serde_json::Value = serde_json::from_str(&response.text().await.ok()?).ok()?;
-        let token = answer.get("access_token")?.as_str()?.to_owned();
-        let lasts = answer.get("expires_in")?.as_u64()?;
+            ));
+        let answer = answer(request).await;
+        let issued = match &answer {
+            Some((200, body)) => access_token(body),
+            _ => None,
+        };
+        let Some((token, lasts)) = issued else {
+            return Err(answer);
+        };
         *self.access.lock().expect("push mutex poisoned") = Some((token.clone(), now + lasts));
-        Some(token)
+        Ok(token)
     }
+}
+
+/// The access token in Google's answer, and how many seconds it lasts.
+fn access_token(body: &str) -> Option<(String, u64)> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let token = body.get("access_token")?.as_str()?.to_owned();
+    Some((token, body.get("expires_in")?.as_u64()?))
 }
 
 impl PushSink for Fcm {
     fn send<'a>(&'a self, token: &'a str) -> Pin<Box<dyn Future<Output = Sent> + Send + 'a>> {
         Box::pin(async move {
-            let Some(access) = self.access(now_secs()).await else {
-                return Sent::Failed;
+            let access = match self.access(now_secs()).await {
+                Ok(access) => access,
+                Err(answer) => return self.trouble.failed(&answer),
             };
             let request = fcm_request(&self.base, &self.project, token);
             match post(&self.client, request, &access).await {
                 Some((200, _)) => Sent::Delivered,
                 Some((404, body)) if body.contains("UNREGISTERED") => Sent::Gone,
-                _ => Sent::Failed,
+                Some((400, body)) if blames_token(&body) => Sent::Gone,
+                answer => self.trouble.failed(&answer),
             }
         })
     }
@@ -293,5 +421,40 @@ impl PushSink for Recording {
             self.sent.lock().expect("push mutex poisoned").push(request);
             Sent::Delivered
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same line comes at most once an hour, whatever fails or goes
+    /// between, and a different one at once.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_failure_is_said_once_an_hour() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let trouble = Trouble::new("Google");
+        let to = lines.clone();
+        *trouble.log.lock().unwrap() =
+            Arc::new(move |line: &str| to.lock().unwrap().push(line.to_owned()));
+        let one = Some((
+            403,
+            r#"{"error":{"status":"PERMISSION_DENIED"}}"#.to_owned(),
+        ));
+        let other = Some((503, String::new()));
+        for _ in 0..60 {
+            trouble.failed(&one);
+            trouble.failed(&other);
+            tokio::time::advance(Duration::from_secs(59)).await;
+        }
+        let both = [
+            "Google refused a wake: 403 PERMISSION_DENIED",
+            "Google could not take a wake: 503",
+        ];
+        assert_eq!(*lines.lock().unwrap(), both);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        trouble.failed(&one);
+        trouble.failed(&one);
+        assert_eq!(*lines.lock().unwrap(), [both[0], both[1], both[0]]);
     }
 }

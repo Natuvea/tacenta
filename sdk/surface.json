@@ -48,6 +48,24 @@
           "gap": "Phone only."
         },
         {
+          "name": "appOpened",
+          "about": "For the other account an app keeps on the phone, with no client open: the same as Devices.appOpened, from what is kept, and nothing else.",
+          "rust": "Tenant::app_opened",
+          "typescript": null,
+          "swift": "Tenant.appOpened",
+          "kotlin": "Tenant.appOpened",
+          "gap": "Phone only."
+        },
+        {
+          "name": "deletionNoticeShown",
+          "about": "For the other account an app keeps on the phone, with no client open: the same as Devices.deletionNoticeShown, from what is kept, and nothing else.",
+          "rust": "Tenant::deletion_notice_shown",
+          "typescript": null,
+          "swift": "Tenant.deletionNoticeShown",
+          "kotlin": "Tenant.deletionNoticeShown",
+          "gap": "Phone only."
+        },
+        {
           "name": "signInComputer",
           "about": "Sign a computer in for its phone to add: a code for the phone to scan and six numbers to compare, or the client if the phone added it before and its state was kept.",
           "rust": "Tenant::sign_in_computer",
@@ -185,6 +203,33 @@
           "typescript": "Contacts.list",
           "swift": "ContactChecks.list",
           "kotlin": "ContactChecks.list"
+        },
+        {
+          "name": "block",
+          "about": "Block someone checked: nothing of theirs is shown, nothing goes to them, and they are not told.",
+          "rust": "ContactChecks::block",
+          "typescript": null,
+          "swift": "ContactChecks.block",
+          "kotlin": "ContactChecks.block",
+          "gap": "Phone only. The computer's list leaves out whom the phone blocked."
+        },
+        {
+          "name": "unblock",
+          "about": "Undo a block: they are checked as they were.",
+          "rust": "ContactChecks::unblock",
+          "typescript": null,
+          "swift": "ContactChecks.unblock",
+          "kotlin": "ContactChecks.unblock",
+          "gap": "Phone only. The computer's list leaves out whom the phone blocked."
+        },
+        {
+          "name": "remove",
+          "about": "Forget someone checked: nothing of theirs is shown, and to talk again both check each other again.",
+          "rust": "ContactChecks::remove",
+          "typescript": null,
+          "swift": "ContactChecks.remove",
+          "kotlin": "ContactChecks.remove",
+          "gap": "Phone only. The computer's list leaves out whom the phone removed."
         }
       ]
     },
@@ -270,6 +315,42 @@
           "swift": "Devices.newWords",
           "kotlin": "Devices.newWords",
           "gap": "Phone only."
+        },
+        {
+          "name": "deleteAccount",
+          "about": "On the phone: delete the account for good, by the account key, the password or the secret words. What the phone kept is wiped, and the username is never given out again.",
+          "rust": "Devices::delete_account",
+          "typescript": null,
+          "swift": "Devices.deleteAccount",
+          "kotlin": "Devices.deleteAccount",
+          "gap": "Phone only."
+        },
+        {
+          "name": "appOpened",
+          "about": "On the phone, each time a person opens the app: stop a request to delete the account made on the web page. Says whether the person must be told.",
+          "rust": "Devices::app_opened",
+          "typescript": null,
+          "swift": "Devices.appOpened",
+          "kotlin": "Devices.appOpened",
+          "gap": "Phone only."
+        },
+        {
+          "name": "deletionNoticeShown",
+          "about": "On the phone: the person was told that a request to delete the account was stopped.",
+          "rust": "Devices::deletion_notice_shown",
+          "typescript": null,
+          "swift": "Devices.deletionNoticeShown",
+          "kotlin": "Devices.deletionNoticeShown",
+          "gap": "Phone only."
+        },
+        {
+          "name": "deletionState",
+          "about": "On the phone, for an app woken in the background: whether a request to delete the account waits, and its day. Does not count as opening the app.",
+          "rust": "Devices::deletion_state",
+          "typescript": null,
+          "swift": "Devices.deletionState",
+          "kotlin": "Devices.deletionState",
+          "gap": "Phone only."
         }
       ]
     },
@@ -312,6 +393,7 @@
     "ffi": {
       "about": "Keyed by export: `Object.method` for a method or constructor, a bare name for a free function.",
       "KeepState.new": "builds signIn's keep argument from a sink and a store; not a call on the client",
+      "KeepState.is_wiped": "whether the SDK wiped what is kept, for an app that stopped while it deleted the account (decision 0177); not a call on the client",
       "file_state_sink": "the ready-made file sink a KeepState takes; a helper, not a client call",
       "touch_id_store": "the Mac computer's store a KeepState takes (the Rust head's TouchIdStore, finger on Touch ID); a helper, not a client call; deviceNotSecureEnough on any other platform",
       "Client.awaiting_receipt": "built only with the harness feature, for the cross-language harness; never in a release",
@@ -419,6 +501,14 @@
         "typescript": "\"signInRefused\"",
         "swift": "ClientError.SignInRefused",
         "kotlin": "ClientException.SignInRefused"
+      },
+      {
+        "name": "AccountDeleted",
+        "about": "This account was deleted, and nobody can use its username again. If this phone asked for it, the SDK has wiped what it saved here: clear the account from your app. If not, the SDK has changed nothing: say that the account was deleted, and let the person clear it. Never clear it by yourself, as this is only the server's word.",
+        "rust": "ErrorKind::AccountDeleted",
+        "typescript": "\"accountDeleted\"",
+        "swift": "ClientError.AccountDeleted",
+        "kotlin": "ClientException.AccountDeleted"
       },
       {
         "name": "IdentityMismatch",

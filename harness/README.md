@@ -17,7 +17,9 @@ ordered pair of heads is checked for exactly-once, in-order delivery through:
    that stayed signed in through the restart still reaches the receiver.
 
 Every pair also runs the phone scenarios: checking friends, adding, keeping
-and removing a computer, moving to a new phone, and the password. In one of
+and removing a computer, moving to a new phone, the password, and, with a
+Rust, Swift or Kotlin phone, deleting the account. A request made on the web page
+needs accounts in PostgreSQL (below), and without them is left out. In one of
 them the first head is a person's phone and the second their computer: what
 either sends shows on the other as a `sent` item, once and under the id `send`
 returned, and the friend has it once. Elsewhere `run.mjs` sets `sent` and
@@ -65,7 +67,7 @@ node harness/run.mjs --restart              # with the server restart
 node harness/run.mjs --kill                 # and a server killed without warning
 node harness/run.mjs --sweep                # cut at 64 points on each stream (slow)
 node harness/run.mjs --app-crash            # and an app that dies before saving what it was handed
-# Accounts on PostgreSQL: build the server and gateway with --features postgres, then
+# Accounts on PostgreSQL, and requests to delete one: build the server and gateway with --features postgres, then
 TACENTA_DATABASE_URL=postgres://... node harness/run.mjs --restart
 ```
 

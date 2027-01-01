@@ -10,6 +10,11 @@
 //!   without the feature) the gateway shares no accounts with the server, and
 //!   refuses to create tenants or manage their keys (`503`,
 //!   `no_shared_accounts`). The rest works, for development.
+//! - `GATEWAY_ACCOUNT_DELETION` — `on` takes requests to delete an account
+//!   (`POST /v1/account/delete`, decision 0177; default: off, and the path
+//!   answers `404`). The server carries them out only with
+//!   `TACENTA_ACCOUNT_DELETION=on`. Turn it on only once the app in use says
+//!   when it is opened and warns of a request.
 //! - `GATEWAY_SERVICE_HOST` — the host the service document names for the four
 //!   TCP services. Unset means a development gateway publishing loopback
 //!   without TLS. `GATEWAY_SERVICE_TLS` — `web-pki` (the default once a host
@@ -63,6 +68,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         state.without_accounts()
     };
+    let deletion = std::env::var("GATEWAY_ACCOUNT_DELETION")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"));
+    let state = if deletion {
+        state.with_account_deletion()
+    } else {
+        state
+    };
     let router = app(state, &origins);
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -75,6 +87,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         service.ws.as_deref().unwrap_or("not offered"),
         upstream_host.as_deref().unwrap_or("the document's hosts")
     );
+    if deletion {
+        eprintln!("tacenta-gateway: takes requests to delete an account");
+    }
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await?;

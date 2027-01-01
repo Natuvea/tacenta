@@ -25,6 +25,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use rand::{RngCore as _, TryRngCore as _};
 use sha2::{Digest, Sha256};
 
+mod deletion;
 mod id;
 mod persist;
 #[cfg(feature = "postgres")]
@@ -32,6 +33,7 @@ pub mod pg;
 mod protocol;
 mod ratelimit;
 mod store;
+pub use deletion::{DeletionRequested, DeletionState, PendingDeletion, split_handle};
 pub use protocol::{
     AccountRequest, AccountResponse, SignupReason, decode_account_request, decode_account_response,
     encode_account_request, encode_account_response,
@@ -196,6 +198,18 @@ struct UserRecord {
     tenant: TenantId,
     username: String,
     password_hash: String,
+    /// Whether the account's app has ever said that a person opened it
+    /// (decision 0177).
+    says_opened: bool,
+    /// The deletion asked for on the web page, if any (decision 0177).
+    deletion: Option<DeletionRow>,
+}
+
+/// A web request to delete an account (decision 0177): the day it falls due,
+/// in days since the Unix epoch, and whether opening the app stopped it.
+struct DeletionRow {
+    due: u64,
+    stopped: bool,
 }
 
 struct ApiKeyRecord {
@@ -216,6 +230,9 @@ pub struct Accounts {
     // hold several (rotation): the map is keyed by key, not by tenant.
     api_keys: HashMap<[u8; 32], ApiKeyRecord>,
     users: HashMap<(TenantId, String), UserRecord>,
+    // The names of deleted accounts, which nobody can take again, each with
+    // the hashes of its devices' public keys (decision 0177).
+    retired: HashMap<(TenantId, String), deletion::DeviceKeyHashes>,
     // sha256(session token) -> (tenant, username, expires_at unix seconds).
     sessions: HashMap<[u8; 32], (TenantId, String, u64)>,
     // Failed-sign-in throttle, keyed by (tenant, identifier).
@@ -435,17 +452,21 @@ impl Accounts {
         if recent.len() >= cap {
             return Err(SignupError::RateLimited);
         }
-        if self.users.contains_key(&(tenant.clone(), username.clone())) {
+        let name = (tenant.clone(), username.clone());
+        // A retired name is refused as a taken one (decision 0177).
+        if self.users.contains_key(&name) || self.retired.contains_key(&name) {
             return Err(SignupError::UsernameTaken);
         }
         recent.push_back(now);
 
         self.users.insert(
-            (tenant.clone(), username.clone()),
+            name,
             UserRecord {
                 tenant: tenant.clone(),
                 username: username.clone(),
                 password_hash: hash_password(password),
+                says_opened: false,
+                deletion: None,
             },
         );
         Ok(User {

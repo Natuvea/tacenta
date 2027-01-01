@@ -32,6 +32,8 @@ import uniffi.tacenta_ffi.Client
 import uniffi.tacenta_ffi.ClientException
 import uniffi.tacenta_ffi.ContactChecks
 import uniffi.tacenta_ffi.Content
+import uniffi.tacenta_ffi.DeleteWith
+import uniffi.tacenta_ffi.DeletionState
 import uniffi.tacenta_ffi.Devices
 import uniffi.tacenta_ffi.Incoming
 import uniffi.tacenta_ffi.Messages
@@ -51,7 +53,7 @@ class AppModelTest {
     private val crashes: MutableList<Throwable> = Collections.synchronizedList(mutableListOf())
     private var before: Thread.UncaughtExceptionHandler? = null
     private val phone by lazy { FakePhone(folder.root) }
-    private val model by lazy { AppModel(phone, "tct_" + "0".repeat(64)) }
+    private val model by lazy { AppModel(phone, "tct_" + "0".repeat(64)).apply { mayNotify = phone::mayNotify } }
     private val client = FakeClient()
 
     /** On a phone, an exception that nothing catches closes the app. */
@@ -226,6 +228,59 @@ class AppModelTest {
         assertTrue(kept().getValue("t/sam").muted)
     }
 
+    @Test fun aFriendCanBeBlockedAndUnblocked() = runBlocking {
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
+        open()
+        main { model.setBlocked("t/sam", true) }
+        assertTrue(main { model.isBlocked("t/sam") })
+        main { model.setBlocked("t/sam", false) }
+        assertFalse(main { model.isBlocked("t/sam") })
+        client.refuses = true
+        assertTrue(runCatching { main { model.setBlocked("t/sam", true) } }.exceptionOrNull() is ClientException.State)
+        assertFalse(main { model.isBlocked("t/sam") })
+    }
+
+    @Test fun aLookFromBeforeABlockDoesNotUndoIt() = runBlocking {
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
+        open()
+        until("the first look") { client.looks > 0 }
+        val late = CompletableDeferred<Unit>()
+        client.lateList = late
+        val look = launch(Dispatchers.Main) { model.refresh() }
+        until("the look has its list") { client.lateList == null }
+        main { model.setBlocked("t/sam", true) }
+        late.complete(Unit)
+        look.join()
+        assertTrue(main { model.isBlocked("t/sam") })
+    }
+
+    @Test fun aDeletedFriendIsGoneWithTheChat() = runBlocking {
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
+        open()
+        says("t/sam", "hi")
+        until("it is there") { lines("t/sam").isNotEmpty() }
+        client.refuses = true
+        main { model.deleteFriend("t/sam") }
+        assertTrue(main { model.friends.isEmpty() && "t/sam" !in model.chats })
+        assertFalse("t/sam" in kept())
+    }
+
+    @Test fun theTermsAreAskedOnceForEachAccountAndVersion() = runBlocking {
+        val text = File("../../policy.json").readText()
+        fun app(json: String = text) = AppModel(phone, "", policyText = { json })
+        val first = app()
+        assertTrue(main { first.mustAgree })
+        main { first.agree() }
+        assertFalse(main { first.mustAgree || app().mustAgree })
+        val next = org.json.JSONObject(text).run { put("version", getInt("version") + 1) }.toString()
+        assertTrue(main { app(next).mustAgree })
+        // The account leaves: the next one here agrees anew.
+        client.profile = profile(moved = true)
+        open()
+        until("the account left") { model.phase == AppModel.Phase.SIGNED_OUT }
+        assertTrue(main { app().mustAgree })
+    }
+
     @Test fun aPinnedChatStaysOnTop() = runBlocking {
         open()
         says("t/sam", "first")
@@ -314,7 +369,7 @@ class AppModelTest {
 
     @Test fun friendsShowBeforeTheRestOfALook() = runBlocking {
         val slow = CompletableDeferred<Unit>()
-        client.friends = listOf(Checked("t/sam", null, null, null, false))
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
         client.slowProfile = slow
         var shown = 0
         main { model.onChange = { shown = maxOf(shown, model.friends.size) } }
@@ -379,6 +434,7 @@ class AppModelTest {
     /** Asking for the next item tells the SDK, and so the sender, that the message is stored. */
     @Test fun aFriendsMessageIsNotTakenUntilItIsKept() = runBlocking {
         open()
+        until("the loop runs") { client.asked == 1 }
         fillPhone()
         val asked = client.asked
         client.incoming.add(Incoming.Message("t/sam", Content.Text("hi"), "x"))
@@ -486,6 +542,85 @@ class AppModelTest {
         assertTrue(main { lines("t/sam").last() }.startsWith("sam has a new phone"))
     }
 
+    /** Google's token, once the app has looked for one: this build has no Firebase, and the line under the switch says so. */
+    private suspend fun gotToken() {
+        until("there is none yet") { model.pushProblem != null }
+        model.gotPushToken("a token from Google")
+    }
+
+    /** They may have gone off with no connection, or for an account that was not open. */
+    @Test fun atEachConnectTheServerHearsOnceThatAlertsAreOff() = runBlocking {
+        main { model.setPush(false) }
+        client.pushFails = ClientException.Network("lost")
+        open()
+        until("it was tried") { client.pushed.size == 1 }
+        for (connects in 2..3) {
+            main { model.wentToBackground(); model.cameToForeground() }
+            until("it is told again") { client.pushed.size == connects }
+            client.pushFails = null
+        }
+        delay(100)
+        assertEquals(listOf(null, null, null), client.pushed.toList())
+        assertNull(main { model.pushProblem })
+        // Not while they are on.
+        main { model.setPush(true) }
+        gotToken()
+        until("the token") { client.pushed.size == 4 }
+        main { model.wentToBackground(); model.cameToForeground() }
+        until("connected again") { client.pushed.size == 5 }
+        assertEquals(List(2) { "a token from Google" }, client.pushed.drop(3).map { it?.token })
+    }
+
+    /** Turned off and on again, or on and off, before the server has heard the first. */
+    @Test fun theServerEndsWithWhatThePersonChoseLast() = runBlocking {
+        open()
+        gotToken()
+        until("the server has it") { client.pushNow != null }
+        for (on in listOf(true, false)) {
+            val before = client.pushed.size
+            val slow = CompletableDeferred<Unit>()
+            client.slowPush = slow
+            model.scope.launch { model.setPush(!on) }
+            until("the first is slow to arrive") { client.pushed.size == before + 1 }
+            client.slowPush = null
+            model.scope.launch { model.setPush(on) }
+            delay(50)
+            slow.complete(Unit)
+            until("both arrived") { client.arrived.get() == before + 2 }
+            assertEquals("alerts on: $on", on, client.pushNow != null)
+        }
+    }
+
+    /** What the server says of the token is for the line under the switch, and only while alerts are on. */
+    @Test fun withAlertsOffNothingIsSaidOfTheToken() = runBlocking {
+        open()
+        client.pushFails = ClientException.InvalidArgument("this device cannot be woken by push")
+        gotToken()
+        until("it is said") { model.pushProblem?.contains("this server") == true }
+        val slow = CompletableDeferred<Unit>()
+        client.slowPush = slow
+        var shown: String? = "not yet"
+        model.onChange = { shown = model.pushProblem }
+        val off = model.scope.launch { model.setPush(false) }
+        until("off is slow to arrive") { client.pushed.last() == null }
+        assertNull("gone at once", main { shown })
+        slow.complete(Unit)
+        off.join()
+        assertNull(main { model.pushProblem })
+        // Refused only after they went off.
+        val late = CompletableDeferred<Unit>()
+        client.slowPush = late
+        main { model.setPush(true) }
+        until("the token is on its way") { client.pushed.last() != null }
+        val before = client.arrived.get()
+        val last = model.scope.launch { model.setPush(false) }
+        until("they are off") { !model.pushOn }
+        late.complete(Unit)
+        last.join()
+        until("both answered") { client.arrived.get() == before + 2 }
+        assertNull(main { model.pushProblem })
+    }
+
     // The account leaves
 
     @Test fun aLateAlertForTheLastAccountDoesNotReachTheNext() = runBlocking {
@@ -508,20 +643,24 @@ class AppModelTest {
 
     @Test fun aLatePushAnswerForTheLastAccountDoesNotReachTheNext() = runBlocking {
         client.slowPush = CompletableDeferred()
-        model.gotPushToken("a token from Google")
         open()
+        model.gotPushToken("a token from Google")
         until("the first look") { client.looks > 0 }
+        until("the token is on its way") { client.pushed.isNotEmpty() }
         client.profile = profile(moved = true)
         main { model.refresh() }
+        // Also not for a moment, until the server answers the next one.
+        var said: String? = null
+        model.onChange = { model.pushProblem?.let { said = it } }
         open("carl", FakeClient())
         client.slowPush!!.completeExceptionally(ClientException.State("the client is shut down"))
         delay(200)
-        assertNull(main { model.pushProblem })
+        assertNull(main { said })
     }
 
     @Test fun theNextAccountSeesNothingOfTheLast() = runBlocking {
         client.profile = profile(computer = Address("t/anna", 2u), renewalDue = true, backup = BackupState.DUE)
-        client.friends = listOf(Checked("t/sam", null, null, null, false))
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
         open()
         until("the first look") { model.renewalDue && model.friends.size == 1 }
         main { model.openUser = "t/sam"; model.openChat("t/sam"); model.setCopiesMissing(true) }
@@ -548,7 +687,7 @@ class AppModelTest {
         folder.root.resolve("chats-anna.json.tmp").writeText("PRIVATE")
         client.profile = profile(moved = true)
         main { model.refresh() }
-        assertEquals(emptyList<String>(), folder.root.list()!!.toList())
+        assertEquals(emptyList<String>(), folder.root.walk().filter { it.isFile }.map { it.name }.toList())
     }
 
     @Test fun aLateAnswerForTheLastAccountDoesNotReachTheNext() = runBlocking {
@@ -556,7 +695,7 @@ class AppModelTest {
         until("the first look") { client.looks > 0 }
         // Two looks at once: the first finds that the account moved.
         val slow = CompletableDeferred<Unit>()
-        client.friends = listOf(Checked("t/sam", null, null, null, false))
+        client.friends = listOf(Checked("t/sam", null, null, null, false, false))
         client.slowList = slow
         val late = model.scope.launch { model.refresh() }
         until("the late look waits") { client.waiting }
@@ -579,11 +718,13 @@ internal fun profile(
 ) = Profile(moved, computer, null, renewalDue, backup, false)
 
 /** The SDK's client, answering from memory. */
-internal class FakeClient : Client(NoPointer) {
+internal class FakeClient(private val me: String = "t/anna") : Client(NoPointer) {
     val log = CopyOnWriteArrayList<String>()
     val incoming = ConcurrentLinkedQueue<Incoming>()
     val alerts = CopyOnWriteArrayList<Alert>()
     @Volatile var friends = listOf<Checked>()
+    /** Blocking fails. */
+    @Volatile var refuses = false
     @Volatile var profile = profile()
     @Volatile var sent = 0
     /** Who each message went to. */
@@ -596,6 +737,8 @@ internal class FakeClient : Client(NoPointer) {
     val looks get() = looked.get()
     @Volatile var slowResume = 0L
     @Volatile var slowList: CompletableDeferred<Unit>? = null
+    /** The next list is read now, and given later. */
+    @Volatile var lateList: CompletableDeferred<Unit>? = null
     @Volatile var slowProfile: CompletableDeferred<Unit>? = null
     @Volatile var waiting = false
     @Volatile var slowPush: CompletableDeferred<Unit>? = null
@@ -605,25 +748,49 @@ internal class FakeClient : Client(NoPointer) {
     override fun messages() = object : Messages(NoPointer) {
         override suspend fun next(): Incoming? {
             asked++
-            while (true) incoming.poll()?.let { return it } ?: delay(5)
+            while (true) {
+                gone?.let { throw it }
+                incoming.poll()?.let { return it } ?: delay(5)
+            }
         }
     }
 
     override fun contacts() = object : ContactChecks(NoPointer) {
         override suspend fun list(): List<Checked> {
             slowList?.let { waiting = true; it.await() }
-            return friends
+            val now = friends
+            lateList?.let { lateList = null; it.await() }
+            return now
+        }
+        override suspend fun block(username: String) = set(username, true)
+        override suspend fun unblock(username: String) = set(username, false)
+        /** As the real one: forgotten also when the save fails. */
+        override suspend fun remove(username: String) {
+            friends = friends.filter { it.user != username }
+            if (refuses) throw ClientException.State("full")
+        }
+        private fun set(user: String, on: Boolean) {
+            if (refuses) throw ClientException.State("full")
+            friends = friends.map { if (it.user == user) it.copy(blocked = on) else it }
         }
     }
 
     override fun devices() = object : Devices(NoPointer) {
         override suspend fun profile(): Profile {
             slowProfile?.await()
+            gone?.let { throw it }
             return profile
         }
+        override suspend fun deleteAccount(with: DeleteWith) { hung?.join(); delete(with) }
+        override suspend fun appOpened(): Boolean { log.add("opened"); return opened() }
+        override suspend fun deletionNoticeShown() { log.add("shown"); shown() }
+        override suspend fun deletionState() = deletion
     }
 
-    override suspend fun alerts() = alerts.toList().also { looked.incrementAndGet() }
+    override suspend fun alerts(): List<Alert> {
+        hung?.join()
+        return alerts.toList().also { looked.incrementAndGet() }
+    }
 
     /** As in the SDK, a call that began ends, also if nobody waits for it any more. */
     @OptIn(DelicateCoroutinesApi::class)
@@ -632,26 +799,79 @@ internal class FakeClient : Client(NoPointer) {
         alerts.removeIf { it.id == id }
     }.await()
 
-    override suspend fun send(to: String, content: Content) = "sdk-${++sent}".also { sentTo.add(to) }
-    override fun address() = Address("t/anna", 1u)
-    override suspend fun setPush(push: PushToken?) { slowPush?.await() }
-    override suspend fun pause() { log.add("pause") }
-    override suspend fun resume() { delay(slowResume); log.add("resume") }
-    override suspend fun shutdown() { log.add("shutdown") }
+    /** Every answer about the account is that it was deleted. */
+    @Volatile var gone: ClientException? = null
+    @Volatile var delete: suspend (DeleteWith) -> Unit = {}
+    @Volatile var opened: suspend () -> Boolean = { false }
+    @Volatile var shown: suspend () -> Unit = {}
+    @Volatile var deletion: DeletionState = DeletionState.None
+    /** As the SDK lets go of the account's state. */
+    @Volatile var letsGo: () -> Unit = {}
+    @Volatile var refusesTo: ClientException? = null
+
+    @Volatile var slowSend: CompletableDeferred<Unit>? = null
+    override suspend fun send(to: String, content: Content): String {
+        slowSend?.await()
+        hung?.join()
+        refusesTo?.let { throw it }
+        return "sdk-${++sent}".also { sentTo.add(to) }
+    }
+    override fun address() = Address(me, 1u)
+    /** What the server was told to wake this phone with; null is off. */
+    val pushed = CopyOnWriteArrayList<PushToken?>()
+    /** What it has now, and how many calls were answered. */
+    @Volatile var pushNow: PushToken? = null
+    val arrived = AtomicInteger()
+    @Volatile var pushFails: ClientException? = null
+    @Volatile var paused = false
+    /**
+     * The connection is silent: as in the SDK, a call that waits for the
+     * server ends only when the client is paused, and a send, the alerts
+     * and a deletion wait for it.
+     */
+    @Volatile var silent = false
+    @Volatile private var hung: CompletableDeferred<Unit>? = null
+    /** Such a call is under way. */
+    fun hangs() { hung = CompletableDeferred() }
+    override suspend fun setPush(push: PushToken?) {
+        pushed.add(push)
+        val answer = if (silent) CompletableDeferred<Unit>().also { hung = it } else null
+        try {
+            if (paused) throw ClientException.Network("paused")
+            answer?.await()
+            slowPush?.await()
+            pushFails?.let { throw it }
+            pushNow = push
+        } finally {
+            answer?.complete(Unit)
+            arrived.incrementAndGet()
+        }
+    }
+    override suspend fun pause() {
+        paused = true
+        hung?.completeExceptionally(ClientException.Network("paused"))
+        log.add("pause")
+    }
+    override suspend fun resume() { delay(slowResume); paused = false; log.add("resume") }
+    override suspend fun shutdown() { letsGo(); log.add("shutdown") }
 }
 
 /** Files in [dir], settings in memory, and no notifications. */
 internal class FakePhone(private val dir: File) : ContextWrapper(null) {
-    private val settings = FakePreferences()
+    private val settings = ConcurrentHashMap<String, FakePreferences>()
     override fun getFilesDir() = dir
     override fun getNoBackupFilesDir() = dir.resolve("no-backup").apply { mkdirs() }
-    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = settings
-    /** An alert first asks whether it may show; here it never may. */
+    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+        settings.getOrPut(name) { FakePreferences() }
+    /** An alert first asks whether it may show; here it may not until [allowsAlerts]. */
     @Volatile var alertsTried = 0
-    override fun checkSelfPermission(permission: String): Int {
+    @Volatile var allowsAlerts = false
+    fun mayNotify(): Boolean {
         alertsTried++
-        return PackageManager.PERMISSION_DENIED
+        return allowsAlerts
     }
+    /** As Android 11 and 12 answer for the permission to notify, which they don't know. */
+    override fun checkSelfPermission(permission: String) = PackageManager.PERMISSION_DENIED
     override fun getSystemService(name: String): Any? = null
 }
 
@@ -679,8 +899,11 @@ internal class FakePreferences : SharedPreferences, SharedPreferences.Editor {
     override fun putLong(key: String, value: Long) = put(key, value)
     override fun putFloat(key: String, value: Float) = put(key, value)
     override fun putBoolean(key: String, value: Boolean) = put(key, value)
-    override fun remove(key: String) = put(key, null)
+    @Volatile var removing: (String) -> Unit = {}
+    override fun remove(key: String) = put(key, null).also { removing(key) }
     override fun clear() = apply { kept.clear() }
-    override fun commit() = true
+    /** Nothing more can be written. */
+    @Volatile var full = false
+    override fun commit() = !full
     override fun apply() {}
 }

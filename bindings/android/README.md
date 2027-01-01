@@ -53,7 +53,7 @@ The package is on Maven Central. With `google()` and `mavenCentral()` in
 `settings.gradle.kts`, name it in `app/build.gradle.kts`:
 
 ```kotlin
-implementation("com.tacenta:tacenta-android:2.0.1")
+implementation("com.tacenta:tacenta-android:2.1.0")
 ```
 
 To use one you built, put it in a folder an app can read, `lib/build/maven`
@@ -86,8 +86,8 @@ lives in the Android Keystore, StrongBox where the phone has it, and signs
 after the owner's face or finger. A `Tenant` per tenant signs the phone up
 (`signUp`, then `signIn` at later starts); `client.contacts()` checks friends,
 and a message goes only to someone checked; `client.devices()` adds the
-person's computer, backs the secret words up and moves the account to a new
-phone. Delivery, resends, reconnecting, saving the state and recovering from an
+person's computer, backs the secret words up, moves the account to a new
+phone and deletes it. Delivery, resends, reconnecting, saving the state and recovering from an
 older copy of it happen inside. No host or port appears in an app: the tenant
 discovers the services from the server's document.
 
@@ -185,6 +185,58 @@ with full write access to the app's private storage can put back older copies
 of these files together with an older state; Android gives apps no hardware
 rollback-resistant counter to close that.
 
+## Deleting an account
+
+On the phone, a person can delete their account for good, where the server
+lets them. Where it does not, `deleteAccount` throws `SignInRefused`, as for a
+wrong password. Ask them to confirm first. They prove it is them with a face or
+finger, or with their password or the 13 words if those changed:
+
+```kotlin
+try {
+    client.devices().deleteAccount(DeleteWith.AccountKey(key))
+    // The SDK has wiped what it kept, and the client has stopped.
+    clearChats()
+} catch (e: ClientException.DeviceLockChanged) {
+    // Ask for DeleteWith.Current(password) or DeleteWith.Words(words) instead.
+    askForPasswordOrWords()
+} catch (e: ClientException) {
+    showError(e)
+}
+```
+
+After `Network`, `ServerFailure` or `State` the account may be deleted
+already. The next `signIn` settles it: it signs in, or it wipes what was kept
+and throws `AccountDeleted`. Keep a note in your app before you ask. If the
+note is there when the app starts, `keep.isWiped()` says whether to clear the
+chats.
+
+**`AccountDeleted` on a phone that did not ask is only the server's word**,
+and the SDK has changed nothing. Say that the account was deleted, and let the
+person clear it. Do not start the message loop again. A message to a friend
+who deleted their account is `NotFound`.
+
+A server may also let somebody who knows the password ask on a web page. The
+account is then deleted after 30 days, unless the person opens the app. So each
+time they open it (not when a push wakes it), call `appOpened` for every account
+the app keeps. For the account that is not open, `Tenant` has the same call:
+
+```kotlin
+if (client.devices().appOpened()) {
+    showNotice("Someone who knows your password asked to delete this account. Opening the app stopped it.")
+    client.devices().deletionNoticeShown()
+}
+// The other account on this phone:
+val owed = otherTenant.appOpened("alice", otherKeep)
+```
+
+If `owed` is true, show the notice and call `deletionNoticeShown` on that
+`Tenant`.
+
+If a call fails, make it again, at the latest when the app is next opened. An
+app woken in the background asks `deletionState()`, which stops nothing. If it
+is `DeletionState.Waiting`, show an alert that asks the person to open the app.
+
 ## What a message carries
 
 A message carries one kind of content, and the server cannot
@@ -274,7 +326,7 @@ calls.
 
 On a phone, call `pause()` when the app goes to the background and `resume()`
 when it comes back or a push wakes it. Paused, the phone counts as gone, so
-the server wakes it by push; the flow waits quietly, a message for which
+a server that sends push wakes it (hosted Tacenta does not yet); the flow waits quietly, a message for which
 `send` returned is kept until `resume()`, and a step the person has not finished
 (a check, a backup, a link) goes on afterwards. The first message to a friend
 after the app starts, or to a device they just added, may need the server: that

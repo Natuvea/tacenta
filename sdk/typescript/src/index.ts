@@ -442,7 +442,8 @@ export class Client {
    *
    * Refused with `notChecked` for someone you have not checked on the phone.
    * The friends you checked arrive while `messages()` is read, so start
-   * reading before the first send. Refused with `rateLimited` while too many
+   * reading before the first send. Refused with `notFound` for someone who
+   * has deleted their account. Refused with `rateLimited` while too many
    * sent messages have not arrived yet: try again later. Nothing is sent
    * when it is refused.
    */
@@ -459,6 +460,8 @@ export class Client {
    * `for await (const item of client.messages())`. It ends once the client
    * is shut down. When the network is away for more than some seconds it
    * throws an error of kind `network`: wait a moment and start it again.
+   * After `accountDeleted` do not: the account is gone, and each new start
+   * asks the server and throws the same.
    * Run one loop per client; a send goes through while it waits.
    */
   async *messages(): AsyncGenerator<Incoming, void, void> {
@@ -576,6 +579,10 @@ export class Tenant {
    * was kept. The password is the one the person set on their phone for their
    * computer. Keep the state, or the phone has to add this computer again at
    * the next start.
+   *
+   * `accountDeleted` if the account was deleted; what is kept is left as it
+   * is. Without kept state it is `signInRefused`, as the server tells only a
+   * device it knows.
    */
   async signInComputer(username: string, password: string, keep?: KeepState): Promise<ComputerSignIn> {
     if (keep !== undefined && (!keep?.sink || !keep?.store)) {

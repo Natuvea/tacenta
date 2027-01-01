@@ -40,6 +40,9 @@ pub enum Label {
     /// account key signs the next list instead, and the phone's identity
     /// key this message (tacenta-core's `password_statement`).
     Password,
+    /// Deleting the account, over [`delete_message`] (decision 0177): by the
+    /// account key, or by the recovery key on a phone that has lost it.
+    Delete,
 }
 
 impl Label {
@@ -52,6 +55,7 @@ impl Label {
             Label::Provision => b"tacenta:device-list:provision:v1\xff",
             Label::ShowWords => b"tacenta:device-list:show-words:v1\xff",
             Label::Password => b"tacenta:device-list:password:v1\xff",
+            Label::Delete => b"tacenta:device-list:delete:v1\xff",
         }
     }
 
@@ -115,6 +119,27 @@ pub fn password_message(
     hash.update(challenge);
     hash.update(new_password.as_bytes());
     out.extend_from_slice(&hash.finalize());
+    Some(out)
+}
+
+/// What the account key or the recovery key signs under [`Label::Delete`] to
+/// delete `user`'s account (decision 0177): the list's deployment and
+/// account, the user and the connection's challenge from the server. The
+/// challenge makes it good for one connection, and the label for nothing but
+/// deleting. `None` if the user or the challenge is longer than 255 bytes.
+pub fn delete_message(
+    deployment: &[u8; crate::DEPLOYMENT_LEN],
+    account: &[u8; crate::ACCOUNT_LEN],
+    user: &str,
+    challenge: &[u8],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(deployment);
+    out.extend_from_slice(account);
+    for part in [user.as_bytes(), challenge] {
+        out.push(u8::try_from(part.len()).ok()?);
+        out.extend_from_slice(part);
+    }
     Some(out)
 }
 
@@ -350,18 +375,57 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_message_binds_every_part() {
+        let m = |d: u8, a: u8, u: &str, c: &[u8]| delete_message(&[d; 32], &[a; 16], u, c).unwrap();
+        let base = m(1, 2, "acme/alice", b"challenge");
+        assert_eq!(base.len(), 32 + 16 + 1 + 10 + 1 + 9);
+        for other in [
+            m(9, 2, "acme/alice", b"challenge"),
+            m(1, 9, "acme/alice", b"challenge"),
+            m(1, 2, "acme/alicf", b"challenge"),
+            m(1, 2, "acme/alice", b"challengf"),
+            // Each part has its length, so no byte moves between them.
+            m(1, 2, "acme/alicec", b"hallenge"),
+        ] {
+            assert_ne!(other, base);
+        }
+        assert!(delete_message(&[0; 32], &[0; 16], &"u".repeat(256), b"c").is_none());
+        assert!(delete_message(&[0; 32], &[0; 16], "u", &[0; 256]).is_none());
+    }
+
+    /// A signature made for one purpose is good for no other, over the very
+    /// same bytes.
+    #[test]
+    fn a_signature_for_one_purpose_passes_for_no_other() {
+        let k = key();
+        let body = delete_message(&[1; 32], &[2; 16], "acme/alice", b"challenge").unwrap();
+        for made in ALL_LABELS {
+            let sig = k.sign(made, &body).unwrap();
+            for asked in ALL_LABELS {
+                assert_eq!(
+                    verify(&k.public(), asked, &body, &sig),
+                    made == asked,
+                    "{made:?} as {asked:?}"
+                );
+            }
+        }
+    }
+
+    const ALL_LABELS: [Label; 8] = [
+        Label::List,
+        Label::Handover,
+        Label::Recover,
+        Label::Rotate,
+        Label::Provision,
+        Label::ShowWords,
+        Label::Password,
+        Label::Delete,
+    ];
+
+    #[test]
     fn no_label_prefix_is_a_prefix_of_another() {
-        let all = [
-            Label::List,
-            Label::Handover,
-            Label::Recover,
-            Label::Rotate,
-            Label::Provision,
-            Label::ShowWords,
-            Label::Password,
-        ];
-        for a in all {
-            for b in all {
+        for a in ALL_LABELS {
+            for b in ALL_LABELS {
                 if a != b {
                     assert!(!b.prefix().starts_with(a.prefix()));
                 }

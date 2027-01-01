@@ -65,13 +65,13 @@ before(async () => {
     TACENTA_PROVISIONING_PORT: String(await freePort()),
   };
   const gatewayPort = await freePort();
-  const bin = (name) => path.join(repo, "target", "debug", name);
+  const bin = (name) => path.resolve(repo, process.env.CARGO_TARGET_DIR ?? "target", "debug", name);
   const serverProcess = spawn(bin("tacenta-server"), [], {
     // Every test signs up from this one address, together more than a real
     // address may in an hour. No test here is about those limits.
     env: {
       ...process.env, ...ports, TACENTA_BIND: "127.0.0.1", TACENTA_TENANT_SIGNUP: "open",
-      TACENTA_REGISTRATION_MAX_PER_HOUR: "10000",
+      TACENTA_REGISTRATION_MAX_PER_HOUR: "10000", TACENTA_ACCOUNT_DELETION: "on",
     },
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -93,7 +93,7 @@ after(() => {
   for (const p of processes) p.kill();
 });
 
-test("the shared conversation passes against a local server", async () => {
+test("the shared conversation passes against a local server", { timeout: 180_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const { signUpTenant } = await import("../dist/harness.js");
   const { conversation } = await import("../conformance/conversation.mjs");
@@ -104,7 +104,7 @@ test("the shared conversation passes against a local server", async () => {
   const { alice, bob } = await conversation(tenant);
   assert.match(alice, /^acme\/conform-a-[0-9a-f]+\/1$/);
   assert.match(bob, /^acme\/conform-b-[0-9a-f]+\/1$/);
-}, { timeout: 180_000 });
+});
 
 /** A store for the test: the key and counter in memory, as a keychain would hold them. */
 function memoryStore({ failCommit = false, forget = false, refuse = undefined } = {}) {
@@ -173,7 +173,7 @@ async function next(client, ms = 15_000) {
   return got.value;
 }
 
-test("a send resolves to its id, and its receipt comes back as a delivered item naming it", async () => {
+test("a send resolves to its id, and its receipt comes back as a delivered item naming it", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("delivered");
   const a = await h.signInWithoutPhone(tenant, alice, pw);
   const b = await h.signInWithoutPhone(tenant, bob, pw);
@@ -191,9 +191,9 @@ test("a send resolves to its id, and its receipt comes back as a delivered item 
   await b.shutdown();
   assert.ok((await waiting).done);
   await a.shutdown();
-}, { timeout: 120_000 });
+});
 
-test("the example that keeps state: the same device across runs, each message once, a send marked delivered", async () => {
+test("the example that keeps state: the same device across runs, each message once, a send marked delivered", { timeout: 180_000 }, async () => {
   const { chat } = await import("../examples/chat.mjs");
   const { mkdtemp, readFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -231,9 +231,9 @@ test("the example that keeps state: the same device across runs, each message on
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-}, { timeout: 180_000 });
+});
 
-test("kept state: saved at once, each send's counter stored before it goes out", async () => {
+test("kept state: saved at once, each send's counter stored before it goes out", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("kept");
   const sink = memorySink();
   const store = memoryStore();
@@ -245,9 +245,9 @@ test("kept state: saved at once, each send's counter stored before it goes out",
   assert.equal(store.counter, 1n);
   assert.ok(sink.saves >= 3, "saved before the send");
   assert.equal((await next(b)).message.content.text, "one");
-}, { timeout: 120_000 });
+});
 
-test("kept state: a receipt is saved before it goes out", async () => {
+test("kept state: a receipt is saved before it goes out", { timeout: 120_000 }, async () => {
   const { awaitingReceipt } = await import("../dist/harness.js");
   const { tenant, pw, alice, bob } = await pair("receipt");
   const a = await h.signInWithoutPhone(tenant, alice, pw);
@@ -271,9 +271,9 @@ test("kept state: a receipt is saved before it goes out", async () => {
     await next(a, 300).catch(() => {});
   }
   assert.equal(await awaitingReceipt(a), 0, "the receipt never went once the save worked");
-}, { timeout: 120_000 });
+});
 
-test("kept state: an older copy is recovered from and reported once", async () => {
+test("kept state: an older copy is recovered from and reported once", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("older");
   const sink = memorySink();
   const store = memoryStore();
@@ -302,32 +302,32 @@ test("kept state: an older copy is recovered from and reported once", async () =
   const healed = await next(a);
   assert.equal(healed.kind, "message", "reported twice");
   assert.equal(healed.message.content.text, "healed");
-}, { timeout: 120_000 });
+});
 
-test("kept state: a sink that cannot load stops the sign-in and saves nothing", async () => {
+test("kept state: a sink that cannot load stops the sign-in and saves nothing", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice } = await pair("noload");
   const sink = memorySink();
   sink.failLoad = true;
   await assert.rejects(h.signInWithoutPhone(tenant, alice, pw, { sink, store: memoryStore() }), (e) => e.kind === "state");
   assert.equal(sink.saves, 0);
-}, { timeout: 120_000 });
+});
 
-test("kept state: a store that cannot commit fails the send before it goes out", async () => {
+test("kept state: a store that cannot commit fails the send before it goes out", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("failing");
   const a = await h.signInWithoutPhone(tenant, alice, pw, { sink: memorySink(), store: memoryStore({ failCommit: true }) });
   const b = await h.signInWithoutPhone(tenant, bob, pw);
   await assert.rejects(a.send(personOf(b), "never"), (e) => e.kind === "state");
   await assert.rejects(next(b, 1500), /nothing arrived/);
-}, { timeout: 120_000 });
+});
 
-test("kept state: a store that does not keep the counter fails the send", async () => {
+test("kept state: a store that does not keep the counter fails the send", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("forget");
   const a = await h.signInWithoutPhone(tenant, alice, pw, { sink: memorySink(), store: memoryStore({ forget: true }) });
   const b = await h.signInWithoutPhone(tenant, bob, pw);
   await assert.rejects(a.send(personOf(b), "x"), (e) => e.kind === "state" && /did not advance/.test(e.message));
-}, { timeout: 120_000 });
+});
 
-test("kept state: a store's own refusal reaches the app as its kind", async () => {
+test("kept state: a store's own refusal reaches the app as its kind", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice } = await pair("locked");
   const said = async (refuse) => {
     const e = await h.signInWithoutPhone(tenant, alice, pw, { sink: memorySink(), store: memoryStore({ refuse }) })
@@ -338,9 +338,9 @@ test("kept state: a store's own refusal reaches the app as its kind", async () =
   assert.deepEqual(await said({ kind: "deviceNotSecureEnough", reason: "noTpm" }), ["deviceNotSecureEnough", "noTpm"]);
   assert.deepEqual(await said({ kind: "deviceLockChanged", reason: "x" }), ["deviceLockChanged", undefined]);
   assert.deepEqual(await said({ kind: "somethingElse" }), ["state", undefined]);
-}, { timeout: 120_000 });
+});
 
-test("every kind of content arrives as sent; one that breaks a rule is refused", async () => {
+test("every kind of content arrives as sent; one that breaks a rule is refused", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("content");
   const a = await h.signInWithoutPhone(tenant, alice, pw);
   const b = await h.signInWithoutPhone(tenant, bob, pw);
@@ -372,9 +372,9 @@ test("every kind of content arrives as sent; one that breaks a rule is refused",
   for (const want of all) assert.deepEqual((await next(b)).message.content, want);
   await a.send(to, "a string is text");
   assert.deepEqual((await next(b)).message.content, { kind: "text", text: "a string is text" });
-}, { timeout: 120_000 });
+});
 
-test("send takes a person, by name or as an item names them; a device's address is refused", async () => {
+test("send takes a person, by name or as an item names them; a device's address is refused", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("person");
   const a = await h.signInWithoutPhone(tenant, alice, pw);
   const b = await h.signInWithoutPhone(tenant, bob, pw);
@@ -391,9 +391,9 @@ test("send takes a person, by name or as an item names them; a device's address 
   let got;
   do got = await next(a); while (got.kind !== "message");
   assert.equal(got.message.content.text, "an answer");
-}, { timeout: 120_000 });
+});
 
-test("the README's example shows a hello and answers it", async () => {
+test("the README's example shows a hello and answers it", { timeout: 120_000 }, async () => {
   const { readFile } = await import("node:fs/promises");
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
   const loop = readme.match(/```ts\n[\s\S]*?^(for await [\s\S]*?^})\n```/m)?.[1];
@@ -412,14 +412,14 @@ test("the README's example shows a hello and answers it", async () => {
   await a.shutdown();
   await running;
   await b.shutdown();
-}, { timeout: 120_000 });
+});
 
-test("keeping state takes both a sink and a store", async () => {
+test("keeping state takes both a sink and a store", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice } = await pair("half");
   await assert.rejects(h.signInWithoutPhone(tenant, alice, pw, { sink: memorySink() }), (e) => e.kind === "invalidArgument");
-}, { timeout: 120_000 });
+});
 
-test("shutdown: a waiting loop ends without taking the next message, which the resumed client gets", async () => {
+test("shutdown: a waiting loop ends without taking the next message, which the resumed client gets", { timeout: 120_000 }, async () => {
   const { tenant, pw, alice, bob } = await pair("shutting");
   const sink = memorySink();
   const store = memoryStore();
@@ -433,7 +433,7 @@ test("shutdown: a waiting loop ends without taking the next message, which the r
   await b.send(personOf(a), "after shutdown");
   const resumed = await h.signInWithoutPhone(tenant, alice, pw, { sink, store });
   assert.equal((await next(resumed)).message.content.text, "after shutdown");
-}, { timeout: 120_000 });
+});
 
 test("the module itself refuses in a browser, without the TypeScript head", async () => {
   const { ready } = await import("../dist/socket.js");
@@ -533,7 +533,7 @@ async function phone(tenant, name, n, keep) {
   return client;
 }
 
-test("phones: two sign up, back their words up, check each other by scanning, and talk", async () => {
+test("phones: two sign up, back their words up, check each other by scanning, and talk", { timeout: 120_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const { signUpTenant, checkContact } = await import("../dist/harness.js");
   const tenant = await Tenant.connect(await signUpTenant(server, "phones", "admin@phones.example", "correct horse"), server);
@@ -565,9 +565,9 @@ test("phones: two sign up, back their words up, check each other by scanning, an
     await a.shutdown();
     await b.shutdown();
   }
-}, { timeout: 120_000 });
+});
 
-test("the chat example as the phone's computer: added by code and numbers, then the same device with no code", async () => {
+test("the chat example as the phone's computer: added by code and numbers, then the same device with no code", { timeout: 120_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const { signUpTenant, checkContact, addComputer } = await import("../dist/harness.js");
   const { chat, signInComputer } = await import("../examples/chat.mjs");
@@ -622,9 +622,9 @@ test("the chat example as the phone's computer: added by code and numbers, then 
     await b.shutdown();
     await rm(dir, { recursive: true, force: true });
   }
-}, { timeout: 120_000 });
+});
 
-test("the chat example is told when the numbers did not match; a friend checked later reaches it; each device shows what the other sent", async () => {
+test("the chat example is told when the numbers did not match; a friend checked later reaches it; each device shows what the other sent", { timeout: 60_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const { signUpTenant, checkContact, addComputer, advanceClock, keepSignedIn } = await import("../dist/harness.js");
   const { signInComputer } = await import("../examples/chat.mjs");
@@ -711,9 +711,9 @@ test("the chat example is told when the numbers did not match; a friend checked 
     await b.shutdown();
     await Promise.allSettled(reading);
   }
-}, { timeout: 60_000 });
+});
 
-test("phones: wrong words back nothing up; a kept phone resumes with its code and words", async () => {
+test("phones: wrong words back nothing up; a kept phone resumes with its code and words", { timeout: 120_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const { signUpTenant, signUp, checkContact, backUp } = await import("../dist/harness.js");
   const tenant = await Tenant.connect(await signUpTenant(server, "kept-phone", "admin@kept-phone.example", "correct horse"), server);
@@ -738,7 +738,7 @@ test("phones: wrong words back nothing up; a kept phone resumes with its code an
   } finally {
     await again.shutdown();
   }
-}, { timeout: 120_000 });
+});
 
 /** Two phones, alice with kept state and bob, who checked each other and have talked. */
 async function friends(tag, keep) {
@@ -810,16 +810,16 @@ function cutNetwork() {
   };
 }
 
-test("kept state: a refused send costs no session at the next start", async () => {
+test("kept state: a refused send costs no session at the next start", { timeout: 120_000 }, async () => {
   const keep = { sink: memorySink(), store: memoryStore() };
   const { tenant, a, b } = await friends("refusedsend", keep);
   for (const [to, kind] of [["carol", "notChecked"], ["alice", "invalidArgument"], ["bob/1", "invalidArgument"]]) {
     await assert.rejects(a.send(to, "x"), (e) => e.kind === kind, to);
   }
   await stillReads(tenant, a, b, keep);
-}, { timeout: 120_000 });
+});
 
-test("kept state: a send whose save fails costs no session at the next start", async () => {
+test("kept state: a send whose save fails costs no session at the next start", { timeout: 120_000 }, async () => {
   const keep = { sink: memorySink(), store: memoryStore() };
   const { tenant, a, b } = await friends("failedsave", keep);
   keep.sink.failSaves = true;
@@ -829,9 +829,9 @@ test("kept state: a send whose save fails costs no session at the next start", a
   await assert.rejects(a.messages().next(), (e) => e.kind === "state");
   keep.sink.failSaves = false;
   await stillReads(tenant, a, b, keep);
-}, { timeout: 120_000 });
+});
 
-test("kept state: a send whose counter cannot be stored says why, and costs no session at the next start", async () => {
+test("kept state: a send whose counter cannot be stored says why, and costs no session at the next start", { timeout: 120_000 }, { timeout: 120_000 }, async () => {
   const keep = { sink: memorySink(), store: memoryStore() };
   const { tenant, a, b } = await friends("lockedsend", keep);
   const commit = keep.store.commitRollbackCounter;
@@ -841,7 +841,7 @@ test("kept state: a send whose counter cannot be stored says why, and costs no s
   await assert.rejects(a.send("bob", "never"), (e) => e.kind === "storeUnavailable" && e.reason === "keychain locked");
   keep.store.commitRollbackCounter = commit;
   await stillReads(tenant, a, b, keep);
-}, { timeout: 120_000 });
+});
 
 for (const refuses of ["store", "sink"]) test(`kept state: sends the ${refuses} refuses do not add up ahead of the store's counter`, async () => {
   const keep = { sink: memorySink(), store: memoryStore() };
@@ -867,9 +867,9 @@ for (const refuses of ["store", "sink"]) test(`kept state: sends the ${refuses} 
   assert.ok(keep.store.counter > before && keep.store.counter <= before + 3n, `${before} to ${keep.store.counter}`);
   await a.shutdown();
   await b.shutdown();
-}, { timeout: 120_000 });
+});
 
-test("kept state: a send the network failed costs no session at the next start", async () => {
+test("kept state: a send the network failed costs no session at the next start", { timeout: 180_000 }, async () => {
   const net = cutNetwork();
   try {
     const keep = { sink: memorySink(), store: memoryStore() };
@@ -894,9 +894,9 @@ test("kept state: a send the network failed costs no session at the next start",
   } finally {
     net.restore();
   }
-}, { timeout: 180_000 });
+});
 
-test("kept state: a stop right after the counter is stored costs no session at the next start", async () => {
+test("kept state: a stop right after the counter is stored costs no session at the next start", { timeout: 120_000 }, async () => {
   const keep = { sink: memorySink(), store: memoryStore() };
   const { sink, store } = keep;
   const { tenant, a, b } = await friends("counted", keep);
@@ -914,7 +914,7 @@ test("kept state: a stop right after the counter is stored costs no session at t
   // What the app would find had it stopped there.
   sink.state = found;
   await stillReads(tenant, a, b, keep);
-}, { timeout: 120_000 });
+});
 
 /**
  * Alice wrote to bob while he was held, for his new phone, and has checked
@@ -938,7 +938,7 @@ async function heldForNextPoll(tag, keep, net) {
   return { tenant, a, bob };
 }
 
-test("kept state: messages a poll sends cost no session if the app stops right after", async () => {
+test("kept state: messages a poll sends cost no session if the app stops right after", { timeout: 180_000 }, async () => {
   const net = cutNetwork();
   try {
     const keep = { sink: memorySink(), store: memoryStore() };
@@ -959,9 +959,9 @@ test("kept state: messages a poll sends cost no session if the app stops right a
   } finally {
     net.restore();
   }
-}, { timeout: 180_000 });
+});
 
-test("kept state: a message a poll cannot save does not go, and goes once it can", async () => {
+test("kept state: a message a poll cannot save does not go, and goes once it can", { timeout: 180_000 }, async () => {
   const net = cutNetwork();
   try {
     const keep = { sink: memorySink(), store: memoryStore() };
@@ -987,7 +987,7 @@ test("kept state: a message a poll cannot save does not go, and goes once it can
   } finally {
     net.restore();
   }
-}, { timeout: 180_000 });
+});
 
 /** Run `source` as a program of its own, from this folder; `say` types a line, `line` waits for one it prints. */
 function program(source, args = [], env = {}) {
@@ -1016,7 +1016,7 @@ function program(source, args = [], env = {}) {
   };
 }
 
-test("a program ends by itself after shutdown, and after a refused sign-in", async () => {
+test("a program ends by itself after shutdown, and after a refused sign-in", { timeout: 60_000 }, async () => {
   const key = await h.signUpTenant(server, "ending", "admin@ending.example", "correct horse");
   const [alice, bob, pw] = ["ending-alice", "ending-bob", "correct horse battery"];
   const ends = program(`
@@ -1038,16 +1038,18 @@ test("a program ends by itself after shutdown, and after a refused sign-in", asy
   `);
   await ends.line(/signInRefused[^]*message[^]*shut down; 0 timers/);
   assert.equal(await ends.exits(), 0);
-}, { timeout: 60_000 });
+});
 
 /**
  * A proxy to the gateway. `silence`: connections stay open, and nothing
- * passes or is answered. `slow`: all passes, 200 ms late. `cut`: they end,
+ * passes or is answered. `leave`: the same for those there are, and new ones
+ * pass. `slow`: all passes, 200 ms late. `cut`: they end,
  * and so does each new one, until `mend`. `through` is what a program runs first to go by it.
  */
 async function badNetwork() {
   const target = Number(server.split(":")[1]);
   const all = new Set();
+  const left = new Set();
   let silent = false;
   let late = 0;
   let down = false;
@@ -1057,8 +1059,8 @@ async function badNetwork() {
     const to = tcpConnect({ host: "127.0.0.1", port: target });
     all.add(from).add(to);
     for (const [one, other] of [[from, to], [to, from]]) {
-      one.on("data", (d) => silent || (late ? setTimeout(() => other.write(d), late) : other.write(d)));
-      one.on("end", () => silent || other.end());
+      one.on("data", (d) => silent || left.has(from) || (late ? setTimeout(() => other.write(d), late) : other.write(d)));
+      one.on("end", () => silent || left.has(from) || other.end());
       one.on("error", () => {});
     }
   });
@@ -1069,7 +1071,9 @@ async function badNetwork() {
       globalThis.WebSocket = class extends Real {
         constructor(url: string) { super(url.replace(process.env.SERVER!, "127.0.0.1:${proxy.address().port}")); }
       };`,
+    port: proxy.address().port,
     silence() { silent = true; },
+    leave() { for (const s of all) left.add(s); },
     slow() { late = 200; },
     cut() { down = true; cut(); },
     mend() { down = false; },
@@ -1085,7 +1089,7 @@ for (const [name, tag, trouble, say, ms] of [
   ["a silent network, in the middle of a send", "silentsend", "silence", "after", 500],
   ["a network that is gone, while it tries to connect", "gone", "cut", undefined, 1_000],
 ]) {
-  test(`a program ends by itself after shutdown on ${name}`, async () => {
+  test(`a program ends by itself after shutdown on ${name}`, { timeout: 60_000 }, async () => {
     const key = await h.signUpTenant(server, tag, `admin@${tag}.example`, "correct horse");
     const { Tenant } = await import("../dist/index.js");
     const tenant = await Tenant.connect(key, server);
@@ -1126,8 +1130,141 @@ for (const [name, tag, trouble, say, ms] of [
     } finally {
       network.close();
     }
-  }, { timeout: 60_000 });
+  });
 }
+
+test("a message sent as the network goes silent arrives over a new connection, once", { timeout: 90_000 }, async () => {
+  const key = await h.signUpTenant(server, "silence", "admin@silence.example", "correct horse");
+  const { Tenant } = await import("../dist/index.js");
+  const tenant = await Tenant.connect(key, server);
+  for (const name of ["alice", "bob"]) await h.signUpWithoutPhone(tenant, name, "correct horse battery");
+  const bob = await h.signInWithoutPhone(tenant, "bob", "correct horse battery");
+  const network = await badNetwork();
+  const Real = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Real {
+    constructor(url) { super(url.replace(server, `127.0.0.1:${network.port}`)); }
+  };
+  try {
+    const alice = await h.signInWithoutPhone(tenant, "alice", "correct horse battery");
+    await alice.send("bob", "before");
+    assert.equal((await nextMessage(bob)).content.text, "before");
+    network.leave();
+    const asked = Date.now();
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error("held up by a dead connection")), 40_000).unref());
+    await Promise.race([late, Promise.all([alice.send("bob", "into silence"), alice.contacts().list()])]);
+    const took = Date.now() - asked;
+    assert.ok(took > 19_000, `it took ${took} ms`);
+    await alice.send("bob", "after");
+    assert.equal((await nextMessage(bob)).content.text, "into silence");
+    assert.equal((await nextMessage(bob)).content.text, "after");
+    await alice.shutdown();
+    await bob.shutdown();
+  } finally {
+    globalThis.WebSocket = Real;
+    network.close();
+  }
+});
+
+test("a program that only waits notices a connection gone silent", { timeout: 120_000 }, async () => {
+  const key = await h.signUpTenant(server, "listen", "admin@listen.example", "correct horse");
+  const { Tenant } = await import("../dist/index.js");
+  const tenant = await Tenant.connect(key, server);
+  for (const name of ["alice", "bob"]) await h.signUpWithoutPhone(tenant, name, "correct horse battery");
+  const bob = await h.signInWithoutPhone(tenant, "bob", "correct horse battery");
+  const network = await badNetwork();
+  const Real = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Real {
+    constructor(url) { super(url.replace(server, `127.0.0.1:${network.port}`)); }
+  };
+  try {
+    const alice = await h.signInWithoutPhone(tenant, "alice", "correct horse battery");
+    await bob.send("alice", "before");
+    assert.equal((await nextMessage(alice)).content.text, "before");
+    const after = (async () => {
+      for await (const item of alice.messages()) if (item.kind === "message") return item.message.content.text;
+    })();
+    // Her receipt for the first one is on its way before the network goes.
+    await new Promise((r) => setTimeout(r, 3_000));
+    network.leave();
+    await bob.send("alice", "after");
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error("it did not notice")), 75_000).unref());
+    assert.equal(await Promise.race([late, after]), "after");
+    await alice.shutdown();
+    await bob.shutdown();
+  } finally {
+    globalThis.WebSocket = Real;
+    network.close();
+  }
+});
+
+test("a long message goes to the socket only as fast as it leaves, and ends with it", { timeout: 60_000 }, async () => {
+  // Taken whole, it would look like silence on a slow network, and be cut.
+  const key = await h.signUpTenant(server, "slow", "admin@slow.example", "correct horse");
+  const { Tenant } = await import("../dist/index.js");
+  const tenant = await Tenant.connect(key, server);
+  for (const name of ["alice", "bob"]) await h.signUpWithoutPhone(tenant, name, "correct horse battery");
+  const bob = await h.signInWithoutPhone(tenant, "bob", "correct horse battery");
+  let most = 0;
+  let stuck;
+  const Real = globalThis.WebSocket;
+  /** Sends one message every 20 ms, and holds the rest. The one that is `stuck` sends no more. */
+  globalThis.WebSocket = class extends Real {
+    waiting = [];
+    get bufferedAmount() { return this.waiting.reduce((sum, bytes) => sum + bytes.length, 0); }
+    send(bytes) {
+      this.waiting.push(bytes.slice());
+      most = Math.max(most, this.bufferedAmount);
+      if (stuck === "next") stuck = this;
+      if (stuck !== this) setTimeout(() => super.send(this.waiting.shift()), 20 * this.waiting.length);
+    }
+  };
+  try {
+    const alice = await h.signInWithoutPhone(tenant, "alice", "correct horse battery");
+    const text = "long ".repeat(60_000);
+    await alice.send("bob", text);
+    assert.ok((await nextMessage(bob)).content.text === text);
+    assert.ok(most <= 64 * 1024, `${most} bytes at once`);
+
+    // The socket closes with the message half taken: what waits for room is let go.
+    stuck = "next";
+    const asked = Date.now();
+    const sending = alice.send("bob", text);
+    while (stuck === "next" || stuck.waiting.length < 2) await new Promise((r) => setTimeout(r, 10));
+    stuck.close();
+    await sending;
+    assert.ok(Date.now() - asked < 10_000, `it took ${Date.now() - asked} ms`);
+    assert.ok((await nextMessage(bob)).content.text === text);
+    await alice.shutdown();
+    await bob.shutdown();
+  } finally {
+    globalThis.WebSocket = Real;
+  }
+});
+
+test("what is written before a socket opens is let go once it has left, or cannot", { timeout: 5_000 }, async () => {
+  const { openSocket } = await import("../dist/socket.js");
+  const Real = globalThis.WebSocket;
+  /** As in some releases of Node 22 and 23: a refused connection is an error, and no close. */
+  const NoClose = class extends Real { set onclose(_) {} };
+  const refused = `127.0.0.1:${await freePort()}/`;
+  try {
+    for (const [at, WebSocket] of [[`${server}/v1/ws/relay`, Real], [refused, Real], [refused, NoClose]]) {
+      globalThis.WebSocket = WebSocket;
+      const opened = new Set();
+      let socket;
+      await new Promise((left) => {
+        const held = (bytes) => bytes === 0 && left();
+        socket = openSocket(`ws://${at}`, { push() {}, close() {}, held }, opened);
+        // Less than a frame, or the server would close the socket.
+        socket.send(new Uint8Array(3));
+      });
+      assert.equal(opened.has(socket), at !== refused);
+      socket.close();
+    }
+  } finally {
+    globalThis.WebSocket = Real;
+  }
+});
 
 /** Alice's phone adds the computer that shows `code` and `numbers`. */
 async function addComputer(phone, code, numbers) {
@@ -1137,7 +1274,7 @@ async function addComputer(phone, code, numbers) {
   assert.equal(await pending.confirm(typed, new Uint8Array(32).fill(1)), "linked");
 }
 
-test("a program ends by itself after the phone stopped its link", async () => {
+test("a program ends by itself after the phone stopped its link", { timeout: 60_000 }, async () => {
   const key = await h.signUpTenant(server, "stopped", "admin@stopped.example", "correct horse");
   const { Tenant } = await import("../dist/index.js");
   const a = await phone(await Tenant.connect(key, server), "alice", 1);
@@ -1170,9 +1307,9 @@ test("a program ends by itself after the phone stopped its link", async () => {
     await a.shutdown();
     await reading;
   }
-}, { timeout: 60_000 });
+});
 
-test("a link goes on after a call on it failed", async () => {
+test("a link goes on after a call on it failed", { timeout: 120_000 }, async () => {
   const { Tenant } = await import("../dist/index.js");
   const tenant = await Tenant.connect(await h.signUpTenant(server, "linkagain", "admin@linkagain.example", "correct horse"), server);
   const a = await phone(tenant, "alice", 1);
@@ -1198,7 +1335,117 @@ test("a link goes on after a call on it failed", async () => {
     await a.shutdown();
     await reading;
   }
-}, { timeout: 120_000 });
+});
+
+/** Alice's computer, once her phone `a` has added it. */
+async function linkedComputer(tenant, a, keep) {
+  const { link } = await tenant.signInComputer("alice", "correct horse battery", keep);
+  const every100ms = async (ask) => {
+    let got;
+    while (!(got = await ask())) await new Promise((r) => setTimeout(r, 100));
+    return got;
+  };
+  await addComputer(a, link.code, () => every100ms(() => link.numbers()));
+  return await every100ms(() => link.finish());
+}
+
+/** Read `client` until it throws; the kind of what it threw, or "ended". */
+async function readUntilError(client) {
+  try {
+    for await (const _ of client.messages());
+    return "ended";
+  } catch (e) {
+    return e.kind;
+  }
+}
+
+test("the phone deletes the account: its computer is told, running and at its next start, and keeps what it has", { timeout: 120_000 }, async () => {
+  const { Tenant } = await import("../dist/index.js");
+  const tenant = await Tenant.connect(await h.signUpTenant(server, "deleted", "admin@deleted.example", "correct horse"), server);
+  const pw = "correct horse battery";
+  const a = await phone(tenant, "alice", 1);
+  const b = await phone(tenant, "bob", 2);
+  await check(a, "bob", b, "alice");
+  const phoneReads = readUntilError(a);
+  const Real = globalThis.WebSocket;
+  let opened = 0;
+  let computer;
+  try {
+    const keep = { sink: memorySink(), store: memoryStore() };
+    computer = await linkedComputer(tenant, a, keep);
+    const reading = readUntilError(computer);
+    // Its friends have come and it is idle: nothing more is saved.
+    for (let i = 0; i < 100 && (await computer.contacts().list()).length === 0; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal((await computer.contacts().list()).length, 1);
+    await assert.rejects(h.deleteAccount(a, "wrong"), (e) => e.kind === "signInRefused");
+    await new Promise((r) => setTimeout(r, 1_000));
+    const kept = { state: keep.sink.state, counter: keep.store.counter };
+    const unchanged = (when) => {
+      assert.deepEqual(keep.sink.state, kept.state, `${when}: the kept state changed`);
+      assert.equal(keep.store.counter, kept.counter, `${when}: the counter changed`);
+    };
+
+    await h.deleteAccount(a, pw);
+    assert.equal(await reading, "accountDeleted");
+    unchanged("told while running");
+    // An app that starts the loop again all the same: each start asks the
+    // server anew, and waits for no retries in between.
+    globalThis.WebSocket = class extends Real {
+      constructor(url) { super(url); opened += 1; }
+    };
+    for (let i = 0; i < 5; i++) assert.equal(await readUntilError(computer), "accountDeleted");
+    assert.ok(opened > 0 && opened <= 10, `${opened} connections for 5 loops`);
+    // One loop is one question: with nobody reading, nothing goes on.
+    const before = opened;
+    await new Promise((r) => setTimeout(r, 3_000));
+    assert.equal(opened, before, "it went on connecting by itself");
+    // Not sent, and told why: not that bob is gone.
+    await assert.rejects(computer.send("bob", "still me"), (e) => e.kind === "accountDeleted");
+    unchanged("asked again");
+    await computer.shutdown();
+
+    // At the next start: from what it kept, whatever password is typed.
+    for (const password of [pw, "another password"]) {
+      await assert.rejects(tenant.signInComputer("alice", password, keep), (e) => e.kind === "accountDeleted");
+      unchanged("told at sign-in");
+    }
+    // A device the server does not know is told nothing.
+    await assert.rejects(tenant.signInComputer("alice", pw), (e) => e.kind === "signInRefused");
+    await assert.rejects(b.send("alice", "still there?"), (e) => e.kind === "notFound");
+  } finally {
+    globalThis.WebSocket = Real;
+    await computer?.shutdown();
+    await a.shutdown();
+    await b.shutdown();
+    await phoneReads;
+  }
+});
+
+test("the account is deleted: a computer that keeps nothing is told too, one that waits for the phone as well, and the person can sign out", { timeout: 120_000 }, async () => {
+  const { Tenant } = await import("../dist/index.js");
+  const tenant = await Tenant.connect(await h.signUpTenant(server, "deleted2", "admin@deleted2.example", "correct horse"), server);
+  const pw = "correct horse battery";
+  const a = await phone(tenant, "alice", 1);
+  const phoneReads = readUntilError(a);
+  const keep = { sink: memorySink(), store: memoryStore() };
+  let computer;
+  try {
+    computer = await linkedComputer(tenant, a, keep);
+    const { link } = await tenant.signInComputer("alice", pw);
+    await h.deleteAccount(a, pw);
+    assert.equal(await readUntilError(computer), "accountDeleted");
+    await assert.rejects(link.finish(), (e) => e.kind === "accountDeleted");
+    // What the person's "clear it" does: nothing of the account stays.
+    const kept = keep.sink.state.length;
+    await computer.devices().signOut();
+    assert.ok(keep.sink.state.length < 10 && kept > 100, `${keep.sink.state.length} of ${kept} bytes stay`);
+    await assert.rejects(tenant.signInComputer("alice", pw, keep), (e) => e.kind === "signInRefused");
+  } finally {
+    await computer?.shutdown();
+    await a.shutdown();
+    await phoneReads;
+  }
+});
 
 /**
  * `examples/whole-program.mts` as a program, `chat`, linked by alice's phone
@@ -1236,14 +1483,14 @@ async function wholeProgram(tag) {
   const tenant = await Tenant.connect(key, server);
   const a = await phone(tenant, "alice", 1);
   const b = await phone(tenant, "bob", 2);
-  const reading = (async () => { for await (const _ of a.messages()); })();
+  const reading = readUntilError(a);
   const network = await badNetwork();
   const chat = program(network.through + source);
-  const close = async () => {
+  const close = async (phoneReads = "ended") => {
     network.close();
     await a.shutdown();
     await b.shutdown();
-    await reading;
+    assert.equal(await reading, phoneReads);
   };
   try {
     const [, code] = await chat.line(/(TACENTA-LINK:.*)/);
@@ -1256,6 +1503,23 @@ async function wholeProgram(tag) {
   return { a, b, network, chat, close };
 }
 
+test("the whole program says that the account was deleted, asks no more, and still ends", { timeout: 120_000 }, async () => {
+  const { a, chat, close } = await wholeProgram("wholegone");
+  try {
+    await h.deleteAccount(a, "correct horse battery");
+    await chat.line(/This account was deleted\./);
+    // Longer than it waits before it tries again.
+    await new Promise((r) => setTimeout(r, 6_000));
+    const said = (await chat.line(/[^]*/))[0];
+    assert.equal(said.match(/This account was deleted/g).length, 1, said);
+    assert.doesNotMatch(said, /Messages can't come in now/);
+    chat.end();
+    assert.equal(await chat.exits(), 0);
+  } finally {
+    await close("accountDeleted");
+  }
+});
+
 /** Type "hello" until bob has one: a check takes a moment to reach the computer. */
 async function helloArrives(chat, b) {
   let got;
@@ -1267,7 +1531,7 @@ async function helloArrives(chat, b) {
   return await arrived;
 }
 
-test("the whole program, from top to bottom: it links, shows, sends, and ends by itself", async () => {
+test("the whole program, from top to bottom: it links, shows, sends, and ends by itself", { timeout: 120_000 }, async () => {
   const { a, b, network, chat, close } = await wholeProgram("whole");
   try {
     // Bob is not checked yet: the program says so and goes on.
@@ -1297,9 +1561,9 @@ test("the whole program, from top to bottom: it links, shows, sends, and ends by
   } finally {
     await close();
   }
-}, { timeout: 120_000 });
+});
 
-test("the whole program sends what was typed just before Ctrl-D, in order, also on a slow network", async () => {
+test("the whole program sends what was typed just before Ctrl-D, in order, also on a slow network", { timeout: 120_000 }, async () => {
   const { a, b, network, chat, close } = await wholeProgram("lastlines");
   try {
     await check(a, "bob", b, "alice");
@@ -1315,9 +1579,9 @@ test("the whole program sends what was typed just before Ctrl-D, in order, also 
   } finally {
     await close();
   }
-}, { timeout: 120_000 });
+});
 
-test("the whole program ends after Ctrl-D on a silent network, and says what was not sent", async () => {
+test("the whole program ends after Ctrl-D on a silent network, and says what was not sent", { timeout: 120_000 }, async () => {
   const { a, b, network, chat, close } = await wholeProgram("silentlines");
   try {
     await check(a, "bob", b, "alice");
@@ -1332,9 +1596,9 @@ test("the whole program ends after Ctrl-D on a silent network, and says what was
   } finally {
     await close();
   }
-}, { timeout: 120_000 });
+});
 
-test("the example chat ends by itself on a silent network, and says its message was not sent", async () => {
+test("the example chat ends by itself on a silent network, and says its message was not sent", { timeout: 60_000 }, async () => {
   const key = await h.signUpTenant(server, "silentchat", "admin@silentchat.example", "correct horse");
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -1369,9 +1633,9 @@ test("the example chat ends by itself on a silent network, and says its message 
     network.close();
     await rm(folder, { recursive: true, force: true });
   }
-}, { timeout: 60_000 });
+});
 
-test("the program `tacenta init typescript` writes ends when its send gets no answer, and says so", async () => {
+test("the program `tacenta init typescript` writes ends when its send gets no answer, and says so", { timeout: 60_000 }, async () => {
   const { readFile } = await import("node:fs/promises");
   const init = await readFile(path.join(repo, "crates/tacenta-cli/src/init.rs"), "utf8");
   const source = init.match(/"index\.mjs",\n\s*r#"([^]*?)"#/)[1];
@@ -1409,9 +1673,9 @@ test("the program `tacenta init typescript` writes ends when its send gets no an
     await b.shutdown();
     await reading;
   }
-}, { timeout: 60_000 });
+});
 
-test("the example chat on a computer: a friend checked after it was added is reached by the next run that writes", async () => {
+test("the example chat on a computer: a friend checked after it was added is reached by the next run that writes", { timeout: 120_000 }, async () => {
   const { chat } = await import("../examples/chat.mjs");
   const { mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -1450,9 +1714,9 @@ test("the example chat on a computer: a friend checked after it was added is rea
     await reading;
     await rm(dir, { recursive: true, force: true });
   }
-}, { timeout: 120_000 });
+});
 
-test("the program `tacenta init typescript` writes: it links, sends, shows the answer, and ends by itself", async () => {
+test("the program `tacenta init typescript` writes: it links, sends, shows the answer, and ends by itself", { timeout: 60_000 }, async () => {
   const { readFile } = await import("node:fs/promises");
   const init = await readFile(path.join(repo, "crates/tacenta-cli/src/init.rs"), "utf8");
   // Run with --eval, so the name comes one place earlier than from a file.
@@ -1485,4 +1749,4 @@ test("the program `tacenta init typescript` writes: it links, sends, shows the a
     await b.shutdown();
     await reading;
   }
-}, { timeout: 60_000 });
+});

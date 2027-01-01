@@ -17,7 +17,7 @@
 // State lives in apps/.dev-server/ across restarts; the tenant's API key is
 // written to apps/.dev-server/api-key once.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,7 @@ const server = spawn(bin("tacenta-server"), [], {
     ...process.env,
     TACENTA_BIND: "127.0.0.1",
     TACENTA_TENANT_SIGNUP: "open",
+    TACENTA_ACCOUNT_DELETION: "on",
     TACENTA_DATA_DIR: path.join(dir, "data"),
     // Pushes are written here rather than sent, unless
     // Apple's or Google's settings are in the environment.
@@ -63,7 +64,7 @@ const server = spawn(bin("tacenta-server"), [], {
 children.push(server);
 for (const p of [4720, 4721, 4722, 4723]) await waitFor(p);
 const gateway = spawn(bin("tacenta-gateway"), [], {
-  env: { ...process.env, GATEWAY_BIND: "127.0.0.1:4780" },
+  env: { ...process.env, GATEWAY_BIND: "127.0.0.1:4780", GATEWAY_ACCOUNT_DELETION: "on" },
   stdio: ["ignore", "inherit", "inherit"],
 });
 children.push(gateway);
@@ -79,5 +80,4 @@ if (!existsSync(keyFile)) {
   writeFileSync(keyFile, key + "\n", { mode: 0o600 });
 }
 console.log(`dev server: localhost:4780, tenant "dev", API key in ${keyFile}`);
-console.log(`api-key: ${readFileSync(keyFile, "utf8").trim()}`);
 await new Promise(() => {});

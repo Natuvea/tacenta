@@ -169,6 +169,10 @@ under its handle). Configuration comes from the environment, all optional:
   gateway, `POST /v1/tenants`. That needs PostgreSQL: both built with the
   `postgres` feature, and the gateway's `DATABASE_URL` naming the same database
   as `TACENTA_DATABASE_URL`. A gateway with no `DATABASE_URL` answers `503`)
+- `TACENTA_ACCOUNT_DELETION`: `on` lets a person delete their account (decision
+  0177; default: off). The gateway's `GATEWAY_ACCOUNT_DELETION=on` also takes
+  requests from a web page. Turn them on only when the server you would go back
+  to has them too: an older one does not know which accounts are gone
 - `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY`: PEM certificate and PKCS#8 key;
   set both to serve TLS on every port (default: none, plaintext TCP)
 - Wake push for phones (decision 0162). Apple: `TACENTA_APNS_KEY` (the `.p8` key file),
@@ -176,7 +180,8 @@ under its handle). Configuration comes from the environment, all optional:
   app's bundle id), and `TACENTA_APNS_SANDBOX=1` for development builds.
   Google: `TACENTA_FCM_SERVICE_ACCOUNT` (the service account's JSON key
   file). Default: none, and phones' push tokens are refused. A service that
-  is set but does not load stops startup. `TACENTA_PUSH_LOG` records each
+  is set but does not load stops startup; an empty setting is not set.
+  `TACENTA_PUSH_LOG` records each
   wake to a file in place of sending it, for the cross-language harness;
   never with users.
 

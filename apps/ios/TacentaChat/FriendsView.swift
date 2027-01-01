@@ -39,7 +39,7 @@ struct FriendsView: View {
         .searchable(text: $query, prompt: "Search")
         .autocorrectionDisabled()
         .navigationTitle("Friends")
-        .navigationDestination(for: String.self) { ChatView(user: $0) }
+        .navigationDestination(for: String.self) { ProfileView(user: $0) }
         .toolbar {
             Button { adding = true } label: {
                 Image(systemName: "person.badge.plus").accessibilityLabel("Add a friend")
@@ -65,6 +65,7 @@ struct FriendsView: View {
 
 /// How a friend was checked, in one line.
 func checkedLine(_ friend: Checked) -> String {
+    if friend.blocked { return Policy.shared.block.status }
     if friend.held { return "Has a new phone: check again" }
     let how = friend.by == .call ? "Checked by a call" : "Checked by scanning"
     return friend.on.map { "\(how), \($0)" } ?? how
@@ -168,6 +169,11 @@ struct AddFriendView: View {
     }
 
     private func begin() async {
+        // They are a friend already, and a check would be refused at its end.
+        guard !model.isBlocked("\(model.organisation)/\(name.trimmingCharacters(in: .whitespaces).lowercased())") else {
+            problem = Policy.shared.say(Policy.shared.block.chat, name)
+            return
+        }
         do {
             pending = try await model.client?.contacts().check(username: name)
             problem = nil

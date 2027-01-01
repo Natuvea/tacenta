@@ -1,12 +1,11 @@
 import SwiftUI
 
-/// One chat: who it is with, how they were checked, and what to do with it.
+/// One chat: who it is with, and what to do with it.
 struct DetailsView: View {
     @EnvironmentObject var model: AppModel
     let user: String
     /// Opens the chat at a message the search found.
     let open: (String) -> Void
-    @State private var checking = false
     @State private var clearing = false
     @State private var notKept = false
 
@@ -15,16 +14,7 @@ struct DetailsView: View {
     var body: some View {
         List {
             Section {
-                HStack(spacing: 14) {
-                    Avatar(name: friend, size: 60)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(friend).font(.title3.bold())
-                        Text(model.friends.first { $0.user == user }.map(checkedLine) ?? "Not checked yet")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.vertical, 6)
-                Button("Scan codes again") { checking = true }
+                NavigationLink { ProfileView(user: user, fromChat: true) } label: { FriendHeader(user: user) }
             }
             Section {
                 NavigationLink("Search this chat") { ChatSearchView(user: user, open: open) }
@@ -45,11 +35,13 @@ struct DetailsView: View {
                     Text("Your phone is full, so nothing changed. Make some room first.").foregroundStyle(.red)
                 }
             }
+            Section {
+                NavigationLink(Policy.shared.report.open) { ReportView(user: user) }
+            }
         }
         .navigationTitle("Details")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
-        .sheet(isPresented: $checking) { AddFriendView(name: friend) }
         .alert("Clear this chat?", isPresented: $clearing) {
             Button("Clear", role: .destructive) { notKept = !model.clearChat(user) }
             Button("Cancel", role: .cancel) {}

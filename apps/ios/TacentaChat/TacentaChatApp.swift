@@ -54,6 +54,13 @@ struct RootView: View {
     @State private var asking = false
 
     var body: some View {
+        Group {
+            if model.mustAgree { AgreeView() } else { screen }
+        }
+        .modifier(Told())
+    }
+
+    @ViewBuilder private var screen: some View {
         switch model.phase {
         case .starting:
             ProgressView()
@@ -63,6 +70,8 @@ struct RootView: View {
             StartView()
         case .signedIn:
             MainView()
+        case .gone:
+            GoneView()
         case let .failed(why):
             VStack(spacing: 16) {
                 Text(why).multilineTextAlignment(.center)
@@ -70,6 +79,7 @@ struct RootView: View {
                 if model.refused {
                     Button("Start again on this phone") { asking = true }
                 }
+                BackToOther()
             }
             .padding()
             .alert("Start again on this phone?", isPresented: $asking) {
@@ -88,6 +98,8 @@ struct MainView: View {
     @State private var tab = 0
     /// Changes for each new chat, so that Friends starts at its list.
     @State private var newChats = 0
+    /// Changes when "Change password" is to open: over Me's first screen.
+    @State private var passwords = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -105,18 +117,29 @@ struct MainView: View {
             }
             TabView(selection: $tab) {
                 NavigationStack { ChatsView { newChats += 1; tab = 1 } }
+                    .id(model.deletions)
                     .tabItem { Label("Chats", systemImage: "message") }
                     .badge(model.unread())
                     .tag(0)
                 NavigationStack { FriendsView() }
-                    .id(newChats)
+                    .id([newChats, model.deletions])
                     .tabItem { Label("Friends", systemImage: "person.2") }
                     .tag(1)
-                NavigationStack { MeView() }
+                NavigationStack { MeView(password: passwords > 0) }
+                    .id(passwords)
                     .tabItem { Label("Me", systemImage: "person.crop.circle") }
                     .badge(model.backup == .due ? "!" : nil)
                     .tag(2)
             }
         }
+        .onAppear { openPassword() }
+        .onChange(of: model.changePassword) { _ in openPassword() }
+    }
+
+    private func openPassword() {
+        guard model.changePassword else { return }
+        model.changePassword = false
+        passwords += 1
+        tab = 2
     }
 }

@@ -28,23 +28,32 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.Editable
 import android.text.InputType
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.text.TextWatcher
 import android.text.format.DateFormat
+import android.util.SparseIntArray
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.AbsListView
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.Switch
@@ -53,6 +62,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -63,6 +73,7 @@ import uniffi.tacenta_ffi.BackupState
 import uniffi.tacenta_ffi.Checked
 import uniffi.tacenta_ffi.CheckedBy
 import uniffi.tacenta_ffi.ClientException
+import uniffi.tacenta_ffi.DeleteWith
 import uniffi.tacenta_ffi.LinkOutcome
 import uniffi.tacenta_ffi.Met
 import uniffi.tacenta_ffi.NewWords
@@ -130,6 +141,7 @@ class MainActivity : Activity() {
             missing.setTextColor(SECONDARY)
             phaseChanged()
             stack.lastOrNull()?.update()
+            sayOver()
         }
         show(Starting())
         model.start()
@@ -138,9 +150,57 @@ class MainActivity : Activity() {
         model.onChange()
     }
 
-    /** The system prompt for new-message alerts (first chat, or the Settings switch). */
+    // Over every screen
+
+    private var inFront = false
+    /** What the model has to say is on screen: one thing at a time. */
+    private var over: AlertDialog? = null
+
+    override fun onResume() {
+        super.onResume()
+        inFront = true
+        sayOver()
+    }
+
+    override fun onPause() {
+        inFront = false
+        super.onPause()
+    }
+
+    /** How a deletion ended, or that somebody asked for one. The model hears that it was shown only once it is. */
+    private fun sayOver() {
+        if (!inFront || over != null) return
+        val said = model.said
+        // The terms come before anything the notice leads to.
+        val notice = if (agreeing) null else model.notice
+        val dialog = AlertDialog.Builder(this).setCancelable(false)
+        if (said != null) {
+            dialog.setMessage(said).setPositiveButton("OK", null)
+        } else if (notice != null) {
+            fun words(key: String) = model.policy.say("delete", key)
+            dialog.setTitle(words("notice"))
+                .setMessage(listOfNotNull(notice.other, words("noticeWhat")).joinToString("\n\n"))
+                .setPositiveButton(words("change")) { _, _ -> close(notice, change = true) }
+                .setNegativeButton(words("later")) { _, _ -> close(notice, change = false) }
+        } else return
+        over = dialog.create().apply {
+            setOnShowListener { if (said != null) model.wasSaid() else model.noticeShown(notice!!) }
+            setOnDismissListener {
+                over = null
+                sayOver()
+            }
+            show()
+        }
+    }
+
+    private fun close(notice: AppModel.Notice, change: Boolean) = model.scope.launch {
+        if (model.noticeClosed(notice, change)) push(PasswordScreen())
+    }
+
+    /** The system prompt for new-message alerts (first chat, or the Settings switch). Before Android 13 there is none. */
     private fun askToNotify() {
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFY)
         }
     }
@@ -183,11 +243,14 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        lookAgain()
+        // The size of words may have changed too.
+        if (!lookAgain()) stack.lastOrNull()?.update()
     }
 
     override fun onDestroy() {
         settle?.invoke()
+        inFront = false
+        over?.dismiss()
         stack.forEach { it.closed() }
         if (model.activity === this) {
             model.activity = null
@@ -223,22 +286,32 @@ class MainActivity : Activity() {
     @Deprecated("Activity's own back handling")
     override fun onBackPressed() {
         if (stack.size > 1) back()
+        else if (agreeing) super.onBackPressed()
         else if (model.phase == AppModel.Phase.NEEDS_CODE && model.hasCode) model.keepCode()
         else if ((stack.lastOrNull() as? Tabs)?.leaveSearch() != true) super.onBackPressed()
     }
 
+    /** The phase shown; [AgreeScreen] stands before them all. */
     private var shownPhase: AppModel.Phase? = null
+    private var agreeing = false
 
     private fun phaseChanged() {
-        if (model.phase == shownPhase) return
+        if (model.mustAgree) {
+            if (!agreeing) show(AgreeScreen())
+            agreeing = true
+            return
+        }
+        if (model.phase == shownPhase && !agreeing) return
+        agreeing = false
         shownPhase = model.phase
         look()
         when (model.phase) {
-            AppModel.Phase.STARTING -> {}
+            AppModel.Phase.STARTING -> show(Starting())
             AppModel.Phase.NEEDS_CODE -> show(JoinScreen())
             AppModel.Phase.SIGNED_OUT -> show(StartScreen())
             AppModel.Phase.SIGNED_IN -> show(Tabs())
             AppModel.Phase.FAILED -> show(Failed())
+            AppModel.Phase.GONE -> show(GoneScreen())
         }
     }
 
@@ -346,6 +419,19 @@ class MainActivity : Activity() {
         override val view = centred(label("Tacenta", 28f, bold = true))
     }
 
+    /** Before anything else, once, and again when the terms change. */
+    inner class AgreeScreen : Screen() {
+        override val view = page().apply {
+            (getChildAt(0) as LinearLayout).run {
+                addView(title(model.policy.say("agree", "title")))
+                model.policy.agreeLines.forEach { addView(label(it, 17f).pad(top = 12)) }
+                addView(plain(model.policy.say("links", "terms")) { openLink(model.policy.terms) })
+                addView(plain(model.policy.say("links", "privacy")) { openLink(model.policy.privacy) })
+                addView(filled(model.policy.say("agree", "button")) { model.agree() })
+            }
+        }
+    }
+
     inner class Failed : Screen() {
         private val why = label("", 17f).apply { gravity = Gravity.CENTER }
         private val again = filled("Try again") {
@@ -364,6 +450,7 @@ class MainActivity : Activity() {
             addView(why)
             addView(again, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) })
             addView(afresh, LinearLayout.LayoutParams(MATCH, WRAP))
+            backToOther()?.let { addView(it, LinearLayout.LayoutParams(MATCH, WRAP)) }
         })
 
         override fun update() {
@@ -374,7 +461,22 @@ class MainActivity : Activity() {
         }
     }
 
-    /** In a build with no API key, before anything else: the organisation's code. */
+    /** The account was deleted, but not from this phone: the person clears it, or goes to the other one. */
+    inner class GoneScreen : Screen() {
+        private fun words(key: String) = model.policy.say("delete", key)
+        override val view = centred(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(words("gone"), 22f, bold = true).apply { gravity = Gravity.CENTER })
+            addView(label(words("goneWhat"), 17f).pad(top = 12).apply { gravity = Gravity.CENTER })
+            addView(filled(words("clear"), DANGER) { model.scope.launch { model.clearGone() } })
+            backToOther()?.let { addView(it, LinearLayout.LayoutParams(MATCH, WRAP)) }
+        })
+    }
+
+    /**
+     * The organisation's code: from the first screen, for who has one, and
+     * before anything else in a build that carries no code.
+     */
     inner class JoinScreen : Screen() {
         /** The list of open apps shows no picture of a code in the field. */
         override val secret = true
@@ -393,19 +495,26 @@ class MainActivity : Activity() {
                 .putExtra(ScanActivity.WHOSE, ScanActivity.ORGANISATION), SCAN)
         }
         private val join = filled("Join") { join(pasted.value) }
+        private val without = plain("Go on without an organisation") { ask { model.leaveOrganisation() } }
         private val back = plain("Back") { model.keepCode() }
+        private val toOther = backToOther()
         override val view = page().apply {
             (getChildAt(0) as LinearLayout).run {
                 // The account left this phone, which has no code.
                 if (!model.hasCode) model.startNote?.let { addView(noteCard(it)) }
                 addView(title("Join your organisation"))
                 addView(label("Scan the code your organisation gave you.", 16f, SECONDARY))
+                if (model.otherAccount != null) addView(label(
+                    "You get a new account there, with its own name, friends and chats. The one you have stays on this phone.",
+                    16f, SECONDARY).pad(top = 12))
                 addView(scan)
                 addView(pasted, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(24) })
                 addView(join)
+                if (model.canLeaveOrganisation) addView(without)
                 if (model.hasCode) addView(back)
+                toOther?.let { addView(it) }
                 addView(problem.pad(top = 12))
-                addView(label("This is an early version. Outside experts have not checked it yet.", 13f, SECONDARY).pad(top = 24))
+                addView(earlyVersion())
             }
         }
 
@@ -418,6 +527,8 @@ class MainActivity : Activity() {
             scan.on(!busy)
             join.on(!busy && pasted.value.isNotBlank())
             join.text = if (busy) "Joining…" else "Join"
+            without.isEnabled = !busy
+            toOther?.isEnabled = !busy
         }
 
         fun join(text: String) {
@@ -428,12 +539,17 @@ class MainActivity : Activity() {
                 return
             }
             hideKeyboard()
+            ask { model.join(code) }
+        }
+
+        private fun ask(work: suspend () -> Unit) {
+            if (busy) return
             busy = true
             problem.text = ""
             enable()
             model.scope.launch {
                 try {
-                    model.join(code)
+                    work()
                 } catch (e: ClientException.UnknownTenant) {
                     problem.text = CODE_REFUSED
                 } catch (e: IOException) {
@@ -446,6 +562,14 @@ class MainActivity : Activity() {
             }
         }
     }
+
+    /** While there is no account here: to the other one on this phone. */
+    private fun backToOther() = model.otherAccount?.let { other ->
+        plain("Back to $other") { model.scope.launch { model.switchAccount() } }
+    }
+
+    private fun earlyVersion() =
+        label("This is an early version. Outside experts have not checked it yet.", 13f, SECONDARY).pad(top = 24)
 
     /** Sign-up: a name, then a password (for a computer), then a finger or face. */
     inner class StartScreen : Screen() {
@@ -460,7 +584,8 @@ class MainActivity : Activity() {
         private val next = filled("Next") { step = 1; problem.text = ""; render() }
         private val make = filled("Make my account") { make() }
         private val back = plain("Back") { step = 0; render() }
-        private val another = plain("Use another code") { model.useAnotherCode() }
+        private val another = plain(if (model.inOrganisation) "Use another code" else "Join your organisation") { model.useAnotherCode() }
+        private val toOther = backToOther()
 
         init {
             name.onText { enable() }
@@ -474,6 +599,7 @@ class MainActivity : Activity() {
             make.text = if (busy) "Making your account…" else "Make my account"
             back.isEnabled = !busy
             another.isEnabled = model.canChangeCode
+            toOther?.isEnabled = model.canSwitch
         }
 
         /** Form screens draw on their own actions only: a redraw would take the typing away. */
@@ -490,7 +616,8 @@ class MainActivity : Activity() {
                 body.addView(label("Already use Tacenta?", 15f, SECONDARY).pad(top = 32, bottom = 4))
                 body.addView(plain("I have a new phone") { push(MoveHereScreen()) })
                 body.addView(plain("I lost my phone") { push(LostPhoneScreen()) })
-                if (model.asksForCode) body.addView(another)
+                if (model.inOrganisation || model.otherAccount == null) body.addView(another)
+                toOther?.let { body.addView(it) }
             } else {
                 body.addView(title("Pick a password"))
                 body.addView(password)
@@ -498,6 +625,7 @@ class MainActivity : Activity() {
                 body.addView(back)
             }
             body.addView(problem)
+            if (step == 0) body.addView(earlyVersion())
             enable()
         }
 
@@ -513,7 +641,7 @@ class MainActivity : Activity() {
                     problem.text = AppModel.say(e); step = 0
                 } catch (e: ClientException.UnknownTenant) {
                     // Replaced since the person joined.
-                    problem.text = if (model.asksForCode) CODE_REFUSED else AppModel.say(e)
+                    problem.text = if (model.inOrganisation) CODE_REFUSED else AppModel.say(e)
                     step = 0
                 } catch (e: Exception) {
                     problem.text = AppModel.say(e)
@@ -687,7 +815,7 @@ class MainActivity : Activity() {
                 headings[letter] = heading
                 friendList.addView(heading)
                 friendList.addView(card(group.map { f ->
-                    personRow(displayName(f.user), checkedLine(f), null, 0) { open(ChatScreen(f.user)) }
+                    personRow(displayName(f.user), checkedLine(f), null, 0) { open(ProfileScreen(f.user)) }
                 }))
             }
             // With a few friends, the whole list is in view already.
@@ -717,6 +845,14 @@ class MainActivity : Activity() {
                     else -> null
                 }, dotSays = "Keep your computer signed in") { push(ComputerScreen()) },
             )), LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) })
+            model.switchRow?.let { row ->
+                body.addView(card(listOf(
+                    menuRow(row, R.drawable.tab_friends, AVATAR) { model.scope.launch { model.switchAccount() } }
+                )), LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) })
+                if (model.otherAccount != null) body.addView(
+                    label("Messages to your other account wait until you switch to it.", 13f, SECONDARY)
+                        .apply { setPadding(dp(16), dp(6), dp(16), 0) })
+            }
             body.addView(card(listOf(
                 menuRow("Settings", R.drawable.me_settings, ACCENT) { push(SettingsScreen()) }
             )), LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) })
@@ -726,19 +862,86 @@ class MainActivity : Activity() {
 
     /** One chat: ours on the right, theirs on the left, notices in the middle. */
     inner class ChatScreen(private val user: String, private var found: ChatLine? = null) : Screen() {
-        /** How many messages were drawn last; null before the first time. */
-        private var drawn: Int? = null
+        /** Goes to the found message or the end when next drawn, wherever the reader is. */
+        private var opens = true
         private val otherUnread = label("", 13f, TEXT, bold = true).apply {
             gravity = Gravity.CENTER
             background = rounded(BACKGROUND, 12)
             minWidth = dp(24)
             setPadding(dp(6), 0, dp(6), 0)
         }
-        private val lines = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.VERTICAL
+        private val rows = Rows()
+        /** Where the list goes when next drawn. Not before: any change until then would undo it. */
+        private var goes: (() -> Unit)? = null
+        private val list: ListView = object : ListView(this@MainActivity) {
+            // Without it, typing on a real keyboard picks a row, and the list
+            // goes back there at every change.
+            override fun isInTouchMode() = true
+
+            // The keyboard comes up, or the phone is turned: a reader at the end
+            // stays there. A keyboard still closing after a search leaves the
+            // reader at the message found.
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                val atEnd = lastVisiblePosition == count - 1 && (getChildAt(childCount - 1)?.bottom ?: 0) <= oldh - paddingBottom
+                super.onSizeChanged(w, h, oldw, oldh)
+                if (w != oldw) heights.clear()
+                if (atEnd && (w != oldw || h < oldh && draft.hasFocus()) && goes == null) goes = { toEnd() }
+            }
+
+            override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+                goes?.invoke()
+                goes = null
+                super.onLayout(changed, l, t, r, b)
+            }
+
+            // A real keyboard's arrows and page keys: the list's own look for a picked row.
+            override fun onKeyDown(key: Int, event: KeyEvent): Boolean {
+                val by = when (key) {
+                    KeyEvent.KEYCODE_DPAD_UP -> -height / 2
+                    KeyEvent.KEYCODE_DPAD_DOWN -> height / 2
+                    KeyEvent.KEYCODE_PAGE_UP -> -height
+                    KeyEvent.KEYCODE_PAGE_DOWN -> height
+                    else -> 0
+                }
+                if (by == 0 || !canScrollList(by)) return super.onKeyDown(key, event)
+                smoothScrollBy(by, 250)
+                return true
+            }
+        }.apply {
+            divider = null
+            selector = GradientDrawable()
+            itemsCanFocus = true
+            clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        private val scroll = ScrollView(this@MainActivity).apply { addView(lines) }
+        /** The heights of the rows seen so far, by where they are in the chat. */
+        private val heights = SparseIntArray()
+        /** How far the reader has come: messages after it are new to them. */
+        private var seen = Int.MAX_VALUE
+        private val arrow = ImageView(this@MainActivity).apply {
+            setImageResource(R.drawable.down)
+            setColorFilter(ACCENT)
+            scaleType = ImageView.ScaleType.CENTER
+        }
+        private val number = label("", 16f, ACCENT, bold = true).apply { gravity = Gravity.CENTER }
+        /** Back to the end, for a reader who is far from it or has new messages there: how many, or an arrow. */
+        private val toLatest = FrameLayout(this@MainActivity).apply {
+            background = rounded(SURFACE, 24)
+            elevation = dp(4).toFloat()
+            visibility = View.INVISIBLE
+            addView(arrow, FrameLayout.LayoutParams(MATCH, MATCH))
+            addView(number, FrameLayout.LayoutParams(MATCH, MATCH))
+            number.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnClickListener {
+                goes = {
+                    toEnd()
+                    // This button goes: a screen reader would start again at the top.
+                    list.post { (list.getChildAt(list.childCount - 1)?.tag as? Row)?.read() }
+                }
+                list.requestLayout()
+            }
+        }
         private val draft = field("Message", oneLine = false).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
                 InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -746,52 +949,60 @@ class MainActivity : Activity() {
             background = rounded(BACKGROUND, 8)
             setPadding(dp(12), dp(9), dp(12), dp(9))
         }
+        private val blocked = label(model.policy.say("block", "chat", displayName(user)), 16f, SECONDARY).apply {
+            gravity = Gravity.CENTER
+            setBackgroundColor(SURFACE)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            visibility = View.GONE
+        }
         private val sendButton = plain("Send") {
             val text = draft.value.trim()
+            goes = { toEnd() }
             model.send(text, to = user)
             draft.setText("")
+        }
+        private val writing = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            addView(draft, LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(sendButton)
         }
         override val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar(displayName(user)).apply {
                 addView(otherUnread, FrameLayout.LayoutParams(WRAP, dp(24), Gravity.START or Gravity.CENTER_VERTICAL)
                     .apply { leftMargin = dp(44) })
-                addView(label("•••", 15f).apply {
-                    contentDescription = "Details"
-                    gravity = Gravity.CENTER
-                    setPadding(dp(16), 0, dp(16), 0)
-                    setOnClickListener { hideKeyboard(); push(DetailsScreen(user, this@ChatScreen)) }
-                }, FrameLayout.LayoutParams(WRAP, dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
+                addView(dots("Details") { hideKeyboard(); push(DetailsScreen(user, this@ChatScreen)) })
             })
-            addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setBackgroundColor(SURFACE)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                addView(draft, LinearLayout.LayoutParams(0, WRAP, 1f))
-                addView(sendButton)
-            })
+            addView(FrameLayout(this@MainActivity).apply {
+                addView(list, FrameLayout.LayoutParams(MATCH, MATCH))
+                addView(toLatest, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.BOTTOM)
+                    .apply { setMargins(0, 0, dp(16), dp(16)) })
+            }, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            addView(writing)
+            addView(blocked)
         }
 
         init {
             // Send is there once there is something to send.
             draft.onText { sendButton.visibility = if (draft.value.isBlank()) View.GONE else View.VISIBLE }
             sendButton.visibility = View.GONE
-            // The keyboard comes up: a reader at the end stays there. One still
-            // closing after a search leaves the reader at the message found.
-            scroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-                val before = oldBottom - oldTop
-                if (draft.hasFocus() && bottom - top < before && scroll.scrollY + before >= lines.height) {
-                    scroll.post { scroll.scrollTo(0, lines.height) }
+            // Here, since the list calls it at once.
+            list.setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(list: AbsListView, state: Int) = Unit
+                override fun onScroll(list: AbsListView, first: Int, shown: Int, all: Int) {
+                    seen = maxOf(seen, first + shown)
+                    showToLatest(newAfter(seen, rows.all))
                 }
-            }
+            })
         }
 
         override fun shown() {
             model.openUser = user
             model.openChat(user)
-            if (model.firstChatAsk()) askToNotify()
+            if (Build.VERSION.SDK_INT >= 33 && model.firstChatAsk()) askToNotify()
         }
 
         override fun closed() {
@@ -809,91 +1020,169 @@ class MainActivity : Activity() {
         /** The next drawing opens at [line]. */
         fun goTo(line: ChatLine) {
             found = line
-            drawn = null
+            opens = true
         }
 
-        /** The background now drawn. */
-        private var background: String? = null
+        /** The background and the size of words that the rows are made for. */
+        private var look: Pair<String?, Float>? = null
+
+        /** The last message whole, however tall it is. */
+        private fun toEnd() {
+            // Stops a list still rolling under the finger that let go.
+            list.smoothScrollBy(0, 0)
+            list.setSelectionFromTop(rows.count - 1, -Int.MAX_VALUE / 2)
+        }
+
+        private fun showToLatest(new: Int) {
+            number.text = when { new > 99 -> "99+"; new > 0 -> "$new"; else -> "" }
+            // Not GONE: this also comes while the screen is being laid out.
+            arrow.visibility = if (new > 0) View.INVISIBLE else View.VISIBLE
+            toLatest.visibility = if (new > 0 || isFarBack()) View.VISIBLE else View.INVISIBLE
+            val says = "Go to the latest messages"
+            toLatest.contentDescription = if (new > 0) "$new new. $says" else says
+        }
+
+        /** More than two screens of messages are below. One not seen yet counts as high as those in sight are. */
+        private fun isFarBack(): Boolean {
+            val shown = list.childCount
+            if (shown == 0) return false
+            val first = list.firstVisiblePosition
+            for (i in 0 until shown) heights.put(first + i, list.getChildAt(i).height)
+            val usual = (0 until shown).sumOf { list.getChildAt(it).height } / shown
+            val below = (first + shown until rows.count).asSequence().map { heights.get(it, usual) }
+            return isFar(list.getChildAt(shown - 1).bottom - list.height, below, list.height)
+        }
 
         /** On a wallpaper, small words get a plain patch behind them. */
         private fun readable(words: TextView) = words.apply {
-            if (scroll.background == null) return@apply
+            if (list.background == null) return@apply
             background = rounded(SURFACE and 0xFFFFFF or (205 shl 24), 8)
             setPadding(dp(8), dp(3), dp(8), dp(3))
         }
 
         override fun update() {
-            val behind = model.chats[user]?.background
-            if (behind != background) {
-                background = behind
-                scroll.background = chatBack(behind)
+            writing.visibility = if (model.isBlocked(user)) View.GONE else View.VISIBLE
+            blocked.visibility = if (model.isBlocked(user)) View.VISIBLE else View.GONE
+            // Asked first: with new rows, the list has none until it is drawn.
+            val atEnd = !list.canScrollList(1)
+            val now = model.chats[user]?.background to resources.configuration.fontScale
+            if (now != look) {
+                if (now.first != look?.first) list.background = chatBack(now.first)
+                look = now
+                heights.clear()
+                // New rows, in the same place.
+                val (at, top) = list.firstVisiblePosition to (list.getChildAt(0)?.top ?: 0)
+                list.adapter = rows
+                list.setSelectionFromTop(at, top - list.paddingTop)
             }
             val unread = model.unread(but = user)
             otherUnread.visibility = if (unread > 0) View.VISIBLE else View.GONE
             otherUnread.text = if (unread > 99) "99+" else "$unread"
             otherUnread.contentDescription = "$unread unread in other chats"
-            val atEnd = scroll.scrollY + scroll.height >= lines.height
-            lines.removeAllViews()
-            val all = model.chats[user]?.lines ?: emptyList()
-            var at: View? = null
-            all.forEachIndexed { i, line ->
-                if (i == 0 || line.at - all[i - 1].at > 5 * 60_000) {
-                    lines.addView(readable(label(dayAndTime(line.at), 12f, SECONDARY)), LinearLayout.LayoutParams(WRAP, WRAP)
-                        .apply { gravity = Gravity.CENTER; topMargin = dp(8); bottomMargin = dp(4) })
-                }
-                val bubble = bubble(line)
-                lines.addView(bubble)
-                if (line === found) at = bubble
-            }
-            // Open at the message a search found, or at the end; go to the end
-            // for a new one. Any other drawing leaves the reader where they are.
-            val first = drawn == null
-            val more = all.size != drawn
-            drawn = all.size
-            if (first || more || atEnd) scroll.post {
-                val to = at.takeIf { first }
-                if (to != null) scroll.scrollTo(0, to.top - dp(80))
-                else scroll.scrollTo(0, lines.height)
+            rows.all = model.chats[user]?.lines?.toList() ?: emptyList()
+            rows.notifyDataSetChanged()
+            // Open at the message a search found, or at the end. After that a
+            // reader at the end stays there, and any other where they are.
+            seen = minOf(seen, rows.count)
+            val at = if (opens) rows.all.indexOfFirst { it === found } else -1
+            if (at >= 0) goes = { list.setSelectionFromTop(at, dp(72)) }
+            else if (opens || atEnd && goes == null) goes = { toEnd() }
+            opens = false
+        }
+
+        /** Only the messages in sight have a view, however long the chat is. */
+        private inner class Rows : BaseAdapter() {
+            var all = emptyList<ChatLine>()
+            override fun getCount() = all.size
+            override fun getItem(at: Int) = all[at]
+            override fun getItemId(at: Int) = at.toLong()
+            override fun getViewTypeCount() = Kind.entries.size
+            override fun getItemViewType(at: Int) = all[at].kind.ordinal
+            override fun getView(at: Int, old: View?, parent: ViewGroup): View {
+                val line = all[at]
+                val row = old?.tag as? Row ?: Row(line.kind)
+                row.show(line, if (at == 0 || line.at - all[at - 1].at > 5 * 60_000) dayAndTime(line.at) else null)
+                return row.view
             }
         }
 
-        private fun bubble(line: ChatLine): View {
-            if (line.kind == Kind.NOTICE) {
-                return readable(label(line.text, 13f, SECONDARY).apply { gravity = Gravity.CENTER }).apply {
-                    layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply {
-                        gravity = Gravity.CENTER
-                        setMargins(dp(24), dp(4), dp(24), dp(4))
-                    }
+        /** The view of one message, and of another once that has left the screen. */
+        private inner class Row(kind: Kind) {
+            private val mine = kind == Kind.MINE
+            private var line: ChatLine? = null
+            private var drawn: List<Any?>? = null
+            private val time = readable(label("", 12f, SECONDARY))
+            private val text = if (kind == Kind.NOTICE) readable(label("", 13f, SECONDARY)).apply { gravity = Gravity.CENTER }
+                else label("", 16f).apply {
+                    setPadding(dp(if (mine) 12 else 18), dp(9), dp(if (mine) 18 else 12), dp(9))
+                    minHeight = dp(40)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setOnClickListener { line?.let(::sendAgain) }
+                }
+            private val readAll = label("Read all", 16f, ACCENT, bold = true).apply {
+                setPadding(dp(if (mine) 12 else 18), dp(3), dp(12), dp(12))
+                setOnClickListener { line?.let { hideKeyboard(); push(ReadScreen(if (mine) "Your message" else displayName(user), it.text)) } }
+            }
+            private val status = readable(label("", 13f, SECONDARY)).apply {
+                gravity = if (mine) Gravity.END else Gravity.START
+                setOnClickListener { line?.let(::sendAgain) }
+            }
+            val view = column().apply {
+                tag = this@Row
+                // A screen reader goes to each text by itself, not to the row.
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                addView(time, LinearLayout.LayoutParams(WRAP, WRAP)
+                    .apply { gravity = Gravity.CENTER; topMargin = dp(8); bottomMargin = dp(4) })
+                if (kind == Kind.NOTICE) addView(text, LinearLayout.LayoutParams(WRAP, WRAP).apply {
+                    gravity = Gravity.CENTER
+                    setMargins(dp(24), dp(4), dp(24), dp(4))
+                }) else addView(bubble())
+            }
+
+            private fun bubble(): View {
+                val side = if (mine) Gravity.END else Gravity.START
+                val said = column().apply {
+                    gravity = side
+                    addView(column().apply {
+                        background = BubbleBack(if (mine) MINE_BUBBLE else SURFACE, mine, dp(1).toFloat())
+                        addView(text, LinearLayout.LayoutParams(WRAP, WRAP))
+                        addView(readAll, LinearLayout.LayoutParams(WRAP, WRAP))
+                    }, LinearLayout.LayoutParams(WRAP, WRAP))
+                    addView(status, LinearLayout.LayoutParams(WRAP, WRAP))
+                }
+                val who = picture(if (mine) model.username else displayName(user), 40).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                return LinearLayout(this@MainActivity).apply {
+                    setPadding(if (mine) dp(48) else 0, dp(6), if (mine) 0 else dp(48), dp(6))
+                    // The words take what the picture leaves, and no more than they need.
+                    val rest = LinearLayout.LayoutParams(0, WRAP, 1f)
+                        .apply { if (mine) rightMargin = dp(4) else leftMargin = dp(4) }
+                    if (mine) { addView(said, rest); addView(who) } else { addView(who); addView(said, rest) }
                 }
             }
-            val mine = line.kind == Kind.MINE
-            val text = label(line.text, 16f).apply {
-                background = BubbleBack(if (mine) MINE_BUBBLE else SURFACE, mine, dp(1).toFloat())
-                setPadding(dp(if (mine) 12 else 18), dp(9), dp(if (mine) 18 else 12), dp(9))
-                minHeight = dp(40)
-                gravity = Gravity.CENTER_VERTICAL
-                contentDescription = if (mine && line.delivered) "${line.text}, delivered" else line.text
-                if (line.canSendAgain) setOnClickListener { sendAgain(line) }
-            }
-            val status = line.status
-            val side = if (mine) Gravity.END else Gravity.START
-            val said = column().apply {
-                gravity = side
-                addView(text, LinearLayout.LayoutParams(WRAP, WRAP))
-                if (status != null) addView(readable(label(status, 13f, SECONDARY)).apply {
-                    gravity = side
-                    if (line.canSendAgain) setOnClickListener { sendAgain(line) }
-                }, LinearLayout.LayoutParams(WRAP, WRAP))
-            }
-            val who = picture(if (mine) model.username else displayName(user), 40).apply {
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-            return LinearLayout(this@MainActivity).apply {
-                setPadding(if (mine) dp(48) else 0, dp(6), if (mine) 0 else dp(48), dp(6))
-                // The words take what the picture leaves, and no more than they need.
-                val rest = LinearLayout.LayoutParams(0, WRAP, 1f)
-                    .apply { if (mine) rightMargin = dp(4) else leftMargin = dp(4) }
-                if (mine) { addView(said, rest); addView(who) } else { addView(who); addView(said, rest) }
+
+            /** A screen reader goes here; nothing happens without one. */
+            fun read() { text.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null) }
+
+            /** [line], under its [day] if some time went by before it. */
+            fun show(line: ChatLine, day: String?) {
+                val now = listOf(line, day, line.status, line.delivered)
+                if (now == drawn) return
+                drawn = now
+                this.line = line
+                time.text = day
+                time.visibility = if (day == null) View.GONE else View.VISIBLE
+                if (line.kind == Kind.NOTICE) { text.text = line.text; return }
+                val beginning = beginning(line.text)
+                val shown = beginning ?: line.text
+                text.text = shown
+                text.contentDescription = if (mine && line.delivered) "$shown, delivered" else shown
+                readAll.visibility = if (beginning == null) View.GONE else View.VISIBLE
+                status.text = line.status
+                status.visibility = if (line.status == null) View.GONE else View.VISIBLE
+                text.isClickable = line.canSendAgain
+                status.isClickable = line.canSendAgain
             }
         }
 
@@ -908,9 +1197,203 @@ class MainActivity : Activity() {
         }
     }
 
-    /** One chat: who it is with, how they were checked, and what to do with the chat. */
-    inner class DetailsScreen(private val user: String, private val chat: ChatScreen) : Screen() {
+    /** One message too long for a chat, all of it. In pieces: one view with it all can take seconds to draw. */
+    inner class ReadScreen(name: String, private val text: String) : Screen() {
+        private var pieces = emptyList<String>()
+        private var cutting: Job? = null
+        /** The size of words that the pieces are made for. */
+        private var scale = resources.configuration.fontScale
+        private val rows = object : BaseAdapter() {
+            override fun getCount() = pieces.size
+            override fun getItem(at: Int) = pieces[at]
+            override fun getItemId(at: Int) = at.toLong()
+            // A new view each time: words in a used one can't be picked any more.
+            override fun getView(at: Int, old: View?, parent: ViewGroup) = piece(pieces[at])
+        }
+        private val list = object : ListView(this@MainActivity) {
+            // Also when the phone is turned.
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                if (w != oldw) cut(w - paddingLeft - paddingRight)
+            }
+        }.apply {
+            divider = null
+            selector = GradientDrawable()
+            itemsCanFocus = true
+            clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+            adapter = rows
+        }
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar(name).apply {
+                addView(plain("Copy") { copy(text) }, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END or Gravity.CENTER_VERTICAL))
+            })
+            addView(list, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+
+        /** Nothing between two pieces shows where one ends. */
+        private fun piece(text: String) = object : TextView(this@MainActivity) {
+            // Made before it is on screen, its words can't be picked until it is turned off and on.
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                isEnabled = false
+                isEnabled = true
+            }
+        }.apply {
+            this.text = text
+            textSize = 17f
+            setTextColor(TEXT)
+            includeFontPadding = false
+            breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
+            setTextIsSelectable(true)
+        }
+
+        /** Into pieces that end where a line does. */
+        private fun cut(width: Int) {
+            // Turned again meanwhile: only the last one counts.
+            cutting?.cancel()
+            cutting = model.scope.launch {
+                val paint = piece("").paint
+                pieces = withContext(Dispatchers.Default) { pieces(text) { lastLine(it, paint, width) } }
+                rows.notifyDataSetChanged()
+            }
+        }
+
+        override fun update() {
+            val now = resources.configuration.fontScale
+            if (now == scale) return
+            scale = now
+            if (list.width > 0) cut(list.width - list.paddingLeft - list.paddingRight)
+        }
+
+        private fun lastLine(text: String, paint: TextPaint, width: Int) =
+            StaticLayout.Builder.obtain(text, 0, text.length, paint, width).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+                .build().run { getLineStart(lineCount - 1) }
+    }
+
+    /** A friend's picture and name, and how they were checked. */
+    private inner class FriendHeader(private val user: String, tap: (() -> Unit)? = null) {
         private val checked = label("", 15f, SECONDARY)
+        val view = LinearLayout(this@MainActivity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            addView(picture(displayName(user), 60))
+            addView(column().apply {
+                setPadding(dp(14), 0, 0, 0)
+                addView(label(displayName(user), 20f, bold = true))
+                addView(checked)
+            }, LinearLayout.LayoutParams(0, WRAP, 1f))
+            if (tap != null) {
+                addView(chevron())
+                setOnClickListener { tap() }
+            }
+        }
+
+        fun update() {
+            checked.text = model.friends.find { it.user == user }?.let { checkedLine(it) } ?: "Not checked yet"
+        }
+    }
+
+    /** One friend: who they are, and what to do with them. [fromChat]: their chat is the way back. */
+    inner class ProfileScreen(private val user: String, fromChat: Boolean = false) : Screen() {
+        private val friend = FriendHeader(user)
+        private val scan = card(listOf(menuRow("Scan codes again") { push(AddFriendScreen(displayName(user))) }))
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar("").apply { addView(dots("Friend settings") { push(FriendSettingsScreen(user)) }) })
+            addView(page().apply {
+                (getChildAt(0) as LinearLayout).run {
+                    addView(card(listOf(friend.view)))
+                    if (!fromChat) addView(card(listOf(menuRow("Messages") { push(ChatScreen(user)) })), below())
+                    addView(scan, below())
+                }
+            }, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+
+        override fun update() {
+            friend.update()
+            scan.visibility = if (model.isBlocked(user)) View.GONE else View.VISIBLE
+        }
+    }
+
+    /** Blocking, reporting and deleting one friend. */
+    inner class FriendSettingsScreen(private val user: String) : Screen() {
+        private val name = displayName(user)
+        private fun words(part: String, key: String) = model.policy.say(part, key, name)
+        private val problem = label("", 15f, RED).pad(left = 16, top = 12, right = 16)
+        private val block = Switch(this@MainActivity).apply {
+            text = words("block", "block")
+            textSize = 17f
+            setTextColor(TEXT)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            // A tap or a drag by the person; update() only shows what is kept.
+            setOnCheckedChangeListener { _, on ->
+                if (on != model.isBlocked(user)) {
+                    if (on) ask("block", "block") { model.setBlocked(user, true) } else act { model.setBlocked(user, false) }
+                }
+            }
+        }
+        private val blockCard = card(listOf(block))
+        private val removeCard = card(listOf(label(words("remove", "remove"), 17f, RED).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setOnClickListener {
+                ask("remove", "button") {
+                    model.deleteFriend(user)
+                    // Past their profile and chat, to the lists, also if the
+                    // person went back a screen meanwhile.
+                    while (stack.size > 2) stack.removeAt(stack.size - 2).closed()
+                    if (stack.size > 1) pop()
+                }
+            }
+        }))
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar("Settings"))
+            addView(page().apply {
+                (getChildAt(0) as LinearLayout).run {
+                    addView(blockCard)
+                    addView(card(listOf(menuRow(words("report", "open")) { push(ReportScreen(user)) })), below())
+                    addView(removeCard, below())
+                    addView(problem)
+                }
+            }, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+
+        private fun ask(part: String, button: String, work: suspend () -> Unit) {
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(words(part, "ask"))
+                .setMessage(words(part, "what"))
+                .setPositiveButton(words(part, button)) { _, _ -> act(work) }
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener { update() }
+                .show()
+        }
+
+        private fun act(work: suspend () -> Unit) {
+            model.scope.launch {
+                problem.text = try {
+                    work()
+                    ""
+                } catch (e: Exception) {
+                    AppModel.say(e)
+                }
+                update()
+            }
+        }
+
+        override fun update() {
+            val friend = model.friends.any { it.user == user }
+            block.isChecked = model.isBlocked(user)
+            for (card in listOf(blockCard, removeCard)) card.visibility = if (friend) View.VISIBLE else View.GONE
+        }
+    }
+
+    /** One chat: who it is with, and what to do with the chat. */
+    inner class DetailsScreen(private val user: String, private val chat: ChatScreen) : Screen() {
+        private val friend = FriendHeader(user) { push(ProfileScreen(user, fromChat = true)) }
         private val mute = switch("Mute notifications", { it.muted }) { model.setMuted(user, it) }
         private val pin = switch("Pin to top", { it.pinned }) { model.setPinned(user, it) }
         private val problem = label("", 15f, RED).pad(left = 16, top = 12, right = 16)
@@ -919,19 +1402,7 @@ class MainActivity : Activity() {
             addView(topBar("Details"))
             addView(page().apply {
                 (getChildAt(0) as LinearLayout).run {
-                    addView(card(listOf(
-                        LinearLayout(this@MainActivity).apply {
-                            gravity = Gravity.CENTER_VERTICAL
-                            setPadding(dp(16), dp(14), dp(16), dp(14))
-                            addView(picture(displayName(user), 60))
-                            addView(column().apply {
-                                setPadding(dp(14), 0, 0, 0)
-                                addView(label(displayName(user), 20f, bold = true))
-                                addView(checked)
-                            }, LinearLayout.LayoutParams(0, WRAP, 1f))
-                        },
-                        menuRow("Scan codes again") { push(AddFriendScreen(displayName(user))) },
-                    )))
+                    addView(card(listOf(friend.view)))
                     addView(card(listOf(
                         menuRow("Search this chat") { push(ChatSearchScreen(user, chat)) },
                     )), below())
@@ -943,12 +1414,13 @@ class MainActivity : Activity() {
                             setOnClickListener { askToClear() }
                         },
                     )), below())
+                    addView(card(listOf(
+                        menuRow(model.policy.say("report", "open")) { push(ReportScreen(user)) },
+                    )), below())
                     addView(problem)
                 }
             }, LinearLayout.LayoutParams(MATCH, 0, 1f))
         }
-
-        private fun below() = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) }
 
         private fun switch(text: String, now: (Chat) -> Boolean, keep: (Boolean) -> Boolean) = Switch(this@MainActivity).apply {
             this.text = text
@@ -975,9 +1447,84 @@ class MainActivity : Activity() {
         }
 
         override fun update() {
-            checked.text = model.friends.find { it.user == user }?.let { checkedLine(it) } ?: "Not checked yet"
+            friend.update()
             mute.isChecked = model.chats[user]?.muted == true
             pin.isChecked = model.chats[user]?.pinned == true
+        }
+    }
+
+    /**
+     * A report about a friend. The app sends nothing itself: the person sees
+     * all of it, and sends it from their own email.
+     */
+    inner class ReportScreen(private val user: String) : Screen() {
+        private fun words(key: String) = model.policy.say("report", key, displayName(user))
+
+        /** Their latest messages, the newest first. */
+        private val theirs = model.chats[user]?.lines.orEmpty().filter { it.kind == Kind.THEIRS }.takeLast(20).reversed()
+        private val picked = mutableSetOf<String>()
+        private var reason: Int? = null
+        private val preview = label("", 14f).apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setTextIsSelectable(true)
+        }
+        private val said = label("", 15f).pad(left = 16, top = 12, right = 16)
+        private val ready = column().apply {
+            visibility = View.GONE
+            addView(section(words("preview")))
+            addView(card(listOf(preview)))
+            addView(filled(words("send")) {
+                said.text = if (openLink(model.policy.reportLink(user, preview.text.toString()))) "" else words("noMail")
+            })
+            addView(plain(words("copy")) { copy(preview.text.toString()); said.text = words("copied") })
+            addView(said)
+            addView(label(words("note"), 13f, SECONDARY).pad(left = 16, top = 6, right = 16, bottom = 16))
+        }
+        private val reasons = android.widget.RadioGroup(this@MainActivity).apply {
+            model.policy.reasons.forEachIndexed { i, text ->
+                addView(choice(android.widget.RadioButton(this@MainActivity), text).apply { id = i + 1 },
+                    android.widget.RadioGroup.LayoutParams(MATCH, WRAP))
+            }
+            setOnCheckedChangeListener { _, id -> reason = id - 1; write() }
+        }
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar(words("title")))
+            addView(page().apply {
+                (getChildAt(0) as LinearLayout).run {
+                    addView(section(words("why")))
+                    addView(card(listOf(reasons)))
+                    if (theirs.isNotEmpty()) {
+                        addView(section(words("messages")))
+                        addView(card(theirs.map { line ->
+                            choice(android.widget.CheckBox(this@MainActivity), beginning(line.text) ?: line.text).apply {
+                                maxLines = 3
+                                setOnCheckedChangeListener { _, on ->
+                                    if (on) picked.add(line.id) else picked.remove(line.id)
+                                    write()
+                                }
+                            }
+                        }))
+                        addView(label(words("messagesNote"), 13f, SECONDARY).pad(left = 16, top = 6, right = 16))
+                    }
+                    addView(ready)
+                }
+            }, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+
+        private fun <B : android.widget.CompoundButton> choice(button: B, text: String) = button.apply {
+            this.text = text
+            textSize = 17f
+            setTextColor(TEXT)
+            setPadding(dp(8), dp(10), dp(16), dp(10))
+        }
+
+        private fun write() {
+            val reason = reason ?: return
+            preview.text = model.policy.reportText(user, model.address, reason,
+                theirs.reversed().filter { it.id in picked }.map { it.at to it.text })
+            said.text = ""
+            ready.visibility = View.VISIBLE
         }
     }
 
@@ -1235,8 +1782,13 @@ class MainActivity : Activity() {
         }
 
         private fun begin() = model.scope.launch {
+            val who = name.value.trim()
+            // They are a friend already, and a check would be refused at its end.
+            if (model.isBlocked("${model.organisation}/${who.lowercase()}")) {
+                problem.text = model.policy.say("block", "chat", who)
+                return@launch
+            }
             try {
-                val who = name.value.trim()
                 pending = model.io { model.client!!.contacts().check(who) }
                 problem.text = ""
             } catch (e: Exception) {
@@ -1547,7 +2099,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Settings: the organisation, the password, a new words card, moving to a new phone. */
+    /** Settings: the organisation, the password, a new words card, moving to a new phone, deleting the account. */
     inner class SettingsScreen : Screen() {
         private val alerts = Switch(this@MainActivity).apply {
             text = "New message alerts"
@@ -1574,11 +2126,12 @@ class MainActivity : Activity() {
             addView(page().apply {
                 (getChildAt(0) as LinearLayout).run {
                     addView(section("Account"))
-                    addView(card(listOf(
-                        factRow("Organisation", model.organisation),
+                    addView(card(listOfNotNull(
+                        if (model.inOrganisation) factRow("Organisation", model.organisation) else null,
                         menuRow("Change password") { push(PasswordScreen()) },
                         menuRow("Make a new secret words card") { push(NewWordsScreen()) },
                         menuRow("Move to a new phone") { push(MoveAwayScreen()) },
+                        menuRow(model.policy.say("delete", "open"), color = RED) { push(DeleteScreen()) },
                     )))
                     addView(section("Notifications"))
                     addView(card(listOf(alerts)))
@@ -1586,6 +2139,8 @@ class MainActivity : Activity() {
                     addView(section("About"))
                     addView(card(listOf(
                         factRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"),
+                        menuRow(model.policy.say("links", "terms")) { openLink(model.policy.terms) },
+                        menuRow(model.policy.say("links", "privacy")) { openLink(model.policy.privacy) },
                         menuRow("Licences") { push(LicencesScreen()) },
                     )))
                 }
@@ -1593,15 +2148,132 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Deleting the account, for good: with a face or finger, or, if those
+     * changed, with the password or the words.
+     */
+    inner class DeleteScreen : Screen() {
+        private fun words(key: String) = model.policy.say("delete", key)
+        private var by = Proof.KEY
+        private var busy = false
+        override val secret get() = by != Proof.KEY
+        override val holdsBack get() = busy
+        private val password = field("Password", secret = true)
+        private val typed = wordsBox()
+        private val count = label("", 13f, SECONDARY)
+        private val problem = label("", 15f, RED)
+        private val delete = filled(words("button"), DANGER) { confirm() }
+        override val view = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(topBar(words("title")))
+            addView(page(), LinearLayout.LayoutParams(MATCH, 0, 1f))
+        }
+        private val body = ((view as LinearLayout).getChildAt(1) as ScrollView).getChildAt(0) as LinearLayout
+        private val lines = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        private val others = mutableListOf<Button>()
+
+        init {
+            password.onText { enable() }
+            typed.onText { enable() }
+        }
+
+        private fun enable() {
+            count.text = wordsCount(typed.value)
+            for (field in listOf(password, typed)) field.isEnabled = !busy
+            for (other in others) other.isEnabled = !busy
+            delete.text = words(if (busy) "working" else "button")
+            delete.on(!busy && when (by) {
+                Proof.KEY -> true
+                Proof.PASSWORD -> password.value.isNotEmpty()
+                Proof.WORDS -> AppModel.words(typed.value).size == 13
+            }, DANGER)
+        }
+
+        /** Form screens draw on their own actions only: a redraw would take the typing away. */
+        override fun update() {
+            if (body.childCount == 0) render()
+            // The account may be gone from the model while this is still on screen.
+            if (busy) return
+            lines.removeAllViews()
+            for (line in model.deleteLines)
+                lines.addView(label(line, 17f).pad(top = 12))
+        }
+
+        private fun render() {
+            body.removeAllViews()
+            others.clear()
+            body.addView(lines)
+            when (by) {
+                Proof.KEY -> {}
+                Proof.PASSWORD -> {
+                    body.addView(section("Your password now"))
+                    body.addView(password)
+                }
+                Proof.WORDS -> {
+                    body.addView(section("Your 13 secret words"))
+                    body.addView(typed)
+                    body.addView(count.pad(top = 4))
+                }
+            }
+            body.addView(delete)
+            body.addView(problem.pad(top = 12))
+            for ((proof, key) in listOf(Proof.PASSWORD to "password", Proof.WORDS to "words")) if (proof != by)
+                others.add(plain(words(key)) { use(proof) }.apply { textSize = 14f })
+            others.forEach { body.addView(it) }
+            enable()
+        }
+
+        private fun use(proof: Proof) {
+            by = proof
+            problem.text = ""
+            render()
+            keepSecret(secret)
+        }
+
+        private fun confirm() {
+            hideKeyboard()
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage(words("ask"))
+                .setPositiveButton(words("confirm")) { _, _ -> delete() }
+                .setNegativeButton(words("cancel"), null)
+                .show()
+        }
+
+        private fun delete() = model.scope.launch {
+            if (busy) return@launch
+            busy = true
+            problem.text = ""
+            enable()
+            try {
+                model.deleteAccount(when (by) {
+                    Proof.KEY -> null
+                    Proof.PASSWORD -> DeleteWith.Current(password.value)
+                    Proof.WORDS -> DeleteWith.Words(AppModel.words(typed.value))
+                })
+            } catch (e: IOException) {
+                problem.text = NOT_KEPT
+            } catch (e: Exception) {
+                // The fingers or faces changed, or there are none.
+                if (by == Proof.KEY && AppModel.isKeyLost(e) && stack.lastOrNull() === this@DeleteScreen) use(Proof.PASSWORD)
+                else problem.text = model.sayNotDeleted(e)
+            }
+            busy = false
+            enable()
+        }
+    }
+
+    /** What shows that it is the person's own account. */
+    private enum class Proof { KEY, PASSWORD, WORDS }
+
     /** The licences of the software in the app, in a list that makes only the rows on the screen. */
     inner class LicencesScreen : Screen() {
         override val view = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar("Licences"))
-            addView(android.widget.ListView(this@MainActivity).apply {
+            addView(ListView(this@MainActivity).apply {
                 divider = null
                 val parts = Licences.read(assets)
-                adapter = object : android.widget.BaseAdapter() {
+                adapter = object : BaseAdapter() {
                     override fun getCount() = parts.size
                     override fun getItem(at: Int) = parts[at]
                     override fun getItemId(at: Int) = at.toLong()
@@ -2116,6 +2788,7 @@ class MainActivity : Activity() {
 
     /** How a friend was checked, in one line. */
     private fun checkedLine(f: Checked): String {
+        if (f.blocked) return model.policy.say("block", "status")
         val how = if (f.by == CheckedBy.CALL) "Checked by a call" else "Checked by scanning"
         return if (f.held) "Has a new phone: check again" else f.on?.let { "$how, $it" } ?: how
     }
@@ -2217,6 +2890,25 @@ class MainActivity : Activity() {
         minimumHeight = dp(52)
     }
 
+    /** The button at the right of a [topBar]. */
+    private fun dots(says: String, onClick: () -> Unit) = label("•••", 15f).apply {
+        contentDescription = says
+        gravity = Gravity.CENTER
+        setPadding(dp(16), 0, dp(16), 0)
+        setOnClickListener { onClick() }
+        layoutParams = FrameLayout.LayoutParams(WRAP, dp(48), Gravity.END or Gravity.CENTER_VERTICAL)
+    }
+
+    /** The mark of a row that opens another screen. */
+    private fun chevron() = label("›", 22f, SECONDARY).apply {
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        includeFontPadding = false
+        setPadding(dp(10), 0, 0, dp(3))
+    }
+
+    /** Where one card goes under another. */
+    private fun below() = LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(16) }
+
     /** Rows in a white rounded box, with thin lines between. */
     private fun card(rows: List<View>) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -2267,6 +2959,7 @@ class MainActivity : Activity() {
         tint: Int = 0,
         trailing: String? = null,
         dotSays: String = "Not backed up yet",
+        color: Int = TEXT,
         onClick: () -> Unit,
     ) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
@@ -2275,16 +2968,12 @@ class MainActivity : Activity() {
             setImageResource(icon)
             setColorFilter(tint)
         }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { rightMargin = dp(14) })
-        addView(label(text, 17f), LinearLayout.LayoutParams(0, WRAP, 1f))
+        addView(label(text, 17f, color), LinearLayout.LayoutParams(0, WRAP, 1f))
         val dot = trailing == "●"
         if (trailing != null) addView(label(trailing, if (dot) 14f else 15f, if (dot) RED else SECONDARY).apply {
             if (dot) contentDescription = dotSays
         })
-        addView(label("›", 22f, SECONDARY).apply {
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            includeFontPadding = false
-            setPadding(dp(10), 0, 0, dp(3))
-        })
+        addView(chevron())
         setOnClickListener { onClick() }
     }
 
@@ -2353,20 +3042,20 @@ class MainActivity : Activity() {
         override fun afterTextChanged(s: Editable?) = action()
     })
 
-    private fun filled(text: String, onClick: () -> Unit) = Button(this).apply {
+    private fun filled(text: String, color: Int = FILLED, onClick: () -> Unit) = Button(this).apply {
         this.text = text
         isAllCaps = false
         textSize = 17f
         setTextColor(Color.WHITE)
-        on(true)
+        on(true, color)
         setOnClickListener { onClick() }
         layoutParams = LinearLayout.LayoutParams(MATCH, dp(50)).apply { topMargin = dp(16) }
     }
 
     /** Turns a filled button on or off, with its colour. */
-    private fun Button.on(enabled: Boolean) {
+    private fun Button.on(enabled: Boolean, color: Int = FILLED) {
         isEnabled = enabled
-        background = rounded(if (enabled) FILLED else DISABLED, 12)
+        background = rounded(if (enabled) color else DISABLED, 12)
     }
 
     private fun plain(text: String, enabled: Boolean = true, onClick: () -> Unit) = Button(this).apply {
@@ -2397,6 +3086,14 @@ class MainActivity : Activity() {
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
     }
 
+    /** In the browser, or the email app. Whether there is one. */
+    private fun openLink(link: String): Boolean = try {
+        startActivity(Intent(if (link.startsWith("mailto:")) Intent.ACTION_SENDTO else Intent.ACTION_VIEW, Uri.parse(link)))
+        true
+    } catch (e: android.content.ActivityNotFoundException) {
+        false
+    }
+
     private fun copy(text: String) {
         (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
             .setPrimaryClip(ClipData.newPlainText("code", text))
@@ -2425,6 +3122,8 @@ class MainActivity : Activity() {
         /** Under white words, by day and by night. */
         private val FILLED = Color.rgb(0, 98, 215)
         private val BADGE = Color.rgb(215, 0, 21)
+        /** Under white words: what can't be undone. */
+        private val DANGER = Color.rgb(215, 0, 21)
         private val SECONDARY get() = shade(Color.rgb(108, 108, 112), Color.rgb(152, 152, 157))
         private val TAB_OFF get() = shade(Color.DKGRAY, Color.rgb(174, 174, 178))
         private val RED get() = shade(Color.rgb(215, 0, 21), Color.rgb(255, 69, 58))

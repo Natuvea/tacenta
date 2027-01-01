@@ -438,7 +438,8 @@ pub struct Relay {
     /// when the snapshot was taken.
     max_total_bytes: u64,
     /// Each device's records key, once it has registered one: what is
-    /// stored for it from then on is sealed. Persisted; never removed.
+    /// stored for it from then on is sealed. Persisted; removed only with the
+    /// user ([`Relay::remove_user`]).
     records_keys: HashMap<DeviceAddr, [u8; 32]>,
 }
 
@@ -514,7 +515,7 @@ impl Relay {
     }
 
     /// Register `device`'s records key (the caller has checked it is one).
-    /// A later key replaces it; none is ever removed. Refused (`false`, and
+    /// A later key replaces it; only [`Relay::remove_user`] removes one. Refused (`false`, and
     /// nothing changed) while a plain message waits for the device: seal its
     /// backlog first ([`Relay::reseal`]). So a keyed device never holds one.
     pub fn set_records_key(&mut self, device: &DeviceAddr, key: [u8; 32]) -> bool {
@@ -621,6 +622,22 @@ impl Relay {
             self.total_bytes += size as u64;
         }
         result
+    }
+
+    /// Remove everything held for `handle`, a deleted account (decision
+    /// 0177): each device's queue and records key. Returns whether there was
+    /// anything. Messages the user sent stay in the queues they wait in.
+    ///
+    /// The relay keeps no list of deleted accounts, so a later send makes a
+    /// queue again; the server's regular clean-up calls this again.
+    pub fn remove_user(&mut self, handle: &str) -> bool {
+        let keys = self.records_keys.len();
+        self.records_keys.retain(|device, _| device.user != handle);
+        let queues = self.queues.len();
+        self.queues.retain(|device, _| device.user != handle);
+        let freed = self.user_bytes.remove(handle).unwrap_or(0);
+        self.total_bytes = self.total_bytes.saturating_sub(freed as u64);
+        self.records_keys.len() != keys || self.queues.len() != queues
     }
 
     /// The messages waiting for a device that it has not yet acknowledged,
@@ -1167,5 +1184,136 @@ mod audit_tests {
             Enqueued::Ok,
             "draining a user frees the global ceiling"
         );
+    }
+}
+
+#[cfg(test)]
+mod remove_user_tests {
+    use super::*;
+    use tacenta_wire::Kind;
+
+    /// What a device's queue holds and its cursor.
+    fn queue(relay: &Relay, device: &DeviceAddr) -> (Vec<Held>, u64) {
+        (relay.pending(device).to_vec(), relay.cursor(device))
+    }
+
+    /// The byte totals are what a recount of the queues gives, and a restored
+    /// snapshot is the same relay.
+    fn check(relay: &Relay) {
+        let mut users: HashMap<String, usize> = HashMap::new();
+        for (device, q) in &relay.queues {
+            let bytes: usize = q.pending().iter().map(Held::byte_len).sum();
+            *users.entry(device.user.clone()).or_insert(0) += bytes;
+        }
+        let total: u64 = users.values().map(|b| *b as u64).sum();
+        assert_eq!(relay.user_bytes, users);
+        assert_eq!(relay.total_bytes, total);
+
+        let snapshot = relay.snapshot();
+        let back = Relay::restore(&snapshot).expect("restores");
+        assert_eq!(back.snapshot(), snapshot);
+        assert_eq!(back.user_bytes, relay.user_bytes);
+        assert_eq!(back.total_bytes, relay.total_bytes);
+        assert_eq!(back.records_keys, relay.records_keys);
+    }
+
+    /// Any mix of sends, sealed sends, acks, keys and removals: a removal
+    /// takes that user's queues and keys and nothing else, one whose name it
+    /// starts or ends included, and the totals always equal a recount.
+    #[test]
+    fn removing_a_user_leaves_the_rest_and_the_totals_right() {
+        let users = ["acme/al", "acme/alice", "acme/a", "acme", "other/al"];
+        let mut devices = Vec::new();
+        for user in users {
+            for n in 1..=3 {
+                devices.push(DeviceAddr::new(user, n));
+            }
+        }
+        let mut seed = 0x0177_0177_0177_0177u64;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut relay = Relay::new();
+        let mut removed = 0;
+        for step in 0..4000u64 {
+            let to = devices[next(devices.len())].clone();
+            match next(20) {
+                0 => {
+                    let user = users[next(users.len())];
+                    let others: Vec<_> = devices
+                        .iter()
+                        .filter(|d| d.user != user)
+                        .map(|d| (d, queue(&relay, d), relay.records_key(d).copied()))
+                        .collect();
+                    let held = relay.queues.keys().any(|d| d.user == user)
+                        || relay.records_keys.keys().any(|d| d.user == user);
+                    assert_eq!(relay.remove_user(user), held);
+                    assert!(!relay.remove_user(user), "nothing is left");
+                    removed += u32::from(held);
+                    for d in devices.iter().filter(|d| d.user == user) {
+                        assert_eq!(queue(&relay, d), (Vec::new(), 0));
+                        assert_eq!(relay.records_key(d), None);
+                    }
+                    for (d, before, key) in others {
+                        // Every sealed item here has a tag, so it equals
+                        // itself.
+                        assert_eq!(queue(&relay, d), before);
+                        assert_eq!(relay.records_key(d).copied(), key);
+                    }
+                }
+                1 => {
+                    relay.set_records_key(&to, [next(256) as u8; 32]);
+                }
+                2..=5 => {
+                    let waiting = relay.pending(&to).len();
+                    if waiting > 0 {
+                        let up_to = relay.cursor(&to) + 1 + next(waiting) as u64;
+                        assert!(relay.ack(&to, up_to));
+                    }
+                }
+                6..=9 => {
+                    let item = vec![7; next(300) + 1];
+                    let mut tag = [0; 32];
+                    tag[..8].copy_from_slice(&step.to_le_bytes());
+                    relay.enqueue_sealed(&to, item, Some(tag));
+                }
+                _ => {
+                    let from = devices[next(devices.len())].clone();
+                    let mut payload = step.to_le_bytes().to_vec();
+                    payload.resize(8 + next(300), 0);
+                    let kind = Kind::Dm;
+                    relay.enqueue(&to, &from, Envelope { kind, payload });
+                }
+            }
+            check(&relay);
+        }
+        assert!(removed > 50, "only {removed} removals had anything");
+    }
+
+    /// Messages the deleted user sent stay in the queues of the people they
+    /// were sent to, and the user's own bytes are free for others at once.
+    #[test]
+    fn messages_the_user_sent_stay_and_the_users_bytes_are_freed() {
+        let mut relay = Relay::new();
+        let (al, alice) = (
+            DeviceAddr::new("acme/al", 1),
+            DeviceAddr::new("acme/alice", 1),
+        );
+        let env = |byte: u8| Envelope {
+            kind: Kind::Dm,
+            payload: vec![byte; 100],
+        };
+        relay.enqueue(&alice, &al, env(1));
+        let without = (relay.snapshot(), relay.total_bytes);
+        relay.enqueue(&al, &alice, env(2));
+        relay.set_records_key(&DeviceAddr::new("acme/al", 2), [1; 32]);
+        assert!(relay.remove_user("acme/al"));
+        assert_eq!((relay.snapshot(), relay.total_bytes), without);
+        assert_eq!(relay.pending(&alice).len(), 1);
+        assert!(!relay.remove_user("acme/nobody"));
+        check(&relay);
     }
 }

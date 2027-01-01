@@ -4,6 +4,8 @@ import Tacenta
 /// The header, then rows: back up your account, the computer, Settings.
 struct MeView: View {
     @EnvironmentObject var model: AppModel
+    /// Whether "Change password" is open at the start.
+    @State var password = false
     @State private var adding = false
 
     var body: some View {
@@ -45,11 +47,21 @@ struct MeView: View {
                     }
                 }
             }
+            if let row = model.switchRow {
+                Section {
+                    Button { Task { await model.switchAccount() } } label: {
+                        RowLabel(text: row, icon: "building.2", tint: .indigo).foregroundStyle(.primary)
+                    }
+                } footer: {
+                    if model.otherAccount != nil { Text("Messages to your other account wait until you switch to it.") }
+                }
+            }
             Section {
                 NavigationLink { SettingsView() } label: { RowLabel(text: "Settings", icon: "gearshape", tint: .blue) }
             }
         }
         .navigationTitle("Me")
+        .navigationDestination(isPresented: $password) { PasswordView() }
         .sheet(isPresented: $adding) { AddFriendView() }
         .refreshable { await model.refresh() }
     }

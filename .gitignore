@@ -15,6 +15,7 @@ deploy/dl/tacenta-*
 /bindings/swift/dist
 /bindings/swift/.staging
 /bindings/swift/.build
+/bindings/swift/.swiftpm
 /bindings/android/dist
 /bindings/android/.staging
 /bindings/android/lib/build
@@ -28,6 +29,9 @@ deploy/dl/tacenta-*
 /bindings/android/reference/.gradle
 /bindings/android/reference/.kotlin
 /deploy/logs/
+
+# Apple's and Google's keys for alerts, which exist only on the server.
+/deploy/push/
 
 # Ops dashboard: the bcrypt credential snippet and the rendered page are
 # operator-provided and must never be committed. Named files only -- no "!"

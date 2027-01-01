@@ -73,12 +73,13 @@ func matches(_ text: String, _ query: String) -> [Range<String.Index>] {
 }
 
 /// The part of `text` to show in one line of the results, with the words
-/// found in view.
+/// found in view. No more than the line can hold: thousands of coloured words
+/// in one long text crash the app.
 func around(_ text: String, _ query: String) -> String {
     let line = text.replacingOccurrences(of: "\n", with: " ")
     guard let at = matches(line, query).first,
-          line.distance(from: line.startIndex, to: at.lowerBound) > 24 else { return line }
-    return "…" + line[line.index(at.lowerBound, offsetBy: -12)...]
+          line.distance(from: line.startIndex, to: at.lowerBound) > 24 else { return String(line.unicodeScalars.prefix(200)) }
+    return "…" + String(line[line.index(at.lowerBound, offsetBy: -12)...].unicodeScalars.prefix(200))
 }
 
 /// When, in one short word: the time today, then the day, then the date.

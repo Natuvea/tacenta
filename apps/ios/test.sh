@@ -8,6 +8,9 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -o "$out/store-test" TacentaChat/Store.swift TacentaChat/Find.swift TacentaChat/Photo.swift StoreTest.swift
 "$out/store-test"
+cp ../policy.json "$out"
+swiftc -parse-as-library -o "$out/policy-test" TacentaChat/Policy.swift PolicyTest.swift
+"$out/policy-test" ../policy-cases.json
 
 dist=../../bindings/swift/dist
 ffi="$dist/TacentaFFI.xcframework/macos-arm64"
@@ -22,7 +25,7 @@ module Tacenta "$dist"/Sources/Tacenta/*.swift
 module UIKit testing/UIKit.swift
 module UserNotifications testing/UserNotifications.swift
 swiftc -parse-as-library -o "$out/model-test" "${c[@]}" \
-  TacentaChat/{AppModel,DevSigner,Find,Organisation,Photo,Store}.swift ModelTest.swift \
+  TacentaChat/{AppModel,DevSigner,Find,Organisation,Photo,Policy,Store}.swift ModelTest.swift \
   "$out/libTacenta.a" "$out/libUIKit.a" "$out/libUserNotifications.a" "$ffi/libtacenta_ffi.a" \
   -framework Security -framework LocalAuthentication -framework SystemConfiguration -lc++ -lresolv
 mkdir "$out/home"

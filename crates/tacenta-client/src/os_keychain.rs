@@ -265,16 +265,6 @@ mod secret_tool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn read(_service: &str, _account: &str) -> Result<Option<String>, SecureStoreError> {
-    Err(backend("no keychain store for this system"))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn write(_service: &str, _account: &str, _value: &str) -> Result<(), SecureStoreError> {
-    Err(backend("no keychain store for this system"))
-}
-
 // Windows: the user's Credential Manager, a generic credential named
 // `tacenta/<service>/<account>`, kept on this machine only (not roamed).
 // Only a store's counter lives here.

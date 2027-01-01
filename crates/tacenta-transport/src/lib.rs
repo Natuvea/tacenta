@@ -132,9 +132,9 @@ mod url;
 #[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
 pub mod ws;
 pub use provisioning::{
-    ByRecovery, ProvisionConnection, ProvisionOutcome, ProvisionRequest, Provisioner, SetPassword,
-    decode_provision_outcome, decode_provision_request, encode_provision_outcome,
-    encode_provision_request,
+    AccountAsk, AccountRequest, ByRecovery, DeletionProof, DeletionState, ProvisionConnection,
+    ProvisionOutcome, ProvisionRequest, Provisioner, SetPassword, decode_provision_outcome,
+    decode_provision_request, encode_provision_outcome, encode_provision_request,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use provisioning::{
@@ -216,6 +216,16 @@ pub trait Authenticator: Send + Sync + 'static {
     /// Whether `signature` is a valid signature over `challenge` by the
     /// identity registered for `device`. `false` rejects the connection.
     fn verify(&self, device: &DeviceAddr, challenge: &[u8], signature: &[u8]) -> bool;
+
+    /// The identity key `device` is bound to now, `None` if it is bound to
+    /// none. Read as a connection opens and again before each request it
+    /// makes and each notification it gets: once the answer changes, the
+    /// connection ends, so a deleted account or a replaced key does not live
+    /// on in one that was open already (decision 0177). The default never
+    /// changes.
+    fn bound_identity(&self, _device: &DeviceAddr) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Whether `device` is a recipient this deployment knows about, used to
     /// refuse a `Send` before it creates a queue.
@@ -333,6 +343,55 @@ impl<A: Authenticator> Server<A> {
     /// journal position needs (no change can be recorded meanwhile).
     pub fn with_relay<R>(&self, f: impl FnOnce(&Relay) -> R) -> R {
         f(&self.relay.lock().expect("relay mutex poisoned"))
+    }
+
+    /// Remove everything held for `handle`, a deleted account
+    /// ([`Relay::remove_user`]), and have each of its open connections look
+    /// at once whether its device is still bound.
+    pub fn remove_user(&self, handle: &str) {
+        self.relay
+            .lock()
+            .expect("relay mutex poisoned")
+            .remove_user(handle);
+        for (device, tx) in self
+            .connected
+            .lock()
+            .expect("connected mutex poisoned")
+            .iter()
+        {
+            if device.user == handle {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// The devices with a connection now.
+    pub fn connected_devices(&self) -> Vec<DeviceAddr> {
+        self.connected
+            .lock()
+            .expect("connected mutex poisoned")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Wake `device` as a queued message does, through its connection or, if
+    /// it has none, the waker.
+    pub fn wake(&self, device: &DeviceAddr) {
+        if !self.notify_connection(device)
+            && let Some(waker) = self.waker.get()
+        {
+            waker.wake(device);
+        }
+    }
+
+    /// Notify `device` through its connection. `false` if it has none.
+    fn notify_connection(&self, device: &DeviceAddr) -> bool {
+        self.connected
+            .lock()
+            .expect("connected mutex poisoned")
+            .get(device)
+            .is_some_and(|tx| tx.send(()).is_ok())
     }
 }
 
@@ -595,9 +654,8 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     data: &[u8],
 ) -> std::io::Result<()> {
-    // One write: the prefix and the body together, so a message-framed
-    // carriage (the WebSocket) sends one message per frame and a socket
-    // sends one segment.
+    // The prefix and the body together, so a short frame is one message on
+    // the WebSocket and one segment on a socket.
     stream.write_all(&framed(data)?).await?;
     stream.flush().await
 }
@@ -644,6 +702,9 @@ where
         write_frame_within(&mut stream, &[0], limits.handshake).await?;
         return Ok(());
     };
+    // Read before the check, so that a binding that changes between the two
+    // ends the connection at its first request.
+    let proved = server.auth.bound_identity(&device);
     if !server.auth.verify(&device, &challenge, &signature) {
         write_frame_within(&mut stream, &[0], limits.handshake).await?;
         return Ok(());
@@ -661,8 +722,16 @@ where
     if let Some(waker) = server.waker.get() {
         waker.connected(&device);
     }
-    let result =
-        serve_authenticated(&mut stream, &server, &device, &mut push_rx, limits.idle).await;
+    let result = serve_authenticated(
+        &mut stream,
+        &server,
+        &device,
+        proved.as_deref(),
+        &push_tx,
+        &mut push_rx,
+        limits.idle,
+    )
+    .await;
     // Remove only this connection's registration: a device that signed in
     // again while this connection was still draining has replaced it, and
     // that live registration must not be evicted by the stale one's exit.
@@ -686,11 +755,17 @@ where
 /// when the frame is half read. It goes through a [`FrameReader`] for that
 /// reason: the reader keeps the bytes it has, and the next pass through the
 /// loop carries on with the same frame.
+///
+/// `proved` is the identity key the device was bound to when it connected
+/// ([`Authenticator::bound_identity`]), and `push_tx` what the connection is
+/// registered as in [`Server::connected`].
 #[cfg(not(target_arch = "wasm32"))]
 async fn serve_authenticated<S, A>(
     stream: &mut S,
     server: &Arc<Server<A>>,
     device: &DeviceAddr,
+    proved: Option<&[u8]>,
+    push_tx: &mpsc::UnboundedSender<()>,
     push_rx: &mut mpsc::UnboundedReceiver<()>,
     idle: Duration,
 ) -> std::io::Result<()>
@@ -698,14 +773,34 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
     A: Authenticator,
 {
+    let still_bound = || server.auth.bound_identity(device).as_deref() == proved;
     let mut frames = FrameReader::new();
     loop {
         tokio::select! {
             frame = frames.next(stream) => {
                 let Some(frame) = frame? else { return Ok(()) };
                 let Some(request) = decode_request(&frame) else { return Ok(()) };
+                // Deleted, or bound to another key, since it connected. A
+                // request already past this check when that happens can
+                // leave something behind, which the server's regular
+                // clean-up removes.
+                if !still_bound() {
+                    return Ok(());
+                }
                 // A push token is the waker's, never the relay's.
                 if let Request::SetPush { push } = request {
+                    // On a connection the device has replaced since, it comes
+                    // late: the network held it back, and over the new one
+                    // the person may have turned alerts off.
+                    let current = server
+                        .connected
+                        .lock()
+                        .expect("connected mutex poisoned")
+                        .get(device)
+                        .is_some_and(|live| live.same_channel(push_tx));
+                    if !current {
+                        return Ok(());
+                    }
                     let accepted = server
                         .waker
                         .get()
@@ -879,6 +974,9 @@ where
             push = push_rx.recv() => {
                 // `None` cannot occur while this task holds the sender.
                 if push.is_some() {
+                    if !still_bound() {
+                        return Ok(());
+                    }
                     write_tagged(stream, TAG_PUSH, &[], idle).await?;
                 }
             }
@@ -899,16 +997,7 @@ fn notify<A: Authenticator>(
     device: &DeviceAddr,
     queued: bool,
 ) {
-    let live = match server
-        .connected
-        .lock()
-        .expect("connected mutex poisoned")
-        .get(device)
-    {
-        Some(tx) => tx.send(()).is_ok(),
-        None => false,
-    };
-    if !live
+    if !server.notify_connection(device)
         && queued
         && from.user != device.user
         && let Some(waker) = server.waker.get()

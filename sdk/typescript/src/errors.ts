@@ -33,6 +33,14 @@ export const ERROR_KINDS = [
    */
   "signInRefused",
   /**
+   * This account was deleted, and nobody can use its username again. The
+   * SDK has changed nothing that is kept on this computer. Stop reading,
+   * say that the account was deleted, and let the person clear it:
+   * `Devices.signOut`, or your app deletes the saved state. Never clear
+   * it by yourself, as this is only the server's word.
+   */
+  "accountDeleted",
+  /**
    * This address belongs to a different device, or the saved state
    * belongs to another person or device.
    */

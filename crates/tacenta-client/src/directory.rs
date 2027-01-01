@@ -20,8 +20,11 @@ pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 /// How long a connection is kept with nothing asked on it, in seconds. The
 /// server ends one after five minutes, and a network may forget it sooner
 /// and say nothing: the next question, "remove my computer" perhaps, would
-/// fail though the server is there.
-const KEPT_IDLE_SECS: u64 = 30;
+/// fail though the server is there. Longer than the minute between the
+/// questions an open app asks by itself: with less, each of them makes a new
+/// connection, and a gateway allows only so many an hour for one address.
+const KEPT_IDLE_SECS: u64 = 90;
+const _: () = assert!(KEPT_IDLE_SECS >= crate::LISTED_CHECK_MINUTES * 60 + 30);
 
 /// The directory, as this client reaches it. A connection is made when a
 /// question needs one, and kept only while every question on it was answered:

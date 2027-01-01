@@ -3,8 +3,93 @@
 One section per release tag, newest first; the section for the next tag
 sits at the top under its version before the tag exists, and
 `tooling/check-versions.sh` refuses a tag without one (`docs/releasing.md` has
-the order of a release). Dates are the day the tag was pushed. Earlier tags (v1.0.0 to v1.1.2) predate this file; the
-commits carry their story.
+the order of a release). Dates are the day the tag was pushed. Earlier tags
+(v1.0.0 to v1.1.2) predate this file; the commits carry their story.
+
+## v2.1.0 (2027-01-01)
+
+- **Block or delete someone checked.** `ContactChecks` has `block`, `unblock`
+  and `remove` in Swift and Kotlin, and `Checked` has `blocked`. Nothing a
+  blocked person sends is shown, nothing goes to them, and they are not told.
+  The phone's computer stops too, also one with an earlier SDK. Phone only.
+  Once somebody is blocked, an earlier SDK on the phone can't open the saved
+  state. Don't go back to one, on the computer either. Do: if you make a
+  `Checked` yourself, in a test say, give it `blocked`.
+- **An open app keeps its connection to the directory.** It made a new one
+  each minute, so two phones on one network could reach the server's hourly
+  limit, and signing in then said `rateLimited`.
+- **The example apps** ask people to agree to the terms before they start,
+  link to the terms and the privacy page, and show a profile for each friend,
+  with Block, Report and Delete friend. The words, the links and the address
+  for reports are in `apps/policy.json`.
+- **The example apps**, built with an API key, let a person join another
+  organisation with its code, on the first screen or later in Me. They keep
+  both accounts on the phone and can switch between them.
+- **The iPhone example app** draws only the messages on the screen, so a chat
+  with thousands of messages, or with very long ones, opens and scrolls without
+  a stop or a blank screen. It shows the beginning of a very long message, with
+  Read all for the rest. Searching with such a message on the phone works on
+  both example apps. Do: if your app puts a long chat in a SwiftUI `LazyVStack`,
+  use a `UITableView` as `MessageList.swift` does, and limit how much of each
+  message it shows. A new message no longer takes a reader who scrolled back to
+  the end: a button there shows how many are new, or a down arrow from more
+  than two screens back.
+- **The Android example app** draws only the messages on the screen, so a chat
+  with thousands of messages, or with very long ones, opens and scrolls without
+  a stop. It shows the beginning of a very long message, with Read all for the
+  rest. Do: if your app draws every message of a chat, use a `ListView` or a
+  `RecyclerView`, and limit how much of each message it shows. A new message
+  no longer takes a reader who scrolled back to the end: a button there shows
+  how many are new, or a down arrow from more than two screens back.
+- **The Android example app** now shows alerts on Android 11 and 12 too, from a
+  server that sends them. Hosted Tacenta does not yet.
+- **The server is ready to delete an account, and it is switched off**
+  (decision 0177). On hosted Tacenta nobody can delete one yet. Once it is on, a
+  person's phone deletes their account at once, and a web request with the
+  password alone does after 30 days in which they did not open the app. A
+  deleted username is never free again.
+- **Do, if you run your own server:** back up the database and the data folder
+  first. 2.1.0 changes the database when it starts, and an older server does not
+  start on it afterwards. Deleting accounts stays off until you set
+  `TACENTA_ACCOUNT_DELETION` and `GATEWAY_ACCOUNT_DELETION` (`README.md`).
+- **A person can delete their account from the app**, where the server lets
+  them. On the phone, `Devices` has `deleteAccount`, with a face or finger, the
+  password or the 13 words, and what the phone kept is wiped. `appOpened` tells
+  the server that a person opened the app, which stops a request made on the
+  web page; `deletionNoticeShown` says that they were told, and
+  `deletionState` is for an app woken in the background. `Tenant` has
+  `appOpened` and `deletionNoticeShown` for the other account an app keeps on
+  the phone, and `KeepState.isWiped` tells an app, when it starts, whether the
+  SDK wiped what is kept there. Every SDK has a new
+  error, `accountDeleted`, when the server says that the account is gone. Do:
+  where your app handles each error by itself, handle this one, and never clear
+  an account because of it alone: only the person may, unless this phone asked
+  for the deletion. After a deletion that got no answer, an earlier SDK can't
+  open the saved state until this one has signed in again. Both example apps
+  have Delete account in Settings, which fails where the server has it off.
+- **A relay connection ends when its device is no longer the one bound**, after
+  a move to a new key say. The SDK connects again by itself.
+- **A network that goes silent no longer holds the app up for minutes.** When
+  nothing moves for 20 seconds while the server owes an answer, the SDK
+  connects again and repeats what it asked. A message is shown once. Below about
+  64 kbit/s one of more than about 150 KB may be sent twice or not arrive.
+  Signing in or up fails as `network` after 15 seconds without an answer. An
+  app that only waits for messages asks the server every 30 seconds, so it
+  notices too: before, new messages stayed away until it was opened again.
+- **Messages waiting to be sent again no longer hold each other up.** One that
+  failed made all the others wait longer, and on a bad network they could
+  arrive too late to be read.
+- **Messages that never reached the server go before newer ones.** After
+  a pause a new message went before them, and in a busy chat the older ones
+  could then arrive too late to be read. One over 64 KB, or one that failed
+  several times, still lets newer ones pass.
+- **Alerts turned off stay off** if the connection drops just then, or if a
+  request to turn them on, held up by the network, arrives later. The server
+  forgets a phone's push token 60 days after the app last gave it. A wake that
+  Apple or Google did not take is tried once more after 30 seconds, and if that
+  fails too the next message tries again. The server's log says why, the same
+  line at most once an hour.
+- **Updates the pinned core.**
 
 ## v2.0.1 (2026-12-29)
 

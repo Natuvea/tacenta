@@ -4,16 +4,37 @@
 [![licence: Apache-2.0](https://img.shields.io/npm/l/@tacenta/sdk)](https://github.com/Natuvea/tacenta/blob/main/LICENSE)
 [![Node 22 or later](https://img.shields.io/node/v/@tacenta/sdk)](https://nodejs.org)
 
-End-to-end encrypted messaging for your app, on Node. Messages are encrypted on
-one person's device and decrypted on the other's. The server between them never
-has the keys.
+End-to-end encrypted messaging for desktop apps and command-line tools, on Node.
+Messages are encrypted on one person's device and decrypted on the other's. The
+server between them never has the keys.
+
+## The phone comes first
+
+**Your users sign up in your mobile app, not here.** This package cannot make an
+account. It adds a computer to an account that is already on a phone:
+
+1. **On the phone,** a person signs up in your iPhone or Android app, and saves
+   their 13 secret words.
+2. **On the computer,** they sign in to your Node app with the same name and
+   password. Your app shows a QR code.
+3. **On the phone again,** they scan the QR code, then type the six numbers the
+   computer shows. The computer can now send and read messages as that person.
+
+So you need a mobile app too. You build it with the
+[Swift](https://tacenta.com/sdk/swift/) or
+[Kotlin](https://tacenta.com/sdk/kotlin/) package. To try things out, build our
+[example app](https://github.com/Natuvea/tacenta/blob/main/apps/README.md)
+instead. Then follow [Get started](#get-started).
+
+## Install
 
 ```bash
 npm install @tacenta/sdk
 ```
 
-Once your phone has added this computer ([Get started](#get-started)), this shows
-what arrives and answers a hello:
+Run this short program only after the phone has added your computer. It shows
+what arrives, and answers a hello. Save it as `hello.mts` and run
+`node hello.mts`, with Node 22.18 or later:
 
 ```ts
 import { Tenant, fileStateSink, touchIdStore } from "@tacenta/sdk";
@@ -24,7 +45,7 @@ const signIn = await tenant.signInComputer("alice", process.env.TACENTA_PASSWORD
   // On Linux and Windows: tpmStore("alice-chip", "com.example.alice", pin)
   store: touchIdStore("alice-chip", "com.example.alice"),
 });
-if (!("client" in signIn)) throw new Error("Add this computer first: see Get started, step 3.");
+if (!("client" in signIn)) throw new Error("Add this computer first: see Get started, step 4.");
 const alice = signIn.client;
 
 for await (const item of alice.messages()) {
@@ -37,21 +58,33 @@ for await (const item of alice.messages()) {
 
 ## Get started
 
-An account lives on a person's phone, and the phone adds their computer. So the
-first message takes a phone as well as this package:
+You need your own phone, and a second phone to be your friend's. To try it out,
+an iPhone simulator or an Android emulator can stand in for either one: paste
+the codes there instead of scanning them.
 
-1. **Get an API key** at [tacenta.com/signup](https://tacenta.com/signup/). Keep
-   it secret.
-2. **Make an account on a phone.** For now you build the example app yourself,
-   for [iPhone or Android](https://github.com/Natuvea/tacenta/blob/main/apps/README.md).
-   Use the same API key in the app. Choose a name and a password for your
-   computer, save the 13 secret words, and check a friend. The friend needs the
-   app on their own phone, with the same key. The
+1. **Get your developer API key** at
+   [tacenta.com/signup](https://tacenta.com/signup/). Keep it secret. The phones
+   and the computer all use the same one.
+2. **Sign up on both phones.** Build our example app for
+   [iPhone or Android](https://github.com/Natuvea/tacenta/blob/main/apps/README.md)
+   with your API key in it. It is not in the app stores yet. Sign up as `alice`
+   on your phone and as `bob` on the other, each with a password. Then scan each
+   other's codes, so each phone knows the other is real. The
    [quickstart](https://tacenta.com/quickstart/) walks through it.
-3. **Add this computer.** The
-   [TypeScript page](https://tacenta.com/sdk/typescript/) has a whole program to
-   copy. It signs in with that name and password, and the first time it shows a
-   code for the phone to scan.
+3. **Save alice's 13 secret words.** On alice's phone, choose Me, then Back up
+   your account. The words bring the account back if the phone is lost. A
+   computer can't be added before they are saved.
+4. **Add this computer.** Copy the whole program from the
+   [TypeScript page](https://tacenta.com/sdk/typescript/) and run it. The page
+   says how to give it your API key and alice's password. The first time, it prints
+   a code as text, and `tacenta qr` from the
+   [command-line tool](https://tacenta.com/sdk/#keys) draws it as a QR code. On
+   alice's phone, choose Me, then Computer, then Add a computer. Scan the code
+   and type the six numbers.
+
+That program then writes to bob. The next run needs no code, and the short
+program above works too, from the same folder. When the phone asks, tap **Keep
+it signed in**: a computer is signed out after 14 days without it.
 
 ## Good to know
 
@@ -69,6 +102,9 @@ first message takes a phone as well as this package:
   first.
 - **Errors have a `kind`.** Everything thrown is a `TacentaError`: look at its
   `kind`, and keep the `message` for a log.
+- **Where the server allows it, an account can be deleted on its phone.** Then `messages()` and the next
+  sign-in throw `accountDeleted`. Say so, stop reading, and let the person clear
+  what your app kept. Don't clear it by yourself: this is only the server's word.
 - **Node only.** It refuses to run in a browser, where other scripts could reach
   the keys. Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 

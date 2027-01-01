@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tacenta_client::{
-    Client, Content, Error, FileStateSink, Incoming, KeepState, Location, PaymentRequest,
-    PendingCheck, Result as ClientResult, SecureStore, SecureStoreError, SoftwareAccountSigner,
-    Tenant,
+    Client, Content, DeleteWith, DeletionState, Error, FileStateSink, Incoming, KeepState,
+    Location, PaymentRequest, PendingCheck, Result as ClientResult, SecureStore, SecureStoreError,
+    SoftwareAccountSigner, Tenant,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
@@ -506,6 +506,69 @@ impl Driver {
                     )
                     .await?;
                 Ok(json!({}))
+            }
+            "deleteAccount" => {
+                let with = if let Some(password) = cmd["password"].as_str() {
+                    DeleteWith::Current(password.into())
+                } else if !cmd["words"].is_null() {
+                    let words = cmd["words"]
+                        .as_array()
+                        .and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect())
+                        .ok_or_else(|| bad("words is a list of strings"))?;
+                    DeleteWith::Words(words)
+                } else {
+                    let scalar: [u8; 32] = hex::decode(field(cmd, "scalar")?)
+                        .ok()
+                        .and_then(|b| b.try_into().ok())
+                        .ok_or_else(|| bad("a scalar is 64 hex digits"))?;
+                    let key = SoftwareAccountSigner::from_scalar(&scalar)
+                        .ok_or_else(|| bad("not a P-256 scalar"))?;
+                    DeleteWith::AccountKey(Arc::new(key))
+                };
+                self.client(field(cmd, "id")?)?
+                    .devices()
+                    .delete_account(&with)
+                    .await?;
+                Ok(json!({}))
+            }
+            // With `keep`, for an account that has no client here.
+            "appOpened" => {
+                let notice = match keep_from(cmd)? {
+                    None => {
+                        let client = self.client(field(cmd, "id")?)?;
+                        client.devices().app_opened().await?
+                    }
+                    Some(keep) => {
+                        let user = field(cmd, "user")?;
+                        self.tenant()?.app_opened(user, &keep).await?
+                    }
+                };
+                Ok(json!({ "notice": notice }))
+            }
+            "deletionNoticeShown" => {
+                match keep_from(cmd)? {
+                    None => {
+                        let client = self.client(field(cmd, "id")?)?;
+                        client.devices().deletion_notice_shown().await?;
+                    }
+                    Some(keep) => {
+                        let user = field(cmd, "user")?;
+                        self.tenant()?.deletion_notice_shown(user, &keep).await?;
+                    }
+                }
+                Ok(json!({}))
+            }
+            "deletionState" => {
+                let client = self.client(field(cmd, "id")?)?;
+                Ok(match client.devices().deletion_state().await? {
+                    DeletionState::None => json!({ "state": "none" }),
+                    DeletionState::Waiting { due } => json!({ "state": "waiting", "due": due }),
+                    DeletionState::Stopped => json!({ "state": "stopped" }),
+                })
+            }
+            "isWiped" => {
+                let keep = keep_from(cmd)?.ok_or_else(|| bad("isWiped takes keep"))?;
+                Ok(json!({ "wiped": keep.is_wiped()? }))
             }
             "verifyCode" => {
                 let id = field(cmd, "id")?.to_owned();

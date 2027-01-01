@@ -8,8 +8,8 @@
 //!
 //! The JavaScript side supplies one function, `open(url, channel)`, which
 //! must return an object with `send(bytes)` and `close()`. Bytes the socket
-//! receives go to `channel.push(bytes)`; when the socket closes,
-//! `channel.close()`.
+//! receives go to `channel.push(bytes)`, and how many of those sent it still
+//! holds to `channel.held(bytes)`; when the socket closes, `channel.close()`.
 //!
 //! A handle built with [`TacentaHandle::connect`] holds the document to the
 //! same rule the native client applies (`TenantHandle::from_discovered`):
@@ -29,7 +29,8 @@ use std::rc::Rc;
 
 use futures_util::FutureExt;
 use futures_util::future::{LocalBoxFuture, Shared};
-use std::sync::atomic::{AtomicBool, Ordering};
+use futures_util::task::AtomicWaker;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -50,7 +51,23 @@ pub struct Channel {
     incoming: mpsc::Sender<Option<Vec<u8>>>,
     /// Set when the socket closed with the gateway's rate-limit code.
     refused: Arc<AtomicBool>,
+    held: Arc<Held>,
 }
+
+/// What was written to a socket and has not left it, in bytes, and the
+/// writer that waits for room.
+#[derive(Default)]
+struct Held {
+    bytes: AtomicUsize,
+    writer: AtomicWaker,
+}
+
+/// The most that one write takes, and how much a socket may hold before the
+/// next one waits. The client ends a connection on which nothing moves while
+/// an answer is owed, and what it sees move is what is taken here: a long
+/// message taken whole would look like silence on a slow network.
+const PIECE: usize = 16 * 1024;
+const ROOM: usize = 2 * PIECE;
 
 /// How many messages may wait unread on one socket. The JavaScript WebSocket
 /// offers no receive backpressure, so this is the bound on what a server can
@@ -69,6 +86,13 @@ impl Channel {
         }
     }
 
+    /// How many bytes the socket holds that it has not sent: told after
+    /// every `send`, and again as they go, down to nothing.
+    pub fn held(&self, bytes: usize) {
+        self.held.bytes.store(bytes, Ordering::SeqCst);
+        self.held.writer.wake();
+    }
+
     /// The socket closed, with the close event's code (none for an error).
     pub fn close(&self, code: Option<u16>) {
         if code == Some(tacenta_transport::CLOSE_RATE_LIMITED) {
@@ -80,8 +104,9 @@ impl Channel {
 
 /// A byte stream over a JavaScript socket: reads drain what the
 /// [`Channel`] was pushed, writes are queued for a pump that calls the
-/// socket's `send`. Both halves are plain queues, so the stream is `Send`
-/// even though the JavaScript objects behind it are not.
+/// socket's `send`, and wait while the socket is full ([`ROOM`]). Both halves
+/// are plain queues, so the stream is `Send` even though the JavaScript
+/// objects behind it are not.
 struct JsStream {
     incoming: mpsc::Receiver<Option<Vec<u8>>>,
     /// The last message received, and how much of it readers have taken:
@@ -92,6 +117,7 @@ struct JsStream {
     eof: bool,
     refused: Arc<AtomicBool>,
     outgoing: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    held: Arc<Held>,
 }
 
 impl AsyncRead for JsStream {
@@ -128,9 +154,15 @@ impl AsyncRead for JsStream {
 impl AsyncWrite for JsStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.held.writer.register(cx.waker());
+        if self.held.bytes.load(Ordering::SeqCst) >= ROOM {
+            return Poll::Pending;
+        }
+        let buf = &buf[..buf.len().min(PIECE)];
+        self.held.bytes.fetch_add(buf.len(), Ordering::SeqCst);
         self.outgoing
             .send(Some(buf.to_vec()))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "socket closed"))?;
@@ -160,9 +192,11 @@ impl JsOpener {
         let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         let refused = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(Held::default());
         let channel = Channel {
             incoming: in_tx,
             refused: refused.clone(),
+            held: held.clone(),
         };
         let socket = self
             .open
@@ -203,6 +237,7 @@ impl JsOpener {
             eof: false,
             refused,
             outgoing: out_tx,
+            held,
         })
     }
 }
@@ -703,6 +738,11 @@ fn load_failure(raised: JsValue) -> JsValue {
 /// The native facade's resend tick, in milliseconds.
 const RESEND_TICK_MS: u32 = 2000;
 
+/// The native facade's listen tick, in milliseconds: a receive that is only
+/// waiting asks this often, so that a connection the network forgot is
+/// noticed.
+const LISTEN_TICK_MS: u32 = 30_000;
+
 /// The directory caught an older state after sign-in: sign in again.
 fn rolled_back(e: &tacenta_client::Error) -> bool {
     matches!(
@@ -1066,17 +1106,14 @@ impl Parts {
             }
             let wait = mail.wait();
             futures_util::pin_mut!(wait);
-            // While a sent message awaits its receipt, wake on a timer too,
-            // so resends go on without other traffic (as natively).
-            let tick = async {
-                if awaiting {
-                    // Dropped, it leaves no timer behind to keep Node running.
-                    gloo_timers::future::TimeoutFuture::new(RESEND_TICK_MS).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-            futures_util::pin_mut!(tick);
+            // Wake on a timer too, sooner while a sent message awaits its
+            // receipt, so resends go on without other traffic (as natively).
+            // Dropped, it leaves no timer behind to keep Node running.
+            let tick = gloo_timers::future::TimeoutFuture::new(if awaiting {
+                RESEND_TICK_MS
+            } else {
+                LISTEN_TICK_MS
+            });
             let either = futures_util::future::select(wait, woken);
             futures_util::future::select(either, tick).await;
         }
@@ -2129,6 +2166,41 @@ impl Devices {
         drop(engine);
         signer.note_change(new_password, &outcome);
         outcome.map_err(err)
+    }
+
+    /// On the phone: have the server delete the account, with its password
+    /// (decision 0177), to test what its computer is told. This phone only
+    /// asks: unlike a real one it keeps no note, and is not wiped.
+    #[wasm_bindgen(js_name = deleteAccount)]
+    pub async fn delete_account(&self, password: String) -> Result<(), JsValue> {
+        use rand::TryRngCore as _;
+        use tacenta_core::crypto::{CryptoProvider as _, DefaultProvider};
+        use tacenta_transport::{DeletionProof, ProvisionConnection, ProvisionOutcome};
+        self.client.open()?;
+        let (me, identity) = {
+            let engine = self.client.inner.lock().await;
+            let identity = zeroize::Zeroizing::new(engine.export_identity());
+            (engine.address().clone(), identity)
+        };
+        let device = u8::try_from(me.device).map_err(|e| err_kind("internal", e))?;
+        let party = DefaultProvider::from_identity(&me.user, device, &identity)
+            .map_err(|e| err_kind("internal", format!("{e:?}")))?;
+        let network = |e| err_kind("network", e);
+        let stream = self.client.signer.connector.open("provisioning").await;
+        let mut conn = ProvisionConnection::establish(stream.map_err(network)?)
+            .await
+            .map_err(network)?;
+        let possession =
+            party.sign_challenge(conn.challenge(), &mut rand::rngs::OsRng.unwrap_err());
+        let proof = DeletionProof::Password(password);
+        match conn
+            .delete_account(&me.user, me.device, party.identity_key(), possession, proof)
+            .await
+            .map_err(network)?
+        {
+            ProvisionOutcome::Deleted => Ok(()),
+            refused => Err(err(tacenta_client::Error::Provision(refused))),
+        }
     }
 
     /// On the phone, in Settings, "Make a new secret words card"

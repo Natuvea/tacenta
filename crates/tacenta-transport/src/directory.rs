@@ -146,7 +146,13 @@ pub struct DirServer<P: Possession> {
     /// A plain `Lookup` of a tenant handle is refused (`Unauthorized`), so a
     /// tenant's users are found only through `LookupAs` from that tenant.
     closed_tenant_lookup: std::sync::atomic::AtomicBool,
+    /// Told of each list that replaces another.
+    list_replaced: std::sync::OnceLock<Box<ListReplaced>>,
 }
+
+/// Takes the handle, the record its list replaces and the new one. Called
+/// with the directory locked, so it only takes note.
+type ListReplaced = dyn Fn(&str, &[u8], &[u8]) + Send + Sync;
 
 /// Wrap a shared directory and a possession verifier for sharing across
 /// connections, with the default registration throttle
@@ -193,6 +199,7 @@ pub fn dir_server_gated<P: Possession>(
         lookup_limiter: Mutex::new(RegistrationLimiter::with_max(DEFAULT_LOOKUPS_PER_WINDOW)),
         registration_policy,
         journal: std::sync::OnceLock::new(),
+        list_replaced: std::sync::OnceLock::new(),
         closed_tenant_lookup: std::sync::atomic::AtomicBool::new(false),
     })
 }
@@ -292,6 +299,13 @@ impl<P: Possession> DirServer<P> {
     /// `journal`. Set once, before serving; a second call is ignored.
     pub fn set_journal(&self, journal: Arc<dyn crate::journal::Journal>) {
         let _ = self.journal.set(journal);
+    }
+
+    /// Tell `f` of each published list that replaces another: the handle, the
+    /// old record and the new. It runs with the directory locked, so it may
+    /// only take note. Set once, before serving; a second call is ignored.
+    pub fn on_list_replaced(&self, f: impl Fn(&str, &[u8], &[u8]) + Send + Sync + 'static) {
+        let _ = self.list_replaced.set(Box::new(f));
     }
 
     /// Refuse a plain `Lookup` of a tenant handle, registered or not, with
@@ -604,7 +618,14 @@ impl<P: Possession> DirServer<P> {
                     &bound,
                 ) {
                     Ok(record) => {
-                        if dir.set_list(&device.user, record) {
+                        let stored = dir.set_list(&device.user, record);
+                        if stored
+                            && let (Some(told), Some(old)) = (self.list_replaced.get(), &current)
+                            && let Some(new) = dir.list(&device.user)
+                        {
+                            told(&device.user, old, new);
+                        }
+                        if stored {
                             DirResponse::ListStored
                         } else {
                             DirResponse::Unregistered

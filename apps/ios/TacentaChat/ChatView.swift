@@ -5,21 +5,21 @@ import Tacenta
 /// middle, and a text field at the bottom.
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     let user: String
     /// The message a search found, to open the chat at.
     var found: String?
-    /// The chat was opened at its place already: coming back leaves it there.
-    @State private var opened = false
     @State private var details = false
     /// The message picked in Details, to go to once back here.
     @State private var picked: String?
     @State private var draft = ""
-    @FocusState private var typing: Bool
+    /// Counts what takes the person to the latest messages: they sent one, or asked.
+    @State private var toLatest = 0
+    @State private var below = Below()
     /// A message nobody knows the fate of, while the person decides.
     @State private var asking: ChatLine?
-
-    /// Below the last message.
-    private static let end = "end"
+    /// A message too long for a bubble, open on a page of its own.
+    @State private var reading: ChatLine?
 
     private var lines: [ChatLine] { model.chats[user]?.lines ?? [] }
     private var background: String? { model.chats[user]?.background }
@@ -27,74 +27,37 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                            if index == 0 || line.at.timeIntervalSince(lines[index - 1].at) > 300 {
-                                Text(dayAndTime(line.at)).font(.caption2).foregroundStyle(.secondary)
-                                    .readable(on: background)
-                            }
-                            Bubble(line: line, name: line.kind == .mine ? model.username : displayName(user), background: background) {
-                                sendAgain(line)
-                            }
-                            .id(line.id)
-                        }
+            MessageList(lines: lines, background: background, found: found, picked: picked,
+                        toLatest: toLatest, below: $below) { line, timed in
+                VStack(spacing: 12) {
+                    if timed {
+                        Text(dayAndTime(line.at)).font(.caption2).foregroundStyle(.secondary)
+                            .readable(on: background)
                     }
-                    .padding(.horizontal, 8).padding(.vertical)
-                    Color.clear.frame(height: 1).id(Self.end)
-                }
-                .keepsPlaceUnderKeyboard()
-                .onChange(of: typing) { on in
-                    // Later versions keep the end in sight by themselves.
-                    if #available(iOS 18, *) { return }
-                    guard on else { return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        withAnimation { scroll.scrollTo(Self.end, anchor: .bottom) }
+                    Bubble(line: line, name: line.kind == .mine ? model.username : displayName(user),
+                           background: background, readAll: { reading = line }) {
+                        sendAgain(line)
                     }
-                }
-                .onAppear {
-                    if opened { return }
-                    opened = true
-                    goTo(scroll)
-                    // Again as the rows near there get their real heights.
-                    for wait in [0, 0.1, 0.3] {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { goTo(scroll) }
-                    }
-                }
-                .onChange(of: details) { open in
-                    guard !open, let line = picked else { return }
-                    picked = nil
-                    for wait in [0, 0.1, 0.5] {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { scroll.scrollTo(line, anchor: .center) }
-                    }
-                }
-                .onChange(of: lines.count) { _ in
-                    withAnimation { scroll.scrollTo(Self.end, anchor: .bottom) }
                 }
             }
-            HStack {
-                TextField("Message", text: $draft, axis: .vertical)
-                    .focused($typing)
-                    .padding(.horizontal, 12).padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color(.systemBackground)))
-                // There once there is something to send.
-                if !isBlank(draft) {
-                    Button("Send") {
-                        model.send(draft.trimmingCharacters(in: .whitespacesAndNewlines), to: user)
-                        draft = ""
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
+            // Messages go under the bar at the top, not under the keyboard.
+            .ignoresSafeArea(.container, edges: .top)
+            // Always there for VoiceOver: when the button it is on goes away,
+            // it moves to the first message, and takes the chat along.
+            .overlay(alignment: .bottomTrailing) { if below.new > 0 || below.far || voiceOver { latest } }
+            if model.isBlocked(user) {
+                Text(Policy.shared.say(Policy.shared.block.chat, displayName(user)))
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(16).background(.bar)
+            } else {
+                writing
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(.bar)
         }
         // Not behind the name at the top, which must stay readable; nor does
         // the keyboard move it.
         .background { ChatBackground(name: background).ignoresSafeArea(edges: .bottom) }
         .navigationTitle(displayName(user))
         .navigationBarTitleDisplayMode(.inline)
+        .barOverMessages()
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -105,7 +68,7 @@ struct ChatView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { details = true } label: {
+                Button { picked = nil; details = true } label: {
                     Image(systemName: "ellipsis").accessibilityLabel("Details")
                 }
             }
@@ -114,6 +77,14 @@ struct ChatView: View {
             DetailsView(user: user) { line in
                 picked = line
                 details = false
+            }
+        }
+        .sheet(item: $reading) { line in
+            NavigationStack {
+                LongText(text: line.text)
+                    .navigationTitle(line.kind == .mine ? "Your message" : displayName(user))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { reading = nil } }
             }
         }
         .alert(
@@ -128,10 +99,42 @@ struct ChatView: View {
         .onDisappear { if model.openUser == user { model.openUser = nil } }
     }
 
-    /// To the message a search found, or to the end.
-    private func goTo(_ scroll: ScrollViewProxy) {
-        if let found { scroll.scrollTo(found, anchor: .center) }
-        else { scroll.scrollTo(Self.end, anchor: .bottom) }
+    /// Back to the end, for somebody far from it or with new messages there:
+    /// how many, or an arrow.
+    private var latest: some View {
+        Button { toLatest += 1 } label: {
+            Group {
+                if below.new > 0 { Text(below.new > 99 ? "99+" : "\(below.new)").bold() }
+                else { Image(systemName: "arrow.down").fontWeight(.semibold) }
+            }
+            // The largest words would not fit.
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .frame(width: 48, height: 48)
+            .background(Circle().fill(Color(.secondarySystemGroupedBackground)).shadow(radius: 3, y: 1))
+            .contentShape(Circle())
+        }
+        .accessibilityLabel((below.new > 0 ? "\(below.new) new. " : "") + "Go to the latest messages")
+        .padding(16)
+    }
+
+    /// Where the person writes.
+    private var writing: some View {
+        HStack {
+            TextField("Message", text: $draft, axis: .vertical)
+                .padding(.horizontal, 12).padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(.systemBackground)))
+            // There once there is something to send.
+            if !isBlank(draft) {
+                Button("Send") {
+                    model.send(draft.trimmingCharacters(in: .whitespacesAndNewlines), to: user)
+                    draft = ""
+                    toLatest += 1
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(.bar)
     }
 
     /// At once if it was never sent; if nobody knows, the person decides.
@@ -141,17 +144,17 @@ struct ChatView: View {
 }
 
 private extension View {
+    /// Before iOS 26 the bar may not notice what a table puts under it.
+    @ViewBuilder func barOverMessages() -> some View {
+        if #available(iOS 26, *) { self } else { toolbarBackground(.visible, for: .navigationBar) }
+    }
+
     /// On a wallpaper, small words get a plain patch behind them.
     @ViewBuilder func readable(on background: String?) -> some View {
         if background == nil { self } else {
             padding(.horizontal, 8).padding(.vertical, 3)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(.systemBackground).opacity(0.8)))
         }
-    }
-
-    /// The end of what is shown stays in sight when the keyboard comes up.
-    @ViewBuilder func keepsPlaceUnderKeyboard() -> some View {
-        if #available(iOS 18, *) { defaultScrollAnchor(.bottom, for: .sizeChanges) } else { self }
     }
 }
 
@@ -161,9 +164,13 @@ struct Bubble: View {
     let name: String
     /// The chat's, if it has one.
     var background: String?
+    let readAll: () -> Void
     let sendAgain: () -> Void
 
     private var mine: Bool { line.kind == .mine }
+    /// All of it, or its beginning: one very tall bubble can leave the whole
+    /// chat blank.
+    private var shown: String { beginning(of: line.text) ?? line.text }
 
     var body: some View {
         if line.kind == .notice {
@@ -173,7 +180,11 @@ struct Bubble: View {
             HStack(alignment: .top, spacing: 4) {
                 if mine { Spacer(minLength: 44) } else { picture }
                 VStack(alignment: mine ? .trailing : .leading, spacing: 2) {
-                    Text(line.text)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(shown)
+                            .accessibilityLabel(mine && line.delivered ? "\(shown), delivered" : shown)
+                        if shown != line.text { Button("Read all", action: readAll).bold() }
+                    }
                         .padding(.vertical, 9).padding(mine ? .leading : .trailing, 12)
                         .padding(mine ? .trailing : .leading, 18)
                         .frame(minHeight: 40)
@@ -181,7 +192,6 @@ struct Bubble: View {
                             .fill(mine ? Color.teal.opacity(0.35) : Color(.secondarySystemBackground)))
                         // Ours lets some of what is behind through.
                         .background(BubbleShape(mine: mine).fill(Color(.systemBackground)))
-                        .accessibilityLabel(mine && line.delivered ? "\(line.text), delivered" : line.text)
                     if let status = line.status {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                             .multilineTextAlignment(mine ? .trailing : .leading)
@@ -214,4 +224,23 @@ struct BubbleShape: Shape {
         path.closeSubpath()
         return path
     }
+}
+
+/// A text to read and copy from, however long: a text view draws only what is
+/// in sight.
+private struct LongText: UIViewRepresentable {
+    let text: String
+
+    func makeUIView(context: Context) -> UITextView {
+        // The older layout: the newer one leaves one very tall paragraph blank.
+        let view = UITextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        view.text = text
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {}
 }

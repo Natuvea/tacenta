@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "terms": "https://tacenta.com/terms",
+  "privacy": "https://tacenta.com/privacy",
+  "reportTo": "info@natuvea.com",
+  "agree": {
+    "title": "Before you start",
+    "lines": [
+      "Tacenta is for private messages with people you know.",
+      "Don't use it to threaten, bully, cheat or hurt anyone, or to send anything illegal.",
+      "We can't read your messages. If someone sends you something bad, you can block them and report them to us."
+    ],
+    "button": "I'm 18 or older and I agree to the terms"
+  },
+  "links": {
+    "terms": "Terms",
+    "privacy": "Privacy"
+  },
+  "block": {
+    "block": "Block",
+    "ask": "Block {name}?",
+    "what": "You won't see what {name} sends, and you can't write to {name}. We don't tell {name}. You can undo this, but what {name} sends meanwhile may be lost.",
+    "status": "Blocked",
+    "chat": "You blocked {name}."
+  },
+  "remove": {
+    "remove": "Delete friend",
+    "ask": "Delete {name}?",
+    "button": "Delete",
+    "what": "{name} leaves your friends, and your chat leaves this phone. We don't tell {name}. To talk again, you both scan each other's codes."
+  },
+  "delete": {
+    "open": "Delete account",
+    "title": "Delete account",
+    "lines": [
+      "Your account goes now, and so do your chats on this phone. You can't undo this.",
+      "We keep your name, {me}, so that nobody else can use it, and a short code for each of your devices, so that we can tell them the account is gone.",
+      "Friends keep the messages they have from you.",
+      "Our backups lose your account within 15 days."
+    ],
+    "computer": "Chats on your computer stay until you delete them there.",
+    "other": "Your {other} account stays.",
+    "otherUnknown": "Your other account stays.",
+    "button": "Delete my account",
+    "ask": "Delete your account?",
+    "confirm": "Delete",
+    "cancel": "Cancel",
+    "working": "Deleting your account",
+    "password": "Use my password",
+    "words": "Use my 13 secret words",
+    "done": "Your account was deleted.",
+    "refused": "Your account was not deleted. If you typed something, check it and try again. If it still doesn't work, write to {to}.",
+    "tooMany": "Too many tries. Wait a minute, then try again.",
+    "unsure": "We got no answer, so we don't know yet if your account was deleted. We'll check when you're online.",
+    "notDone": "Your account has not been deleted.",
+    "gone": "This account was deleted.",
+    "goneWhat": "It can't be used any more. Your chats are still on this phone.",
+    "clear": "Clear them from this phone",
+    "notice": "Someone asked to delete your account",
+    "noticeWhat": "They know your password. Opening the app stopped them. Change your password now.",
+    "change": "Change password",
+    "later": "Not now",
+    "alert": "Someone asked to delete your account. Open Tacenta to stop it.",
+    "friendGone": "We can't reach {name}'s account. It may have been deleted."
+  },
+  "report": {
+    "open": "Report",
+    "title": "Report",
+    "why": "What is wrong?",
+    "reasons": [
+      "Threats or bullying",
+      "Spam or a scam",
+      "Sexual content",
+      "Harm to a child",
+      "Something else illegal",
+      "Something else"
+    ],
+    "messages": "Messages to add",
+    "messagesNote": "We can't read your chats. We see only what you add here.",
+    "preview": "Your report",
+    "send": "Open my email app",
+    "copy": "Copy the report",
+    "copied": "Copied. Send it to {to}.",
+    "noMail": "No email app opened. Copy the report and send it to {to}.",
+    "note": "You send it to us from your own email, and can change it first. We read reports every working day. If someone is in danger now, call the police first."
+  },
+  "email": {
+    "subject": "Report about {user}",
+    "body": "I want to report {user} on Tacenta.\n\nWhat is wrong: {reason}\nMy name on Tacenta: {me}",
+    "messages": "Messages from {user}:"
+  }
+}

@@ -197,6 +197,38 @@ pub fn password_signed(
     vouched && card_sig.is_none_or(|sig| signed(&body.recovery, sig))
 }
 
+/// Whether the list the stored `record` holds signs, over `challenge`, that
+/// its account be deleted (decision 0177): `sig` by its account key, or
+/// `by_recovery` by its recovery key, under the `delete` label over
+/// [`tacenta_devicelist::delete_message`]. `false` for a record that does not
+/// read.
+pub fn deletion_signed(record: &[u8], challenge: &[u8], sig: &[u8], by_recovery: bool) -> bool {
+    let Ok(published) = Published::decode(record) else {
+        return false;
+    };
+    let body = &published.current().body;
+    let key = if by_recovery {
+        &body.recovery
+    } else {
+        &body.account_key
+    };
+    tacenta_devicelist::delete_message(&body.deployment, &body.account, &body.user, challenge)
+        .is_some_and(|m| {
+            tacenta_devicelist::verify(key, tacenta_devicelist::Label::Delete, &m, sig)
+        })
+}
+
+/// Whether the two stored records name the same phone. `false` if either
+/// does not read.
+pub fn same_phone(a: &[u8], b: &[u8]) -> bool {
+    let phone = |record| {
+        let published = Published::decode(record).ok()?;
+        let devices = &published.current().body.devices;
+        Some(devices.iter().find(|d| d.role == Role::Phone)?.ident)
+    };
+    phone(a).is_some_and(|ident| phone(b) == Some(ident))
+}
+
 /// The account id a stored record names.
 pub fn account(record: &[u8]) -> Option<Vec<u8>> {
     Published::decode(record)
