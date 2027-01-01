@@ -21,9 +21,24 @@ use tacenta_core::crypto::CryptoProvider;
 use tacenta_devicelist::{Label, ListBody, RecoveryKey, Role, Signer as _, password_message};
 use tacenta_transport::ProvisionOutcome;
 
-/// How long the server may take to set the password, once connected: this
-/// holds up every other call.
+/// How long the server may take to answer a request to the accounts or the
+/// provisioning service, once connected: signing in again, setting the
+/// password or deleting the account holds up every other call. Checking or
+/// making a password hash takes the server well under a second.
 const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `answer`, or `TimedOut` past [`ANSWER_LIMIT`]. An answer that is there is
+/// taken however late it is: an app that was suspended after it asked finds
+/// both, and the account may have been made.
+pub(crate) async fn within_limit<T>(
+    answer: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::select! {
+        biased;
+        answer = answer => answer,
+        () = crate::sleep(ANSWER_LIMIT) => Err(std::io::ErrorKind::TimedOut.into()),
+    }
+}
 
 /// Where the phone asks: the provisioning service, and its tenant and user.
 pub(crate) struct PasswordAt<'a> {
@@ -145,21 +160,19 @@ impl<P: CryptoProvider> Engine<P> {
         let possession = self
             .party
             .sign_challenge(&challenge, &mut rand::rngs::OsRng.unwrap_err());
-        let outcome = tokio::select! {
-            answer = conn.set_password(
-                at.api_key,
-                at.username,
-                self.me.device,
-                self.party.identity_key(),
-                new,
-                current,
-                possession,
-                sig,
-                card_sig,
-                next.as_ref().map(|(_, publish)| publish.clone()),
-            ) => answer,
-            () = crate::sleep(ANSWER_LIMIT) => Err(std::io::ErrorKind::TimedOut.into()),
-        };
+        let outcome = within_limit(conn.set_password(
+            at.api_key,
+            at.username,
+            self.me.device,
+            self.party.identity_key(),
+            new,
+            current,
+            possession,
+            sig,
+            card_sig,
+            next.as_ref().map(|(_, publish)| publish.clone()),
+        ))
+        .await;
         #[cfg(feature = "test-signer")]
         let outcome = if std::mem::take(&mut self.tamper.lose_answer) {
             Err(std::io::ErrorKind::ConnectionReset.into())

@@ -1092,8 +1092,10 @@ headers), with no sender, count, conversation or time; Apple's is a
 background push, Google's a data message with one constant key, both with
 a constant collapse id and a 24-hour expiry. At most one wake is
 outstanding per phone: cleared when it connects, with one more after 15
-minutes. The phone gives its token over its own relay connection
-(`set_push`, "me.setPush"), again on each reconnect and at each start; the
+minutes. One that Apple or Google did not take is tried once more after 30
+seconds, unless the phone connected meanwhile, and if that fails too the
+next message tries again. The phone gives its token over its own relay
+connection (`set_push`, "me.setPush"), again on each reconnect and at each start; the
 server takes it only from the device the account's list names as the
 phone, only in the form its platform gives, and only if it has a push
 service for that platform. It drops the token when the phone turns push
@@ -1254,6 +1256,9 @@ which also wipes existing accounts.
   design's separate register and delete requests: the same effect with one
   tag in the relay protocol. The relay core refuses it; the transport
   answers it, so the relay holds no tokens and stays blind.
+  It takes one only over the device's newest connection: one that the
+  network held back on an older connection, and that arrives after alerts
+  were turned off over the newer, ends the older connection instead.
 - **The list is checked again at each wake**, not only when the token is
   given: a phone the list no longer names as the phone loses its token at
   the next message, so removal, a move and a reset need no hook of their
@@ -1366,7 +1371,9 @@ now it takes the person ("copies of sent messages", below).
   no ping of its own, only the system's keepalive, which starts after a
   minute and which the system of a frozen app still answers. So the phone
   would get no push meanwhile, and both apps would have to track which
-  screens have a step open.
+  screens have a step open. (Since 2.1.0 a reader that waits asks the relay
+  every 30 seconds, so that a connection the network forgot is noticed. A
+  frozen app asks nothing, so this reason stands.)
 - **Not chosen: making the steps again on a new client.** It does not cover
   a link, whose state is only in memory.
 - **A pause does not wait for a dead network.** Whether the client is on
@@ -1395,7 +1402,10 @@ now it takes the person ("copies of sent messages", below).
   connection closes gets no push: it waits for the next one, or for the app
   to be opened. Stopping the client had the same gap. A request on a network
   that swallows packets still holds up the client's other calls while the
-  app is on screen, until the system gives the connection up.
+  app is on screen, but no longer until the system gives the connection up:
+  after 20 seconds in which nothing moved, and longer for a long message, the
+  client takes the connection to the relay for dropped and makes a new one
+  (`SILENCE_LIMIT` in `crates/tacenta-client/src/dial.rs`).
 
 ## Decided while building (26 Dec: copies of sent messages)
 
@@ -1463,7 +1473,7 @@ the same chat, under the id `send` returned.
   kept only while every question on it was answered. After a question with no
   answer, or a call the app dropped, the next question makes a new one, so a
   late answer is never taken for another question's. A connection with
-  nothing asked for 30 seconds is not used again: the server ends one after
+  nothing asked for 90 seconds (30 up to 2.0.1) is not used again: the server ends one after
   five minutes, and the next question would fail for nothing. No other code
   limits
   the time or connects again to the directory by itself.

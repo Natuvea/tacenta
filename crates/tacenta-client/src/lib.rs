@@ -69,15 +69,14 @@ use rand::TryRngCore as _;
 use tacenta_core::crypto::{Address as PeerAddress, CryptoProvider, DefaultProvider, Failure};
 use tacenta_core::persist::{SealError, seal, unseal};
 use tacenta_relay::{Request, Response, StoredMessage, decode_response, encode_request};
-use tacenta_transport::Connection;
 use tacenta_wire::{Envelope, Kind};
 
 mod secure_store;
 
 mod delivery;
 pub use secure_store::{SecureStore, SecureStoreError};
-// A store's counter, through the system's keychain tools: native targets only.
-#[cfg(not(target_arch = "wasm32"))]
+// A store's counter, through the system's keychain tools: computers only.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod os_keychain;
 // A computer's key in its security chip (decision 0162, increment 8): the
 // TPM on Linux and Windows, the Secure Enclave on a Mac.
@@ -104,6 +103,7 @@ mod contact_rules;
 pub use contact_rules::{CheckedBy, Met};
 mod backup;
 mod content;
+mod deletion;
 mod facade;
 mod list_frame;
 mod moving;
@@ -111,6 +111,7 @@ pub use backup::BackupState;
 mod new_card;
 mod password;
 pub use content::{Content, Location, PaymentRequest};
+use password::within_limit;
 /// The frame body for `content`, or why it cannot be sent (decision 0159).
 /// For the Node head, which drives the engine itself.
 #[doc(hidden)]
@@ -126,8 +127,9 @@ pub fn decode_content(body: &[u8]) -> Content {
 #[doc(hidden)]
 pub use facade::SoftwareAccountSigner;
 pub use facade::{
-    AccountSigner, Alert, Backup, CallCheck, ComputerLink, ComputerSignIn, ContactChecks, Devices,
-    NewWords, PasswordWith, PendingCheck, PendingLink, PhoneMove, Profile,
+    AccountSigner, Alert, Backup, CallCheck, ComputerLink, ComputerSignIn, ContactChecks,
+    DeleteWith, DeletionState, Devices, NewWords, PasswordWith, PendingCheck, PendingLink,
+    PhoneMove, Profile,
 };
 pub use facade::{Address, Client, Incoming, KeepState, Message, Messages, Tenant};
 #[doc(hidden)]
@@ -369,6 +371,8 @@ pub struct Checked {
     /// sent to them, and nothing new from them is shown, until a person
     /// checks them again; what is sent meanwhile waits (increment 13).
     pub held: bool,
+    /// This phone's person blocked them (decision 0176).
+    pub blocked: bool,
 }
 
 /// `YYYY-MM-DD` for a count of days since 1970-01-01 (the civil-from-days
@@ -880,6 +884,17 @@ pub enum AlertKind {
         /// `tenant/username`.
         user: String,
     },
+}
+
+impl AlertKind {
+    /// Whom it is about.
+    fn user(&self) -> &str {
+        match self {
+            AlertKind::ListUpdateMissed { user }
+            | AlertKind::ComputerAdded { user }
+            | AlertKind::NewPhone { user } => user,
+        }
+    }
 }
 
 /// Why a message would not decrypt. A reason may be added: match with a
@@ -1523,7 +1538,31 @@ mod tests {
         assert_eq!(bob.restore_outcome(), RestoreOutcome::SessionsDiscarded);
         // Past the copy's record, so the two copies are told apart (0163).
         assert!(shown > opened.generation);
-        assert_eq!(bob.state_generation, shown + 1);
+        assert!(bob.state_generation > shown);
+        // The directory knows that number: the same copy started again at once
+        // is past it too.
+        let once_more = Arc::new(FixedKeyStore::new([0x5a; 32]));
+        once_more
+            .counter
+            .store(counter, std::sync::atomic::Ordering::SeqCst);
+        let taken = bob.state_generation;
+        drop(bob);
+        let bob = DefaultClient::sign_in_with_state_sealed(&cfg("bob"), &v5, once_more)
+            .await
+            .unwrap();
+        assert!(bob.state_generation >= taken + (1 << 20));
+        // By the clock, so the same copy started again later is past this one
+        // too; by a step when the clock says too little.
+        let mut bob = bob;
+        bob.set_contact_clock(Some(30_000_000));
+        let first = bob.past_older(5);
+        bob.set_contact_clock(Some(30_000_001));
+        assert_eq!(bob.past_older(5), first + 32);
+        assert_eq!(bob.past_older(first), first + (1 << 20));
+        assert!(
+            u32::try_from(first + (1 << 30)).is_ok(),
+            "room for centuries"
+        );
         assert_ne!(
             bob.party.export_prekeys().unwrap().to_vec(),
             restored_prekeys,
@@ -1741,11 +1780,18 @@ pub enum Error {
     /// another kind of code, a code for another account or server, an old
     /// or used code, or a link that stopped.
     Link(tacenta_devicelist::LinkError),
+    /// The account was deleted, and its name is kept so that nobody can take
+    /// it (decision 0177). The server says so only to a device that was one of
+    /// the account's own.
+    AccountDeleted,
     /// The app's [`StateSink`] could not save the state (decision 0153).
     /// The operation it was saving for did not happen: a batch was not
     /// acknowledged, a message was not sent. Retry once storage works.
     StateSink(String),
 }
+
+/// What needs the person unblocked first (decision 0176).
+const BLOCKED: Error = Error::InvalidArgument("this person is blocked: unblock them first");
 
 /// A secure store's failure as the client reports it: a store that is
 /// not reachable is its own kind, so an app can wait for the unlock
@@ -1809,6 +1855,13 @@ pub enum ErrorKind {
     /// detail was wrong, on purpose. With the 13 words or a password
     /// change, it can also mean the API key was revoked.
     SignInRefused,
+    /// This account was deleted, and nobody can use its username again.
+    /// If this phone asked for it, the SDK has wiped what it saved here:
+    /// clear the account from your app. If not, the SDK has changed
+    /// nothing: say that the account was deleted, and let the person
+    /// clear it. Never clear it by yourself, as this is only the
+    /// server's word.
+    AccountDeleted,
     /// This address belongs to a different device, or the saved state
     /// belongs to another person or device.
     IdentityMismatch,
@@ -1872,6 +1925,7 @@ impl ErrorKind {
             ErrorKind::WeakPassword => "weakPassword",
             ErrorKind::SignUpRefused => "signUpRefused",
             ErrorKind::SignInRefused => "signInRefused",
+            ErrorKind::AccountDeleted => "accountDeleted",
             ErrorKind::IdentityMismatch => "identityMismatch",
             ErrorKind::NotFound => "notFound",
             ErrorKind::RateLimited => "rateLimited",
@@ -1987,6 +2041,7 @@ impl Error {
             }
             Error::NotChecked(_) => ErrorKind::NotChecked,
             Error::NeedsPhone => ErrorKind::NeedsPhone,
+            Error::AccountDeleted => ErrorKind::AccountDeleted,
             Error::DeviceNotSecureEnough(_) => ErrorKind::DeviceNotSecureEnough,
             Error::DeviceLockChanged => ErrorKind::DeviceLockChanged,
             Error::Crypto(_) | Error::Protocol(_) => ErrorKind::Internal,
@@ -2041,6 +2096,7 @@ impl std::fmt::Display for Error {
             ),
             Error::Discovery(e) => write!(f, "service discovery failed: {e}"),
             Error::NeedsPhone => f.write_str("do this on your phone"),
+            Error::AccountDeleted => f.write_str("this account was deleted"),
             Error::NotChecked(user) => write!(
                 f,
                 "{user} is not checked on this device: scan their code or check on a call"
@@ -2609,27 +2665,36 @@ pub(crate) fn kept_phone_is(
     key: &dyn AccountSigner,
 ) -> Result<bool> {
     use tacenta_devicelist::Signer as _;
-    /// The key alone, so that a failure to open is the state's. How old the
-    /// state is does not matter here: the sign-in that follows judges it, so
-    /// this store's counter is past any state's and is never raised.
-    struct KeyOnly(zeroize::Zeroizing<[u8; 32]>);
-    impl SecureStore for KeyOnly {
-        fn wrap_key(&self) -> std::result::Result<[u8; 32], SecureStoreError> {
-            Ok(*self.0)
-        }
-        fn rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
-            Ok(u64::MAX)
-        }
-        fn bump_rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
-            Ok(u64::MAX)
-        }
-    }
-    let key_only = KeyOnly(zeroize::Zeroizing::new(store.wrap_key()?));
-    let opened = open_sealed(&key_only, state).ok();
+    let opened = open_sealed(&KeyOnly::of(store)?, state).ok();
     let own = opened.and_then(|o| o.contacts?.own);
     Ok(own.is_some_and(|own| {
         key.public_key() == own.body.account_key && own.body.recovery == recovery.public()
     }))
+}
+
+/// A store's key alone, to read a state without judging or changing anything:
+/// how old the state is does not matter to who reads it so, and this store's
+/// counter is past any state's and is never raised.
+pub(crate) struct KeyOnly(zeroize::Zeroizing<[u8; 32]>);
+
+impl KeyOnly {
+    /// Fails only as the store does, so that a later failure to open is the
+    /// state's.
+    pub(crate) fn of(store: &dyn SecureStore) -> Result<KeyOnly> {
+        Ok(KeyOnly(zeroize::Zeroizing::new(store.wrap_key()?)))
+    }
+}
+
+impl SecureStore for KeyOnly {
+    fn wrap_key(&self) -> std::result::Result<[u8; 32], SecureStoreError> {
+        Ok(*self.0)
+    }
+    fn rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
+        Ok(u64::MAX)
+    }
+    fn bump_rollback_counter(&self) -> std::result::Result<u64, SecureStoreError> {
+        Ok(u64::MAX)
+    }
 }
 
 fn open_sealed(store: &dyn SecureStore, state: &[u8]) -> Result<Opened> {
@@ -2866,6 +2931,8 @@ fn proves_older<P: CryptoProvider>(
 /// (`Endpoints` without qualification is the SDK's public type, in `tenant`.)
 struct Dialed {
     relay: SocketAddr,
+    /// `None` for a client that has no account (`connect*`).
+    provisioning: Option<SocketAddr>,
     dialer: Dialer,
 }
 
@@ -2907,7 +2974,7 @@ pub type DefaultClient = Engine<DefaultProvider>;
 pub struct Engine<P: CryptoProvider = DefaultProvider> {
     party: P,
     directory: Directory,
-    relay: Connection,
+    relay: dial::Relay,
     /// Pinged by every relay connection this client makes (across
     /// reconnects) on a push and when the connection ends; what
     /// [`mail`](Client::mail) hands out.
@@ -3022,6 +3089,9 @@ pub struct Engine<P: CryptoProvider = DefaultProvider> {
     /// The account moved to another phone and this one wiped itself
     /// ("This phone isn't your account any more.").
     moved_away: bool,
+    /// The account was deleted, as this phone's person asked, and this one
+    /// wiped itself (decision 0177).
+    wiped: bool,
     /// When this phone last asked the directory whether its account moved,
     /// by the contact clock. In memory: once more after each start.
     moved_checked_at: Option<u64>,
@@ -3288,9 +3358,11 @@ impl<P: CryptoProvider> Engine<P> {
         // Hold the store for the restored client's life: per-send commits are on
         // from here, so a future rollback is caught at send granularity.
         client.attach_secure_store(store)?;
-        if matches!(verdict, Witnessed::NoVerdict(Some(_))) {
-            // No verdict before registering: witness again now. An older
-            // answer here is handled as a later one (`checkpoint`).
+        if older || matches!(verdict, Witnessed::NoVerdict(Some(_))) {
+            // Older: the directory learns the new number, so the same copy
+            // starts past it next time. No verdict before registering:
+            // witness again now; an older answer here is handled as a later
+            // one (`checkpoint`).
             let _ = client.checkpoint().await;
         }
         Ok(client)
@@ -3317,9 +3389,8 @@ impl<P: CryptoProvider> Engine<P> {
             self.sessions_dropped();
             // Past the generation the record showed, so that this copy and
             // the one that signed it are told apart from here on (0163).
-            self.state_generation = verdict
-                .older()
-                .map_or(generation, |shown| shown.saturating_add(1).max(generation));
+            self.state_generation =
+                self.past_older(generation.max(verdict.older().unwrap_or_default()));
         } else {
             self.restore_sessions(split.provider, split.sessions)
                 .await?;
@@ -3327,6 +3398,22 @@ impl<P: CryptoProvider> Engine<P> {
             self.state_generation = generation;
         }
         Ok(())
+    }
+
+    /// A generation past every one this device had after an older copy of its
+    /// state, `shown` being the highest it knows of: how many followed was
+    /// lost with them, and its computer takes only records numbered higher
+    /// than the last (decision 0176). By the clock, and always by a step
+    /// larger than any device gets through. The same copy started once more
+    /// is past the first time too: a restore tells the directory its new
+    /// number, or, if that failed, the clock went on (unless the step was
+    /// the larger).
+    fn past_older(&self, shown: u64) -> u64 {
+        const STEP: u64 = 1 << 20;
+        const PER_MINUTE: u64 = 32;
+        self.contact_minutes()
+            .saturating_mul(PER_MINUTE)
+            .max(shown.saturating_add(STEP))
     }
 
     /// Restore serialized sessions into the party's store and rebuild this
@@ -3443,6 +3530,7 @@ impl<P: CryptoProvider> Engine<P> {
             undelivered: Vec::new(),
             endpoints: Dialed {
                 relay: config.relay,
+                provisioning: None,
                 dialer: dialer.clone(),
             },
             origin: Origin::Directory,
@@ -3473,6 +3561,7 @@ impl<P: CryptoProvider> Engine<P> {
             move_in: None,
             moving_out: None,
             moved_away: false,
+            wiped: false,
             moved_checked_at: None,
             listed_checked_at: None,
             healed_at: None,
@@ -3650,6 +3739,10 @@ impl<P: CryptoProvider> Engine<P> {
 
     /// The sealed state under `key`, for a store whose counter is `counter`.
     async fn seal_state(&self, key: &[u8; 32], counter: u64, unconfirmed: bool) -> Result<Vec<u8>> {
+        // Nothing that was signed out or wiped is sealed again, whoever asks.
+        if self.signed_out {
+            return Ok(SIGNED_OUT_STATE.to_vec());
+        }
         // Bind the counter's *current* value — send/receive advanced it, so it
         // already reflects this state's ratchet position. Reading, not bumping,
         // is what closes the per-send window: a restore of any state older than
@@ -3739,7 +3832,7 @@ impl<P: CryptoProvider> Engine<P> {
                 Ok(DirResponse::Fresh)
             }
             Witnessed::Older { generation } => {
-                self.recover_after_rollback(generation.saturating_add(1))
+                self.recover_after_rollback(self.past_older(generation))
                     .await;
                 Ok(DirResponse::RolledBack)
             }
@@ -3835,6 +3928,9 @@ impl<P: CryptoProvider> Engine<P> {
             .as_mut()
             .ok_or(Error::InvalidArgument("checked contacts are not on"))?;
         let user = list.body.user.clone();
+        if contacts.is_blocked(&user) {
+            return Err(BLOCKED);
+        }
         contacts
             .check(list, clk)
             .map_err(|_| Error::InvalidArgument("the list was refused"))?;
@@ -3865,6 +3961,93 @@ impl<P: CryptoProvider> Engine<P> {
         self.state_generation = self.state_generation.saturating_add(1);
         self.save_due = true;
         Ok(())
+    }
+
+    /// Block a checked person, or undo it (decision 0176). Blocked, they
+    /// are treated as nobody checked: what they send is dropped unopened,
+    /// a send to them is refused, and what was still on its way to them is
+    /// let go. They are not told. Only on the phone; its computer gets
+    /// records without them.
+    #[doc(hidden)]
+    pub fn set_blocked(&mut self, user: &str, on: bool) -> Result<()> {
+        self.refuse_on_computer()?;
+        let contacts = self
+            .contacts
+            .as_mut()
+            .ok_or_else(|| Error::NotChecked(user.to_owned()))?;
+        if contacts.contact(user).is_none() {
+            return Err(Error::NotChecked(user.to_owned()));
+        }
+        if contacts.is_blocked(user) == on {
+            return Ok(());
+        }
+        if on {
+            contacts.block(user);
+            self.let_go_of(user);
+        } else {
+            contacts.unblock(user);
+        }
+        self.contacts_changed();
+        Ok(())
+    }
+
+    /// Forget a checked person, blocked or not (decision 0176): as if
+    /// nobody had checked them, until a person does again. What was on its
+    /// way to them is let go. They are not told. Only on the phone; its
+    /// computer gets records without them. Someone not checked is as they
+    /// should be: a removal whose save failed can be asked for again.
+    #[doc(hidden)]
+    pub fn forget_contact(&mut self, user: &str) -> Result<()> {
+        self.refuse_on_computer()?;
+        if !self.contacts.as_mut().is_some_and(|c| c.forget(user)) {
+            return Ok(());
+        }
+        self.let_go_of(user);
+        let copy = |m: &Received| m.sent_to.as_deref() == Some(user);
+        self.undelivered.retain(|m| !copy(m));
+        self.unconfirmed.retain(|m| !copy(m));
+        self.alerts.retain(|a| a.kind.user() != user);
+        self.contacts_changed();
+        Ok(())
+    }
+
+    /// Nothing more goes to `user`, and nothing of theirs is handed over.
+    fn let_go_of(&mut self, user: &str) {
+        self.calls.remove(user);
+        self.call_replies.retain(|(to, _)| to != user);
+        self.delivery.outbox.retain(|p| p.to.user != user);
+        self.undelivered.retain(|m| m.from.user != user);
+        // Handed over already, but still in the saved state.
+        self.unconfirmed.retain(|m| m.from.user != user);
+        self.undecryptable.retain(|u| u.from.user != user);
+    }
+
+    /// Whether what `user` sent before may still be handed over: with the
+    /// rules on, only while they are checked and not blocked.
+    pub(crate) fn hears(&self, user: &str) -> bool {
+        user == self.me.user
+            || self
+                .contacts
+                .as_ref()
+                .is_none_or(|c| c.contact(user).is_some() && !c.is_blocked(user))
+    }
+
+    /// Whether a copy of what this person wrote to `user` elsewhere may
+    /// still be handed over: not on the phone once `user` was removed.
+    pub(crate) fn keeps_copies(&self, user: &str) -> bool {
+        self.is_linked_computer()
+            || self
+                .contacts
+                .as_ref()
+                .is_none_or(|c| c.contact(user).is_some())
+    }
+
+    /// As for a check: a restore from before this is an older state, and
+    /// the next poll passes the change on to the computer.
+    fn contacts_changed(&mut self) {
+        self.state_generation = self.state_generation.saturating_add(1);
+        self.save_due = true;
+        self.mail.notify_one();
     }
 
     /// The contact held for `user` (`tenant/username`), if checked.
@@ -4326,6 +4509,7 @@ impl<P: CryptoProvider> Engine<P> {
                     met: note.map(|n| n.met),
                     on: note.map(|n| civil_date(n.day)),
                     held: c.is_held(user),
+                    blocked: c.is_blocked(user),
                 }
             })
             .collect()
@@ -4399,7 +4583,7 @@ impl<P: CryptoProvider> Engine<P> {
         forged.own = Some(own);
         forged.own_stored = true;
         let records = forged
-            .records()
+            .records(self.records_number())
             .ok_or(Error::InvalidArgument("no records"))?;
         let save = None::<fn(Vec<u8>) -> std::future::Ready<Result<()>>>;
         self.send_unkept(to, delivery::records(&records), save)
@@ -4699,6 +4883,9 @@ impl<P: CryptoProvider> Engine<P> {
         use rand::TryRngCore as _;
         self.ensure_signed_in()?;
         self.refuse_on_computer()?;
+        if self.contacts.as_ref().is_some_and(|c| c.is_blocked(user)) {
+            return Err(BLOCKED);
+        }
         if self.only_scanning(user) {
             return Err(Error::InvalidArgument(
                 "a call check with this person did not work: scan codes instead",
@@ -5492,6 +5679,8 @@ impl<P: CryptoProvider> Engine<P> {
         if let Some(contacts) = self.contacts.as_mut() {
             contacts.own = Some(list);
             contacts.own_stored = true;
+            // Linked anew: the phone may be another one, that counts afresh.
+            contacts.own_computer = None;
         }
         self.state_generation = self.state_generation.saturating_add(1);
         self.save_due = true;
@@ -5586,9 +5775,19 @@ impl<P: CryptoProvider> Engine<P> {
         }
         let contacts = self.contacts.as_ref().filter(|c| c.own_stored)?;
         let device = contacts.own_computer?;
-        let records = contacts.records()?;
-        let digest: [u8; 32] = sha2::Sha256::digest(&records).into();
-        (self.records_sent != Some((device, digest))).then_some((device, digest, records))
+        // The number goes up with much that is not in the records.
+        let digest: [u8; 32] = sha2::Sha256::digest(contacts.records(0)?).into();
+        if self.records_sent == Some((device, digest)) {
+            return None;
+        }
+        Some((device, digest, contacts.records(self.records_number())?))
+    }
+
+    /// The number the records go out under (decision 0176): a block or a
+    /// removal raises it, a restart keeps it, and an older copy of the state
+    /// starts past it ([`past_older`](Self::past_older)).
+    pub(crate) fn records_number(&self) -> u32 {
+        u32::try_from(self.state_generation).unwrap_or(u32::MAX)
     }
 
     async fn send_records_with<F, Fut>(&mut self, save: Option<F>) -> Result<()>
@@ -5769,10 +5968,13 @@ impl<P: CryptoProvider> Engine<P> {
         self.alerts.push(EngineAlert { id, kind });
     }
 
-    /// Alerts the person has not yet seen acknowledged, oldest first.
+    /// Alerts the person has not yet seen acknowledged, oldest first. One
+    /// about a blocked person waits until they are unblocked.
     #[doc(hidden)]
     pub fn alerts(&self) -> Vec<EngineAlert> {
-        self.alerts.clone()
+        let blocked = |user| self.contacts.as_ref().is_some_and(|c| c.is_blocked(user));
+        let shown = self.alerts.iter().filter(|a| !blocked(a.kind.user()));
+        shown.cloned().collect()
     }
 
     /// The app showed alert `id`: it is not returned again.
@@ -5849,6 +6051,9 @@ impl<P: CryptoProvider> Engine<P> {
     /// Refuse traffic on an account client that must sign in again
     /// (decision 0078, 3b rule 3).
     fn ensure_signed_in(&self) -> Result<()> {
+        if self.wiped {
+            return Err(Error::AccountDeleted);
+        }
         if self.sign_in_required {
             return Err(Error::Directory(DirResponse::RolledBack));
         }
@@ -6004,15 +6209,21 @@ impl<P: CryptoProvider> Engine<P> {
     /// Re-establish the relay connection, nothing else. The one to the
     /// directory is let go too, as the network most likely took both; the
     /// next question makes it anew.
+    ///
+    /// Refused because the account is deleted, it says that, and first wipes
+    /// this phone if its person asked for it (decision 0177).
     async fn redial(&mut self) -> Result<()> {
         self.directory.hang_up();
         let dialer = &self.endpoints.dialer;
         let party = &self.party;
         let sign = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
-        let relay = dialer
+        let made = dialer
             .relay(self.endpoints.relay, &self.me, sign, self.mail.clone())
-            .await?;
-        self.relay = relay;
+            .await;
+        self.relay = match made {
+            Ok(relay) => relay,
+            Err(refused) => return Err(Box::pin(self.why_refused(refused.into())).await),
+        };
         self.records = Records::Unasked;
         // A server that restarted may have lost the token since its last
         // snapshot; giving it again costs one round trip. Best-effort: a
@@ -6039,7 +6250,9 @@ impl<P: CryptoProvider> Engine<P> {
     async fn redial_with_patience(&mut self) -> Result<()> {
         let mut outcome = self.redial().await;
         for delay in retry_delays() {
-            if outcome.is_ok() || !self.endpoints.dialer.wait(delay).await {
+            if matches!(outcome, Ok(()) | Err(Error::AccountDeleted))
+                || !self.endpoints.dialer.wait(delay).await
+            {
                 break;
             }
             outcome = self.redial().await;
@@ -6128,24 +6341,67 @@ impl<P: CryptoProvider> Engine<P> {
 
     /// Resend what is due from the outbox: the same ciphertext, so the
     /// ratchet does not advance and the relay stores a copy still waiting
-    /// once (decision 0155). One the relay refuses outright is dropped.
+    /// once (decision 0155). One the relay refuses outright is dropped. After
+    /// one that failed, polls leave the others until one has fetched.
     async fn resend_due(&mut self) -> Result<()> {
-        for (to, ciphertext) in self.delivery.due() {
+        if self.delivery.resend_failed {
+            return Ok(());
+        }
+        while let Some((to, id, ciphertext)) = self.delivery.next_due() {
             let request = encode_request(&Request::Send {
                 to: to.clone(),
                 envelope: Envelope {
                     kind: Kind::Dm,
-                    payload: ciphertext.clone(),
+                    payload: ciphertext,
                 },
             });
-            let answer = decode_response(&self.relay.request(&request).await?);
+            // Set first, so it also stands when a pause cuts the request.
+            self.delivery.resend_failed = true;
+            let answer = match self.relay.request(&request).await {
+                Ok(answer) => decode_response(&answer),
+                Err(e) => {
+                    // Paused.
+                    if e.kind() == std::io::ErrorKind::NotConnected {
+                        self.delivery.not_tried(&to, &id);
+                    }
+                    return Err(e.into());
+                }
+            };
+            self.delivery.resend_failed = false;
             if matches!(
                 answer,
                 Some(Response::TooLarge | Response::UnknownRecipient)
             ) {
-                self.delivery
-                    .outbox
-                    .retain(|p| !(p.to == to && p.ciphertext == ciphertext));
+                self.delivery.forget(&to, &id);
+            } else {
+                let taken = matches!(answer, Some(Response::Ok));
+                self.delivery.answered(&to, &id, taken);
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the relay what waits for `to` and never got there, oldest first,
+    /// before the newer message `new`. An `Io` error if one gets no answer:
+    /// what is newer waits too, or it would overtake it.
+    async fn send_unsent(&mut self, to: &DeviceAddr, new: &delivery::MsgId) -> Result<()> {
+        while let Some((id, ciphertext)) = self.delivery.next_unsent(to, new) {
+            let again = self.delivery.resend_failed;
+            let mut sent = false;
+            match self.transmit_seen(to, ciphertext, &mut sent).await {
+                Ok(()) => self.delivery.answered(to, &id, true),
+                Err(Error::Relay(RelayRefusal::TooLarge | RelayRefusal::UnknownRecipient)) => {
+                    self.delivery.forget(to, &id);
+                }
+                Err(Error::Relay(_) | Error::Protocol(_)) => {
+                    self.delivery.answered(to, &id, false);
+                }
+                Err(e) => {
+                    if !sent || again {
+                        self.delivery.not_tried(to, &id);
+                    }
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -6175,8 +6431,7 @@ impl<P: CryptoProvider> Engine<P> {
                 .is_some_and(|r| r.tries < delivery::RESENDS_MAX)
     }
 
-    /// Fetch and decode `to`'s published prekey bundle from the directory.
-    /// A peer's published bundle, as bytes.
+    /// `to`'s published prekey bundle, fetched from the directory, as bytes.
     ///
     /// Bytes rather than a decoded bundle: the seam takes a serialized bundle,
     /// so decoding it here would mean naming a provider's type to hand it
@@ -6271,11 +6526,24 @@ impl<P: CryptoProvider> Engine<P> {
         F: FnOnce(Vec<u8>) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
+        if self.wiped {
+            return Err(Error::AccountDeleted);
+        }
         if self.moved_away {
             return Err(moved_away());
         }
+        if let Some(deleted) = self.wipe_again().await {
+            return Err(deleted);
+        }
         if self.is_signed_out() {
             return Err(Error::NeedsPhone);
+        }
+        if self
+            .contacts
+            .as_ref()
+            .is_some_and(|c| c.is_blocked(&to.user))
+        {
+            return Err(BLOCKED);
         }
         // A kept message being sent is never kept a second time: it stays
         // where it is until it goes.
@@ -6334,17 +6602,20 @@ impl<P: CryptoProvider> Engine<P> {
     /// `answer`, unless the server refused this device rather than what it
     /// asked for. The relay refuses a device its account no longer lists in
     /// the same words as a person nobody knows, and a new password from one
-    /// in the same words as a wrong key. If it cannot be asked which of the
-    /// two it was, that is the answer, so nobody is told for good that a
-    /// friend is not there.
+    /// in the same words as a wrong key; the directory does the same for a
+    /// device whose account is deleted. If it cannot be asked which it was,
+    /// that is the answer, so nobody is told for good that a friend is not
+    /// there.
     async fn or_signed_out<T>(&mut self, answer: Result<T>) -> Result<T> {
         if matches!(
             answer,
             Err(Error::Relay(RelayRefusal::UnknownRecipient)
                 | Error::Provision(ProvisionOutcome::BadSession))
-        ) && let Some(unasked) = self.refuse_if_signed_out().await?
-        {
-            return Err(unasked);
+        ) {
+            if let Some(unasked) = self.refuse_if_signed_out().await? {
+                return Err(unasked);
+            }
+            self.refuse_if_deleted().await?;
         }
         answer
     }
@@ -6359,6 +6630,9 @@ impl<P: CryptoProvider> Engine<P> {
         let asked = [self.check_moved().await, self.check_still_listed().await];
         if self.moved_away {
             return Err(moved_away());
+        }
+        if let Some(deleted) = self.wipe_again().await {
+            return Err(deleted);
         }
         if self.signed_out {
             return Err(Error::NeedsPhone);
@@ -6459,9 +6733,17 @@ impl<P: CryptoProvider> Engine<P> {
         }
         let mut any = false;
         for (target, sealed) in ready {
-            match self.transmit(&target, sealed).await {
+            let sent = match self.send_unsent(&target, &id).await {
+                Ok(()) => self.transmit(&target, sealed).await,
+                Err(e) => Err(e),
+            };
+            match sent {
+                Ok(()) => {
+                    self.delivery.answered(&target, &id, true);
+                    any = true;
+                }
                 // Without an answer it goes again until the peer confirms it.
-                Ok(()) | Err(Error::Io(_)) => any = true,
+                Err(Error::Io(_)) => any = true,
                 // Refused outright: never queued, so not kept either. The
                 // state saved before still holds it.
                 Err(e) => {
@@ -6488,6 +6770,7 @@ impl<P: CryptoProvider> Engine<P> {
         // save that fails here is made with the next poll.
         if self.save_due
             && !self.sign_in_required
+            && !self.signed_out
             && let Some(save) = save()
         {
             let seen = self.counter_seen.load(std::sync::atomic::Ordering::SeqCst);
@@ -6606,6 +6889,7 @@ impl<P: CryptoProvider> Engine<P> {
     fn own_other(&mut self) -> Option<DeviceAddr> {
         let key = self.own_other_key()?;
         let linked = self.contacts.as_ref()?.own_computer;
+        let linked = linked.filter(|_| !self.is_linked_computer());
         let device = linked.or_else(|| self.delivery.heard_at(&key))?;
         Some(DeviceAddr::new(&self.me.user, device))
     }
@@ -7183,8 +7467,20 @@ impl<P: CryptoProvider> Engine<P> {
     }
 
     /// Give the relay `payload` for `to`. If the connection is gone, connect
-    /// again and try once more.
+    /// again and try once more. If that gets no answer, the next poll fetches
+    /// before it sends anything again.
     async fn transmit(&mut self, to: &DeviceAddr, payload: Vec<u8>) -> Result<()> {
+        self.transmit_seen(to, payload, &mut false).await
+    }
+
+    /// [`transmit`](Self::transmit), which says in `sent` whether a
+    /// connection took the payload: if not, nothing was tried.
+    async fn transmit_seen(
+        &mut self,
+        to: &DeviceAddr,
+        payload: Vec<u8>,
+        sent: &mut bool,
+    ) -> Result<()> {
         let request = encode_request(&Request::Send {
             to: to.clone(),
             envelope: Envelope {
@@ -7196,7 +7492,12 @@ impl<P: CryptoProvider> Engine<P> {
             Ok(answer) => answer,
             Err(_) => {
                 self.reconnect_with_patience().await?;
-                self.relay.request(&request).await?
+                *sent = true;
+                // Set first, so it also stands when a pause cuts the request.
+                let failed = std::mem::replace(&mut self.delivery.resend_failed, true);
+                let answer = self.relay.request(&request).await?;
+                self.delivery.resend_failed = failed;
+                answer
             }
         };
         match decode_response(&answer) {
@@ -7539,24 +7840,25 @@ impl<P: CryptoProvider> Engine<P> {
         let poll = encode_request(&Request::Poll {
             device: self.me.clone(),
         });
+        let fetched = self.relay.request(&poll).await?;
+        self.delivery.resend_failed = false;
         // A message that will not open (`None`) keeps its place, so the
         // batch's positions and its acknowledgement stay right.
-        let (from, messages): (u64, Vec<Option<StoredMessage>>) =
-            match decode_response(&self.relay.request(&poll).await?) {
-                Some(Response::Delivered { from, messages }) => {
-                    (from, messages.into_iter().map(Some).collect())
-                }
-                // Opened whatever this connection was told: the key is made
-                // from the identity, so it is always at hand.
-                Some(Response::DeliveredSealed { from, items }) => {
-                    let key = self.records_key();
-                    (
-                        from,
-                        items.iter().map(|item| open_stored(&key, item)).collect(),
-                    )
-                }
-                _ => return Err(Error::Protocol("expected a delivery")),
-            };
+        let (from, messages): (u64, Vec<Option<StoredMessage>>) = match decode_response(&fetched) {
+            Some(Response::Delivered { from, messages }) => {
+                (from, messages.into_iter().map(Some).collect())
+            }
+            // Opened whatever this connection was told: the key is made
+            // from the identity, so it is always at hand.
+            Some(Response::DeliveredSealed { from, items }) => {
+                let key = self.records_key();
+                (
+                    from,
+                    items.iter().map(|item| open_stored(&key, item)).collect(),
+                )
+            }
+            _ => return Err(Error::Protocol("expected a delivery")),
+        };
 
         // Each decrypted message goes straight into `undelivered`: decrypting
         // consumed its key, so from that moment the plaintext exists nowhere
@@ -7749,7 +8051,11 @@ impl<P: CryptoProvider> Engine<P> {
                             .contacts
                             .as_ref()
                             .is_some_and(|c| c.contact(user).is_some());
-                    if self.delivery.saw_copy(&run, number) || !checked {
+                    // On the phone, someone not checked was removed while the
+                    // copy was on its way: nothing is lost. The computer
+                    // can't tell that from records that did not arrive.
+                    let unknown = !checked && self.is_linked_computer();
+                    if self.delivery.saw_copy(&run, number) || unknown {
                         self.copy_missing(from_peer);
                     }
                     if !checked {
@@ -7785,6 +8091,14 @@ impl<P: CryptoProvider> Engine<P> {
                         if let Some(contacts) = self.contacts.as_mut()
                             && contacts.adopt_records(bytes, &me)
                         {
+                            // Someone the phone no longer names, blocked
+                            // say, gets nothing more from here either.
+                            let own = &self.me.user;
+                            self.delivery.outbox.retain(|p| {
+                                p.to.user == *own || contacts.contact(&p.to.user).is_some()
+                            });
+                            self.alerts
+                                .retain(|a| contacts.contact(a.kind.user()).is_some());
                             self.state_generation = self.state_generation.saturating_add(1);
                             self.save_due = true;
                         }
@@ -7909,8 +8223,9 @@ impl<P: CryptoProvider> Engine<P> {
     /// Rotation invalidates existing peer sessions: the new identity has an
     /// empty store, so the next [`send`](Client::send) to each peer opens a
     /// fresh session under the new key. The SDK does not yet show peers a
-    /// key change or offer key verification. The live relay connection, authenticated under
-    /// the old key when the client connected, stays valid for its lifetime.
+    /// key change or offer key verification. The server ends the relay
+    /// connection made under the old key; the next send or poll finds it closed
+    /// and connects again under the new one.
     pub async fn rotate(&mut self) -> Result<()> {
         let mut rng = rand::rngs::OsRng.unwrap_err();
         let device =
@@ -7960,8 +8275,13 @@ impl<P: CryptoProvider> Engine<P> {
     /// the error says why. The token is given again on every reconnect, and a token not given again for 60 days is
     /// dropped, so the app gives it at each start. A connection found closed
     /// is made again once; a server that closes that one too, on the request,
-    /// is one from before push.
+    /// is one from before push. After a `None` that failed, no reconnect
+    /// gives the old token again.
     pub async fn set_push(&mut self, push: Option<PushToken>) -> Result<bool> {
+        if push.is_none() {
+            // Before it is sent: connecting again gives the token this holds.
+            self.push = None;
+        }
         let accepted = match self.send_push(push.clone()).await {
             Err(Error::Io(_)) => {
                 self.redial().await?;
@@ -8016,6 +8336,16 @@ impl<P: CryptoProvider> Engine<P> {
                         }
                         _ => Err(Error::Protocol("expected an answer to the records key")),
                     };
+                }
+                // Silence is not a close, and a request that never went out
+                // says nothing of the server: asked again with the next poll.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Err(e.into());
                 }
                 Err(_) => {
                     self.redial().await?;
@@ -8141,7 +8471,7 @@ impl<P: CryptoProvider> Engine<P> {
         password: &str,
     ) -> Result<()> {
         let mut conn = dialer.accounts(accounts).await?;
-        match conn.sign_up_user(api_key, username, password).await? {
+        match within_limit(conn.sign_up_user(api_key, username, password)).await? {
             AccountResponse::UserCreated { .. } => Ok(()),
             // A success-shaped reply where a refusal was expected carries
             // things (a token, a key) that must not reach an error string.
@@ -8164,10 +8494,7 @@ impl<P: CryptoProvider> Engine<P> {
         new: &str,
     ) -> Result<()> {
         let mut conn = dialer.accounts(accounts).await?;
-        match conn
-            .change_password(api_key, username, current, new)
-            .await?
-        {
+        match within_limit(conn.change_password(api_key, username, current, new)).await? {
             AccountResponse::PasswordChanged => Ok(()),
             AccountResponse::TenantCreated { .. } | AccountResponse::SignedIn { .. } => {
                 Err(Error::Protocol("unexpected account response"))
@@ -8472,12 +8799,22 @@ impl<P: CryptoProvider> Engine<P> {
         opened.expect_address(&me)?;
         let mut client = Self::account_client(config, party, dialer, directory, me).await?;
         client.contacts = opened.contacts.clone();
+        // Signed in, so the account is there: whatever this phone asked, it
+        // was not deleted (decision 0177).
+        if let Some(contacts) = client.contacts.as_mut() {
+            contacts.deleting = false;
+        }
         client
             .adopt_restore(older, &verdict, opened.generation, &split)
             .await?;
         // Hold the store for the restored client's life (per-send commits
         // on).
         client.attach_secure_store(store)?;
+        if older {
+            // The directory learns the new number, so the same copy starts
+            // past it next time.
+            let _ = client.checkpoint().await;
+        }
         Ok(client)
     }
 
@@ -8525,10 +8862,8 @@ impl<P: CryptoProvider> Engine<P> {
             return Ok(None);
         }
         let mut accounts = dialer.accounts(config.accounts).await?;
-        match accounts
-            .sign_in(&config.api_key, &config.identifier, &config.password)
-            .await?
-        {
+        let asked = accounts.sign_in(&config.api_key, &config.identifier, &config.password);
+        match within_limit(asked).await? {
             AccountResponse::SignedIn { token, .. } => Ok(Some(zeroize::Zeroizing::new(token))),
             AccountResponse::TenantCreated { .. } | AccountResponse::UserCreated { .. } => {
                 Err(Error::Protocol("unexpected account response"))
@@ -8553,39 +8888,37 @@ impl<P: CryptoProvider> Engine<P> {
         let mut provisioning = dialer.provisioning(config.provisioning).await?;
         let party = &*party;
         let possession = |ch: &[u8]| party.sign_challenge(ch, &mut rand::rngs::OsRng.unwrap_err());
-        let (asked, outcome) = match by {
+        let (asked, token) = match by {
             SignInBy::Password => {
-                let asked = u32::from(config.device);
                 let token = token.ok_or(Error::Protocol("no session to provision with"))?;
-                (
-                    asked,
+                (u32::from(config.device), token)
+            }
+            SignInBy::Phone(_) => (u32::from(config.device), ""),
+            SignInBy::Words { .. } => (0, ""),
+        };
+        let outcome = within_limit(async {
+            match by {
+                SignInBy::Password => {
                     provisioning
                         .provision(token, asked, identity, bundle_bytes, possession)
-                        .await,
-                )
-            }
-            SignInBy::Phone(user) => {
-                let asked = u32::from(config.device);
-                (
-                    asked,
+                        .await
+                }
+                SignInBy::Phone(user) => {
                     provisioning
                         .provision_phone(user, asked, identity, bundle_bytes, possession)
-                        .await,
-                )
-            }
-            SignInBy::Words { key } => {
-                use tacenta_devicelist::Signer as _;
-                let mut listed = [0x05; tacenta_devicelist::IDENT_LEN];
-                listed[1..].copy_from_slice(&identity);
-                let card = key.public();
-                let signed = |ch: &[u8]| {
-                    tacenta_devicelist::provision_message(&card, ch, &listed)
-                        .and_then(|m| key.sign(tacenta_devicelist::Label::Provision, &m).ok())
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default()
-                };
-                (
-                    0,
+                        .await
+                }
+                SignInBy::Words { key } => {
+                    use tacenta_devicelist::Signer as _;
+                    let mut listed = [0x05; tacenta_devicelist::IDENT_LEN];
+                    listed[1..].copy_from_slice(&identity);
+                    let card = key.public();
+                    let signed = |ch: &[u8]| {
+                        tacenta_devicelist::provision_message(&card, ch, &listed)
+                            .and_then(|m| key.sign(tacenta_devicelist::Label::Provision, &m).ok())
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default()
+                    };
                     provisioning
                         .provision_by_recovery(
                             &config.api_key,
@@ -8595,10 +8928,11 @@ impl<P: CryptoProvider> Engine<P> {
                             possession,
                             signed,
                         )
-                        .await,
-                )
+                        .await
+                }
             }
-        };
+        })
+        .await;
         let outcome = outcome.map_err(|e| {
             // A server from before G1 closes the connection on an
             // assign request, and so does a network that loses the
@@ -8657,6 +8991,7 @@ impl<P: CryptoProvider> Engine<P> {
             undelivered: Vec::new(),
             endpoints: Dialed {
                 relay: config.relay,
+                provisioning: Some(config.provisioning),
                 dialer: dialer.clone(),
             },
             origin: Origin::Account,
@@ -8687,6 +9022,7 @@ impl<P: CryptoProvider> Engine<P> {
             move_in: None,
             moving_out: None,
             moved_away: false,
+            wiped: false,
             moved_checked_at: None,
             listed_checked_at: None,
             healed_at: None,

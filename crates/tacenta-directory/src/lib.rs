@@ -23,7 +23,7 @@
 //! (decision record 0019). Authorized identity *rotation* (replacing the
 //! bound key, signed by the old one) is deliberately not offered yet.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tacenta_relay::DeviceAddr;
 
 mod journal;
@@ -113,7 +113,8 @@ pub struct Directory {
     /// exactly when a client reconnects. The generation is orthogonal to the
     /// identity binding — the same reason `recovery` lives apart — so it lives
     /// apart too, untouched by `register`, and only [`Directory::witness`]
-    /// reads or advances it. Monotone: it never decreases.
+    /// reads or advances it. Monotone: it never decreases while the device is
+    /// bound.
     generations: HashMap<DeviceAddr, u64>,
     /// The highest generation each device has *signed* for, with its record
     /// (decision 0163): the anchor of [`Directory::witness_record`]. Apart from
@@ -130,8 +131,15 @@ pub struct Directory {
     lists: HashMap<String, Vec<u8>>,
     /// The highest device number ever bound under each user handle (decision
     /// 0162, G1), so a number the server hands out is never handed out again,
-    /// even after the device it named is unbound. Only ever increases.
+    /// even after the device it named is unbound. Only ever increases, until
+    /// [`Directory::retire`] drops it with the handle, which then gets no
+    /// number at all.
     highest_device: HashMap<String, u32>,
+    /// Handles of deleted accounts (decision 0177). Nothing is bound or
+    /// stored under one again. In memory only, never in a snapshot or the
+    /// journal: the accounts store holds the truth, and the server retires
+    /// each name again at start.
+    retired: HashSet<String>,
     /// Told of every change as it is made, under the same `&mut self`, so the
     /// server can write it to its journal before it replies (crash
     /// durability). None in tests and when nothing is persisted.
@@ -191,12 +199,6 @@ impl Directory {
         Directory::default()
     }
 
-    /// Publish a device's identity key and prekey bundle (both opaque
-    /// bytes), under trust on first use. The first registration of an
-    /// address binds it to `identity` and returns `Registered`. A later
-    /// registration presenting the same `identity` refreshes the bundle
-    /// and returns `Refreshed`; one presenting a different `identity`
-    /// changes nothing and returns `Rejected`.
     /// Whether this device already has a binding. Used by the registration
     /// throttle (0079) to tell a *new* handle from a re-confirm: only a new
     /// binding is rate-limited, so a returning client is never throttled out of
@@ -205,12 +207,59 @@ impl Directory {
         self.entries.contains_key(device)
     }
 
+    /// Remove everything held for `handle`, a deleted account, and refuse
+    /// the handle from now on (decision 0177). Returns the identity keys its
+    /// devices were bound to, by device number; empty when the handle held
+    /// nothing or was retired before.
+    ///
+    /// Not recorded in the journal: replay can bring the handle back, so the
+    /// server retires every deleted name again after it replays.
+    pub fn retire(&mut self, handle: &str) -> Vec<Vec<u8>> {
+        // Retired before: every change since was refused, so nothing is left
+        // to look for.
+        if !self.retired.insert(handle.to_owned()) {
+            return Vec::new();
+        }
+        // Each map is searched, not only the devices the index names, so
+        // nothing left behind by a device without a binding stays.
+        let mut held: Vec<(u32, Vec<u8>)> = self
+            .entries
+            .extract_if(|device, _| device.user == handle)
+            .map(|(device, entry)| (device.device, entry.identity))
+            .collect();
+        held.sort_unstable();
+        self.recovery.retain(|device, _| device.user != handle);
+        self.generations.retain(|device, _| device.user != handle);
+        self.records.retain(|device, _| device.user != handle);
+        self.devices.remove(handle);
+        self.lists.remove(handle);
+        self.highest_device.remove(handle);
+        held.into_iter().map(|(_, identity)| identity).collect()
+    }
+
+    /// Whether `handle` belonged to a deleted account
+    /// ([`retire`](Directory::retire)).
+    pub fn is_retired(&self, handle: &str) -> bool {
+        self.retired.contains(handle)
+    }
+
+    /// Publish a device's identity key and prekey bundle (both opaque
+    /// bytes), under trust on first use. The first registration of an
+    /// address binds it to `identity` and returns `Registered`. A later
+    /// registration presenting the same `identity` refreshes the bundle
+    /// and returns `Refreshed`; one presenting a different `identity`
+    /// changes nothing and returns `Rejected`, as does any registration
+    /// under a retired handle.
     pub fn register(
         &mut self,
         device: &DeviceAddr,
         identity: Vec<u8>,
         bundle: Vec<u8>,
     ) -> Registration {
+        // In front of the modelled rule, which knows no retired handles.
+        if self.is_retired(&device.user) {
+            return Registration::Rejected;
+        }
         let change = self.sink.wants().then(|| Change::Register {
             device: device.clone(),
             identity: identity.clone(),
@@ -289,13 +338,17 @@ impl Directory {
     /// the *currently bound* key before calling (key continuity), exactly
     /// as it verifies possession before `register`; the directory performs
     /// only the crypto-free replacement, and only for an address that is
-    /// already bound. Rotating an unregistered address changes nothing.
+    /// already bound. Rotating an unregistered address, or one under a
+    /// retired handle, changes nothing.
     pub fn rotate(
         &mut self,
         device: &DeviceAddr,
         new_identity: Vec<u8>,
         new_bundle: Vec<u8>,
     ) -> Rotation {
+        if self.is_retired(&device.user) {
+            return Rotation::Unregistered;
+        }
         let change = self.sink.wants().then(|| Change::Rotate {
             device: device.clone(),
             identity: new_identity.clone(),
@@ -350,7 +403,7 @@ impl Directory {
     /// stores the bytes, and only for an address that is already bound.
     /// Recovery then goes through `rotate`, authorized by this key.
     pub fn set_recovery(&mut self, device: &DeviceAddr, key: Vec<u8>) -> RecoverySet {
-        if !self.entries.contains_key(device) {
+        if self.is_retired(&device.user) || !self.entries.contains_key(device) {
             return RecoverySet::Unregistered;
         }
         if self.sink.wants() {
@@ -401,7 +454,7 @@ impl Directory {
     /// same round trip. The highest is `0` for an unregistered device, where
     /// nothing is recorded.
     pub fn witness_with_highest(&mut self, device: &DeviceAddr, generation: u64) -> (Witness, u64) {
-        if !self.entries.contains_key(device) {
+        if self.is_retired(&device.user) || !self.entries.contains_key(device) {
             return (Witness::Unregistered, 0);
         }
         let (verdict, highest) = witness_core(self.generations.get(device).copied(), generation);
@@ -430,7 +483,7 @@ impl Directory {
         generation: u64,
         record: Vec<u8>,
     ) -> Recorded {
-        if !self.entries.contains_key(device) {
+        if self.is_retired(&device.user) || !self.entries.contains_key(device) {
             return Recorded::Unregistered;
         }
         if let Some((highest, held)) = self.records.get(device)
@@ -452,8 +505,12 @@ impl Directory {
 
     /// The device number to give `user`'s next device (decision 0162, G1):
     /// one above the highest ever bound under the handle, so no number is
-    /// reused. `None` once 255 is used, the most a device address carries.
+    /// reused. `None` once 255 is used, the most a device address carries, and
+    /// for a retired handle.
     pub fn next_device(&self, user: &str) -> Option<u32> {
+        if self.is_retired(user) {
+            return None;
+        }
         let next = self.highest_device.get(user).copied().unwrap_or(0) + 1;
         (next <= 255).then_some(next)
     }
@@ -479,9 +536,10 @@ impl Directory {
     /// Store `record` as `user`'s device list record, replacing any. The
     /// caller has had the server accept it (this crate holds no
     /// cryptography). Only a user with a registered device has a list, which
-    /// bounds the map to handles that exist; `false` stores nothing.
+    /// bounds the map to handles that exist, and never a retired one; `false`
+    /// stores nothing.
     pub fn set_list(&mut self, user: &str, record: Vec<u8>) -> bool {
-        if !self.devices.get(user).is_some_and(|d| !d.is_empty()) {
+        if self.is_retired(user) || !self.devices.get(user).is_some_and(|d| !d.is_empty()) {
             return false;
         }
         self.sink.record(self.sink.wants().then(|| Change::List {
@@ -539,6 +597,9 @@ impl Directory {
         identity: &[u8],
         bundles: Vec<Vec<u8>>,
     ) -> Deposit {
+        if self.is_retired(&device.user) {
+            return Deposit::Unregistered;
+        }
         let Some(entry) = self.entries.get_mut(device) else {
             return Deposit::Unregistered;
         };
@@ -1030,5 +1091,176 @@ mod dispensing_tests {
             !all.contains(&b"fallback".to_vec()),
             "the pool should have covered every request"
         );
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Collect(Mutex<Vec<Change>>);
+    impl ChangeSink for Collect {
+        fn record(&self, change: Change) {
+            self.0.lock().unwrap().push(change);
+        }
+    }
+
+    fn addr(user: &str, device: u32) -> DeviceAddr {
+        DeviceAddr::new(user, device)
+    }
+
+    fn key(device: &DeviceAddr) -> Vec<u8> {
+        format!("id of {device}").into_bytes()
+    }
+
+    /// Give `user` two devices with one of everything the directory holds.
+    fn fill(dir: &mut Directory, user: &str) {
+        for n in [2, 1] {
+            let device = addr(user, n);
+            dir.register(&device, key(&device), b"bundle".to_vec());
+            dir.deposit_prekeys(&device, &key(&device), vec![b"otp".to_vec()]);
+            dir.set_recovery(&device, b"recovery".to_vec());
+            dir.witness(&device, 5);
+            dir.witness_record(&device, 6, b"record".to_vec());
+        }
+        assert!(dir.set_list(user, b"list".to_vec()));
+    }
+
+    /// Retiring a handle leaves the directory as if it had never been there,
+    /// and every other handle as it was, one that starts with it included.
+    #[test]
+    fn retiring_removes_one_handle_and_nothing_else() {
+        let others = ["acme/alice", "acme/a", "acme", "acme/al/1", "other/al"];
+        let mut without = Directory::new();
+        let mut dir = Directory::new();
+        for user in others {
+            fill(&mut without, user);
+            fill(&mut dir, user);
+        }
+        fill(&mut dir, "acme/al");
+        // Left by a device that has no binding any more.
+        let gone = addr("acme/al", 9);
+        dir.recovery.insert(gone.clone(), b"r".to_vec());
+        dir.restore_generation(&gone, 3);
+        dir.restore_record(&gone, 3, b"r".to_vec());
+
+        let keys = vec![key(&addr("acme/al", 1)), key(&addr("acme/al", 2))];
+        assert_eq!(dir.retire("acme/al"), keys);
+        assert!(dir.is_retired("acme/al"));
+        assert_eq!(dir.snapshot(), without.snapshot());
+        // The index is in no snapshot.
+        assert_eq!(dir.devices, without.devices);
+        assert!(others.iter().all(|user| !dir.is_retired(user)));
+
+        // Again, and for a handle that held nothing: no keys, no change.
+        assert!(dir.retire("acme/al").is_empty());
+        assert!(dir.retire("acme/nobody").is_empty());
+        assert!(dir.is_retired("acme/nobody"));
+        assert_eq!(dir.snapshot(), without.snapshot());
+
+        // The others still work.
+        let alice = addr("acme/alice", 1);
+        assert_eq!(
+            dir.register(&alice, key(&alice), b"new".to_vec()),
+            Registration::Refreshed
+        );
+        assert_eq!(dir.next_device("acme/alice"), Some(3));
+    }
+
+    /// Ask for every change under `user`; each must be refused, change
+    /// nothing and reach no journal.
+    fn refuses_every_change(dir: &mut Directory, user: &str) {
+        let sink = Arc::new(Collect::default());
+        dir.record_changes(sink.clone());
+        let before = dir.snapshot();
+        let device = addr(user, 1);
+        let id = key(&device);
+        assert_eq!(
+            dir.register(&device, id.clone(), b"new".to_vec()),
+            Registration::Rejected
+        );
+        assert_eq!(
+            dir.register(&addr(user, 3), b"new".to_vec(), b"new".to_vec()),
+            Registration::Rejected
+        );
+        assert_eq!(
+            dir.rotate(&device, b"new".to_vec(), b"new".to_vec()),
+            Rotation::Unregistered
+        );
+        assert_eq!(
+            dir.set_recovery(&device, b"new".to_vec()),
+            RecoverySet::Unregistered
+        );
+        assert_eq!(dir.witness(&device, 50), Witness::Unregistered);
+        assert_eq!(
+            dir.witness_with_highest(&device, 50),
+            (Witness::Unregistered, 0)
+        );
+        assert_eq!(
+            dir.witness_record(&device, 50, b"new".to_vec()),
+            Recorded::Unregistered
+        );
+        assert_eq!(
+            dir.deposit_prekeys(&device, &id, vec![b"new".to_vec()]),
+            Deposit::Unregistered
+        );
+        assert!(!dir.set_list(user, b"new".to_vec()));
+        assert_eq!(dir.next_device(user), None);
+        assert_eq!(dir.snapshot(), before);
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    /// Nothing is bound or stored under a retired handle. Each refusal is
+    /// its own: it holds even where the handle's entries are still there, so
+    /// none rests on the removal having gone right.
+    #[test]
+    fn a_retired_handle_is_refused_everywhere() {
+        let mut dir = Directory::new();
+        fill(&mut dir, "acme/al");
+        fill(&mut dir, "acme/alice");
+        dir.retired.insert("acme/al".to_owned());
+        refuses_every_change(&mut dir, "acme/al");
+
+        let mut dir = Directory::new();
+        fill(&mut dir, "acme/al");
+        dir.retire("acme/al");
+        refuses_every_change(&mut dir, "acme/al");
+    }
+
+    /// A start with a snapshot and a journal from before the deletion ends
+    /// without the account, whether the server retires the handle before it
+    /// replays or after. Neither a snapshot nor the journal names it.
+    #[test]
+    fn a_restart_does_not_bring_a_retired_handle_back() {
+        let sink = Arc::new(Collect::default());
+        let mut live = Directory::new();
+        fill(&mut live, "acme/alice");
+        let old = live.snapshot();
+        live.record_changes(sink.clone());
+        fill(&mut live, "acme/al");
+        let changes = sink.0.lock().unwrap().clone();
+        live.retire("acme/al");
+        assert_eq!(*sink.0.lock().unwrap(), changes, "not in the journal");
+        assert_eq!(live.snapshot(), old);
+        assert!(
+            !Directory::restore(&live.snapshot())
+                .unwrap()
+                .is_retired("acme/al"),
+            "not in a snapshot"
+        );
+
+        for before_replay in [true, false] {
+            let mut dir = Directory::restore(&old).unwrap();
+            if before_replay {
+                dir.retire("acme/al");
+            }
+            for change in changes.clone() {
+                dir.apply(change);
+            }
+            dir.retire("acme/al");
+            assert_eq!(dir.snapshot(), old, "before replay: {before_replay}");
+        }
     }
 }

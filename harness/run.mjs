@@ -58,6 +58,11 @@ const sweep = process.argv.includes("--sweep");
 const cutPoints = (size) => sweep
   ? [...new Set(Array.from({ length: 64 }, (_, i) => Math.floor((i * size) / 64)))]
   : [Math.floor(size / 5), Math.floor((size * 7) / 10)];
+/**
+ * The heads whose driver has the calls that delete an account (decision 0177).
+ * TypeScript is a computer and has none.
+ */
+const deletesAccounts = ["rust", "swift", "kotlin"];
 /** Sends that reported failure and were sent again, for the report. */
 const retries = [];
 
@@ -151,6 +156,7 @@ async function startServer() {
   // Every pair signs up its own users in the one tenant, past the default
   // of 200 an hour (decision 0168); the cap has its own tests in the server.
   server.env.TACENTA_USER_SIGNUPS_PER_TENANT_HOUR = "1000000";
+  server.env.TACENTA_ACCOUNT_DELETION = "on";
   // Wakes are recorded here, not sent to Apple or Google (increment 16).
   server.pushLog = path.join(mkdtempSync(path.join(tmpdir(), "tacenta-push-")), "wakes.jsonl");
   server.env.TACENTA_PUSH_LOG = server.pushLog;
@@ -175,6 +181,7 @@ async function startServer() {
     // tenants sign up through it with the TypeScript module.
     if (carriage === "tcp" && name !== "c") side.env.GATEWAY_SERVICE_WS = "none";
     if (db) side.env.DATABASE_URL = db;
+    side.env.GATEWAY_ACCOUNT_DELETION = "on";
     // Every driver dials from loopback, one address for the gateway's
     // per-address limit: a and b allow far more than a sweep makes, c three.
     side.env.GATEWAY_DIRECTORY_UPGRADES_PER_HOUR = name === "c" ? "3" : "1000000";
@@ -301,19 +308,20 @@ async function phoneUp(d, id, user, scalar, keep) {
 
 /**
  * Decision 0162: f's phone on `x`, f's computer on `y` added by it, and g's
- * phone on `y`, checked with f's phone before the computer was added.
+ * phone on `y`, checked with f's phone before the computer was added. f's two
+ * devices keep their state as `keepF` and `keepC` say.
  */
-async function phoneComputerFriend(x, y) {
+async function phoneComputerFriend(x, y, keepF, keepC) {
   const f = `f-${tag()}`, g = `g-${tag()}`;
   const fx = `${f}@${x.head}`, gy = `${g}@${y.head}`, cy = `${f}-computer@${y.head}`;
   const scalarF = randomBytes(32).toString("hex");
-  const { address: fAddr, person: fUser, words: wordsF } = await phoneUp(x, fx, f, scalarF);
+  const { address: fAddr, person: fUser, words: wordsF } = await phoneUp(x, fx, f, scalarF, keepF);
   const gUser = (await phoneUp(y, gy, g, randomBytes(32).toString("hex"))).person;
   const codeF = (await x.call("verifyCode", { id: fx, user: g })).code;
   const codeG = (await y.call("verifyCode", { id: gy, user: f })).code;
   await x.call("check", { id: fx, user: g, code: codeG, met: "inPerson" });
   await y.call("check", { id: gy, user: f, code: codeF, met: "inPerson" });
-  const code = (await y.call("signInComputer", { id: cy, user: f, password: PASSWORD })).code;
+  const code = (await y.call("signInComputer", { id: cy, user: f, password: PASSWORD, keep: keepC })).code;
   await x.call("addComputer", { id: fx, code });
   let numbers = null, ready = false;
   const until = Date.now() + 60_000;
@@ -1170,6 +1178,85 @@ async function pair(x, y) {
     expect(before === "signInRefused", `${y.head} computer signed in with the password before the reset (${before})`);
     expect(await signsIn(forgotten) === "accepted", `${y.head} computer refused the reset password`);
     await x.call("shutdown", { id: px });
+  });
+
+  // An older server (--server-bin) deletes no account.
+  if (deletesAccounts.includes(x.head) && !serverBin) await step("phones: opening the app is heard; the phone deletes the account and is wiped; its computer and friend are told", async () => {
+    const refusal = async (fn) => { try { await fn(); return "accepted"; } catch (e) { return e.kind ?? "untyped"; } };
+    const pdir = mkdtempSync(path.join(tmpdir(), "tacenta-delete-"));
+    const keepIn = (name) => ({ path: path.join(pdir, name), store: path.join(pdir, `${name}-store`) });
+    const keepF = keepIn("phone"), keepC = keepIn("computer");
+    const { f, fx, gy, cy, fUser, scalarF } = await phoneComputerFriend(x, y, keepF, keepC);
+    const state = async () => await x.call("deletionState", { id: fx });
+    const opened = async (kept = {}) => (await x.call("appOpened", { id: fx, ...kept })).notice;
+    expect((await state()).state === "none", `${x.head} saw a request nobody made`);
+    expect(await opened() === false, `${x.head} had a notice to show`);
+    // The web page needs accounts the gateway shares with the server.
+    if (process.env.TACENTA_DATABASE_URL) {
+      const ask = async () => {
+        const answer = await fetch(`http://${sides.a.server}/v1/account/delete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ organisation: "mesh", username: f, password: PASSWORD }),
+        });
+        expect(answer.ok, `the web request: ${answer.status}`);
+        return (await answer.json()).due;
+      };
+      const due = await ask();
+      const waiting = await state();
+      expect(waiting.state === "waiting" && waiting.due === due, `${x.head} saw ${JSON.stringify(waiting)}, due ${due}`);
+      expect(await opened() === true, `${x.head} was not told of the web request`);
+      expect((await state()).state === "stopped", `${x.head} did not stop the web request`);
+      await x.call("deletionNoticeShown", { id: fx });
+      expect(await opened() === false, `${x.head} was told again`);
+      // The same with no client open, which changes nothing kept.
+      await x.call("shutdown", { id: fx });
+      await ask();
+      const kept = { user: f, keep: keepF };
+      const before = readFileSync(keepF.path), store = readFileSync(keepF.store);
+      expect(await opened(kept) === true, `${x.head} was not told, from what it kept`);
+      await x.call("deletionNoticeShown", { id: fx, ...kept });
+      expect(await opened(kept) === false, `${x.head} was told again, from what it kept`);
+      expect(readFileSync(keepF.path).equals(before) && readFileSync(keepF.store).equals(store), `${x.head} changed what it kept`);
+      await x.call("signInPhone", { id: fx, user: f, keep: keepF });
+    }
+
+    const wrong = await refusal(() => x.call("deleteAccount", { id: fx, password: `${PASSWORD}-wrong` }));
+    expect(wrong === "signInRefused", `${x.head} with a wrong password: ${wrong}`);
+    const otherKey = await refusal(() => x.call("deleteAccount", { id: fx, scalar: randomBytes(32).toString("hex") }));
+    expect(otherKey === "invalidArgument", `${x.head} under another key: ${otherKey}`);
+    const wiped = async (keep) => (await x.call("isWiped", { id: fx, keep })).wiped;
+    expect(await wiped(keepF) === false, `${x.head} was wiped by a refusal`);
+    await x.call("deleteAccount", { id: fx, scalar: scalarF });
+    expect(await wiped(keepF) === true, `${x.head} was not wiped`);
+    expect((await x.call("next", { id: fx, timeoutMs: 5_000 })).item === null, `${x.head} went on receiving`);
+    const back = await refusal(() => x.call("signInPhone", { id: fx, user: f, keep: keepF }));
+    expect(back === "signInRefused", `${x.head} came back as ${back}`);
+    const again = await refusal(() => x.call("signUpPhone", { id: fx, user: f, password: PASSWORD, scalar: scalarF }));
+    expect(again === "usernameTaken", `${x.head} signed ${f} up again: ${again}`);
+
+    // The computer is told, running and at its next start, and keeps what it has.
+    const told = await refusal(async () => { for (let i = 0; i < 30; i++) await nextItem(y, cy, 1_000); });
+    expect(told === "accountDeleted", `${y.head}'s computer: ${told}`);
+    await y.call("shutdown", { id: cy });
+    const kept = readFileSync(keepC.path);
+    const start = await refusal(() => y.call("signInComputer", { id: cy, user: f, password: PASSWORD, keep: keepC }));
+    expect(start === "accountDeleted", `${y.head}'s computer at its next start: ${start}`);
+    expect(readFileSync(keepC.path).equals(kept), `${y.head}'s computer changed what it kept`);
+    const send = await refusal(() => y.call("send", { id: gy, to: fUser, text: "still there?" }));
+    expect(send === "notFound", `${y.head} sent to a deleted friend: ${send}`);
+    await y.call("shutdown", { id: gy });
+
+    // By the password, and by the words.
+    for (const by of ["password", "words"]) {
+      const h = `h-${tag()}`, hx = `${h}@${x.head}`, keep = keepIn(by);
+      const { words } = await phoneUp(x, hx, h, randomBytes(32).toString("hex"), keep);
+      const proof = by === "password" ? { password: PASSWORD } : { words: words.map((w) => w.slice(0, 4)) };
+      await x.call("deleteAccount", { id: hx, ...proof });
+      expect(await wiped(keep) === true, `${x.head} was not wiped, by the ${by}`);
+      await x.call("shutdown", { id: hx });
+    }
+    rmSync(pdir, { recursive: true, force: true });
   });
 
   await step("delivery confirmed: each sender's outbox empties", async () => {

@@ -60,7 +60,15 @@ impl LinkWindows {
         map.insert(device.clone(), at);
     }
 
-    fn is_open(&self, device: &DeviceAddr, now: Instant) -> bool {
+    /// Close every window of `handle`, a deleted account (decision 0177).
+    pub fn remove_user(&self, handle: &str) {
+        self.0
+            .lock()
+            .expect("link windows mutex poisoned")
+            .retain(|device, _| device.user != handle);
+    }
+
+    pub(crate) fn is_open(&self, device: &DeviceAddr, now: Instant) -> bool {
         self.0
             .lock()
             .expect("link windows mutex poisoned")

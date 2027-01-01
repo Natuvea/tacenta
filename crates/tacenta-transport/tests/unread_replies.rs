@@ -136,6 +136,7 @@ async fn provisioning_closes_a_client_that_reads_nothing() {
         by_recovery: None,
         by_phone: None,
         set_password: None,
+        account: None,
     });
     frees_the_slot(&[], &request, |l, b| {
         serve_provisioning_with_limits(l, hub, b)

@@ -3,9 +3,10 @@
 An iPhone app (`ios/`) and an Android app (`android/`) on the Tacenta SDK.
 They are early versions, and outside experts have not checked them.
 
-- **Without an API key**, the app first asks for an organisation's code: its
-  API key, scanned or pasted.
-- **With your own key**, the app never asks.
+- **With your own API key**, everybody is in your organisation unless they
+  choose "Join your organisation", on the first screen or later in Me, and
+  give another one's code: its API key, scanned or pasted.
+- **Without a key**, the app asks for a code first.
 
 The server comes from the build and never from a code. It is `tacenta.com`
 unless you name another. A key in a build can be read by anyone who has the
@@ -13,6 +14,29 @@ app.
 
 Do not replace an app that has a key with a build that has none: its accounts
 open, but the password can't be changed, and there is no place to give a code.
+People see and message only those in their own organisation.
+
+In a build with a key, a phone can hold two accounts: one in your organisation
+and one in another. Me switches between them, and each keeps its own name,
+friends and chats. Only one is open at a time. Messages to the other wait at
+the server, with no alert, until the person switches to it. The code for both
+is in `AccountPlace` (`Organisation.swift`, `Organisation.kt`). The words "Tacenta"
+on those buttons are in `AppModel` and the first screens: put in your own name.
+
+`policy.json` has the words both apps use for the terms, blocking, reports and
+deleting an account, with the links and the address reports go to. They are
+Natuvea's: before you give the app to others, put in your own. Raise `version`
+when your terms change, and everyone is asked to agree again.
+
+A person deletes their account in Settings, under Account. It goes at once, with
+its chats on that phone. A second account on the phone stays, and so do chats
+on a computer. Your server must allow it, with `TACENTA_ACCOUNT_DELETION=on`.
+With `GATEWAY_ACCOUNT_DELETION=on` too, someone who has lost the phone can ask
+on the web, with the password. Opening the app within 30 days stops that, and
+the app then says that someone asked. `dev-server.mjs` turns both on, but keeps
+its accounts in memory, so asking on the web answers 503 there: that needs a
+server and gateway on PostgreSQL. The words under `delete` say how long your
+backups keep an account: put in your own number of days.
 
 Start each command below at the top of the repository. You need Rust and
 `protoc`.
@@ -53,9 +77,11 @@ change `applicationId` in `apps/android/app/build.gradle.kts` to your own. In
 own key.
 
 Alerts for new messages come through Google. They need your own Firebase
-project and its four settings: `-Ptacenta.fcmProject=`, `-Ptacenta.fcmAppId=`,
-`-Ptacenta.fcmApiKey=` and `-Ptacenta.fcmSender=`. Without them the app works,
-with no alerts.
+project, with an Android app in it named like your `applicationId`. Give the
+build its `google-services.json` with `-Ptacenta.googleServices=/path/to/it`,
+or the four settings from it: `-Ptacenta.fcmProject=`, `-Ptacenta.fcmAppId=`,
+`-Ptacenta.fcmApiKey=` and `-Ptacenta.fcmSender=`, which win over the file.
+Without them the app works, with no alerts.
 
 The tests need no phone:
 
@@ -113,9 +139,9 @@ apps/ios/test.sh
 ## For the stores
 
 `apps/store-build.sh` builds either app the way the App Store and Google Play
-take it, with no API key in it. It uploads nothing. Run it with no arguments
-to see how. An iPhone store build leaves the Xcode project without a key: run
-`xcodegen` again before you press Run. Before you give the app to others, change the app's name and id as
+take it, with the API key in `TACENTA_API_KEY`, if you set one. It uploads
+nothing. Run it with no arguments to see how. An iPhone store build leaves its
+key and server in the Xcode project: run `xcodegen` again before you press Run. Before you give the app to others, change the app's name and id as
 above (the iPhone app's name is `INFOPLIST_KEY_CFBundleDisplayName` in
 `ios/project.yml`), and put your own icon in
 `ios/TacentaChat/Assets.xcassets/AppIcon.appiconset/icon.png` and

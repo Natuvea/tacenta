@@ -3,6 +3,8 @@
 //! messages have been delivered.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tacenta_client::{Config, DefaultClient, Engine as Client};
 use tacenta_server::{Config as ServerConfig, Server};
@@ -34,6 +36,22 @@ async fn start_server() -> (std::net::SocketAddr, std::net::SocketAddr) {
     (directory, relay)
 }
 
+/// A way to `relay`, and how many connections it has carried.
+async fn counted(relay: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut far = tokio::net::TcpStream::connect(relay).await.unwrap();
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut near, &mut far).await });
+        }
+    });
+    (at, taken)
+}
+
 async fn connect(
     directory: std::net::SocketAddr,
     relay: std::net::SocketAddr,
@@ -52,7 +70,8 @@ async fn connect(
 #[tokio::test]
 async fn a_client_rekeys_and_keeps_talking() {
     let (directory, relay) = start_server().await;
-    let mut alice = connect(directory, relay, "+alice").await;
+    let (way, taken) = counted(relay).await;
+    let mut alice = connect(directory, way, "+alice").await;
     let mut bob = connect(directory, relay, "+bob").await;
     let alice_addr = alice.address().clone();
     let bob_addr = bob.address().clone();
@@ -69,8 +88,11 @@ async fn a_client_rekeys_and_keeps_talking() {
     assert_eq!(inbox[0].from, alice_addr);
     assert_eq!(inbox[0].plaintext, b"new key, same me");
 
-    // Bob replies to Alice's address; Alice — on her rotated identity, over
-    // the relay connection that survived the rotation — receives it.
+    // The server ended the connection made under the old key, and Alice's
+    // client connected again under the new one.
+    assert_eq!(taken.load(Ordering::SeqCst), 2);
+
+    // Bob replies to Alice's address, and Alice receives it.
     bob.send(&alice_addr, b"got it").await.unwrap();
     let back = alice.receive().await.unwrap();
     assert_eq!(back.len(), 1);

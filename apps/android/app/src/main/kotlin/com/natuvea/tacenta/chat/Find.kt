@@ -54,22 +54,39 @@ fun daysAgo(at: Long, now: Long, zone: ZoneId): Long {
 }
 
 /** Where in [text] the words are, to show them in colour. */
-fun matches(text: String, query: String): List<IntRange> {
+fun matches(text: String, query: String): List<IntRange> = found(text, query).toList()
+
+/** One at a time: a search through very long texts wants only the first in each. */
+private fun found(text: String, query: String) = sequence {
     val wanted = plainText(query.trim())
-    if (wanted.isEmpty()) return emptyList()
-    // Each letter made plain by itself, with where it was in the text.
+    if (wanted.isEmpty()) return@sequence
+    // Each letter made plain by itself, with where it was in the text. That
+    // is slow, so each is done once: a text has the same few again and again.
     val plain = StringBuilder()
     val from = mutableListOf<Int>()
-    text.forEachIndexed { i, c -> plainText(c.toString()).forEach { plain.append(it); from.add(i) } }
-    return generateSequence(plain.indexOf(wanted)) { plain.indexOf(wanted, it + wanted.length) }
-        .takeWhile { it >= 0 }.map { from[it]..from[it + wanted.length - 1] }.toList()
+    val known = mutableMapOf<Char, String>()
+    var next = 0
+    text.forEachIndexed { i, c ->
+        known.getOrPut(c) { plainText(c.toString()) }.forEach {
+            plain.append(it)
+            from.add(i)
+            val at = plain.length - wanted.length
+            if (at >= next && plain.endsWith(wanted)) {
+                yield(from[at]..i)
+                next = plain.length
+            }
+        }
+    }
 }
 
-/** The part of [text] to show in one line of the results, with the words found in view. */
+/**
+ * The part of [text] to show in one line of the results, with the words found
+ * in view: no more than the line can hold, however long the text is.
+ */
 fun around(text: String, query: String): String {
     val line = text.replace('\n', ' ')
-    val at = matches(line, query).firstOrNull()?.first ?: 0
-    if (at <= 24) return line
+    val at = found(line, query).firstOrNull()?.first ?: 0
+    if (at <= 24) return line.take(200)
     val start = at - 12
-    return "…" + line.substring(if (line[start].isLowSurrogate()) start + 1 else start)
+    return "…" + line.substring(if (line[start].isLowSurrogate()) start + 1 else start).take(200)
 }

@@ -12,6 +12,20 @@ enum Sending: String, Codable {
     case unknown
 }
 
+/// The beginning of a text too long to draw whole in a chat, or nil for any
+/// other: at most 2,000 characters and 40 lines. Counted in the parts a
+/// character can be made of, since one can have thousands.
+func beginning(of text: String) -> String? {
+    var left = 2_000, lines = 40
+    let parts = text.unicodeScalars
+    guard let cut = parts.indices.first(where: { at in
+        left -= 1
+        if CharacterSet.newlines.contains(parts[at]) { lines -= 1 }
+        return left < 0 || lines == 0
+    }) else { return nil }
+    return String(parts[..<cut]) + "…"
+}
+
 /// One line in a chat: a message, or a grey notice in the middle.
 struct ChatLine: Codable, Identifiable, Equatable {
     enum Kind: String, Codable { case mine, theirs, notice }
@@ -53,6 +67,11 @@ struct ChatLine: Codable, Identifiable, Equatable {
 
     /// Whether the person can choose to send it again.
     var canSendAgain: Bool { sending == .failed || sending == .unknown }
+}
+
+/// How many messages from the friend come after the first `seen` of `lines`.
+func newAfter(_ seen: Int, in lines: [ChatLine]) -> Int {
+    lines.dropFirst(seen).filter { $0.kind == .theirs }.count
 }
 
 extension ChatLine {

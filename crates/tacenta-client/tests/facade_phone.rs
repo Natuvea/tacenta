@@ -1223,9 +1223,9 @@ async fn the_chat_example_ends_on_a_silent_network() {
         let sign_in = |keep| -> Pending<'_, Client> {
             Box::pin(async move {
                 let client = tenant.sign_in_without_phone("alice", PW, keep).await?;
-                relay.network.send_replace(Network::Silent);
+                relay.turn(Network::Silent).await;
                 if directory_too {
-                    directory.network.send_replace(Network::Silent);
+                    directory.turn(Network::Silent).await;
                 }
                 Ok(client)
             })
@@ -2139,9 +2139,9 @@ async fn a_move_cut_as_it_was_published_goes_on_when_the_network_is_back() {
         approving.confirm(&numbers, &*key(1)).await.unwrap(),
         LinkOutcome::Linked
     );
-    directory.network.send_replace(Network::Refuses);
+    directory.turn(Network::Refuses).await;
     assert_eq!(finish_fails(&moving).await, ErrorKind::Network);
-    relay.network.send_replace(Network::Refuses);
+    relay.turn(Network::Refuses).await;
     assert_eq!(finish_fails(&moving).await, ErrorKind::Network);
     directory.network.send_replace(Network::Up);
     relay.network.send_replace(Network::Up);
@@ -2221,7 +2221,7 @@ async fn a_move_that_was_left_publishes_nothing_later() {
         approving.confirm(&numbers, &*key(1)).await.unwrap(),
         LinkOutcome::Linked
     );
-    directory.network.send_replace(Network::Silent);
+    directory.turn(Network::Silent).await;
     let hangs = tokio::spawn({
         let moving = moving.clone();
         async move {
@@ -3379,7 +3379,7 @@ async fn an_old_phone_that_cannot_ask_why_it_is_refused_says_so() {
         .recover_on_this_phone("alice", &typed, None, key(9))
         .await
         .unwrap();
-    directory.network.send_replace(Network::Refuses);
+    directory.turn(Network::Refuses).await;
     let refused = old.set_push(Some(apple_token())).await.unwrap_err();
     assert_eq!(refused.kind(), ErrorKind::Network, "{refused}");
     let refused = old.send("bob", "still there?").await.unwrap_err();
@@ -3821,6 +3821,9 @@ enum Network {
     Silent,
     /// Carries what is sent on those there are, and loses every answer.
     Unanswered,
+    /// Carries new ones. Those there are go silent, as when a phone changes
+    /// networks: nothing moves on them, or only the answers are lost.
+    Left { unanswered: bool },
 }
 
 /// Carries connections to `to` while the network is up.
@@ -3829,6 +3832,8 @@ struct Wire {
     network: tokio::sync::watch::Sender<Network>,
     /// How many connections it has carried.
     taken: tokio::sync::watch::Sender<usize>,
+    /// How many it carries now, both ways.
+    carried: tokio::sync::watch::Sender<usize>,
 }
 
 impl Wire {
@@ -3839,19 +3844,30 @@ impl Wire {
         let networks = network.clone();
         let taken = tokio::sync::watch::channel(0).0;
         let count = taken.clone();
+        let carried = tokio::sync::watch::channel(0).0;
+        let carrying = carried.clone();
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
                 let mut network = networks.subscribe();
-                let count = count.clone();
+                let (count, carrying) = (count.clone(), carrying.clone());
                 tokio::spawn(async move {
-                    if *network.borrow_and_update() == Network::Up {
+                    let now = *network.borrow_and_update();
+                    if matches!(now, Network::Up | Network::Left { .. }) {
                         let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
                         count.send_modify(|n| *n += 1);
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
-                            _ = network.changed() => {}
+                        carrying.send_modify(|n| *n += 1);
+                        let changed = tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut near, &mut far) => false,
+                            _ = network.changed() => true,
+                        };
+                        carrying.send_modify(|n| *n -= 1);
+                        if !changed {
+                            return;
                         }
-                        if *network.borrow_and_update() == Network::Unanswered {
+                        if matches!(
+                            *network.borrow_and_update(),
+                            Network::Unanswered | Network::Left { unanswered: true }
+                        ) {
                             let (mut near, _) = near.split();
                             let (mut answers, mut far) = far.split();
                             let mut lost = tokio::io::sink();
@@ -3863,13 +3879,32 @@ impl Wire {
                             return;
                         }
                     }
-                    if *network.borrow_and_update() == Network::Silent {
+                    if matches!(
+                        *network.borrow_and_update(),
+                        Network::Silent | Network::Left { .. }
+                    ) {
                         let _ = network.changed().await;
                     }
                 });
             }
         });
-        Wire { at, network, taken }
+        Wire {
+            at,
+            network,
+            taken,
+            carried,
+        }
+    }
+
+    /// The network becomes one that carries nothing new, and every connection
+    /// there is has noticed: told only, a busy machine still lets an answer by.
+    async fn turn(&self, to: Network) {
+        self.network.send_replace(to);
+        let mut carried = self.carried.subscribe();
+        tokio::time::timeout(Duration::from_secs(30), carried.wait_for(|n| *n == 0))
+            .await
+            .expect("a connection did not notice")
+            .unwrap();
     }
 
     /// Ends every connection at once, as a phone finds them after it slept.
@@ -4152,7 +4187,7 @@ async fn a_send_after_a_pause_does_not_wait_for_a_dead_network() {
     tokio::time::timeout(Duration::from_secs(1), alice.pause())
         .await
         .expect("nothing was under way");
-    directory.network.send_replace(Network::Silent);
+    directory.turn(Network::Silent).await;
     let sending = alice.send(&bob.address().user, "one");
     let failed = tokio::time::timeout(Duration::from_secs(8), sending)
         .await
@@ -4165,6 +4200,89 @@ async fn a_send_after_a_pause_does_not_wait_for_a_dead_network() {
     alice.resume().await;
     alice.send(&bob.address().user, "two").await.unwrap();
     assert_eq!(next_text(&bob).await, "two");
+}
+
+/// A message goes out as the phone changes networks: it is lost on its way,
+/// or it arrives and only the answer is lost. The client finds out by itself
+/// and connects again. The message arrives, once, and what the app asked
+/// meanwhile is done then.
+#[tokio::test]
+async fn a_send_into_silence_arrives_once_and_holds_up_nothing() {
+    let (api_key, endpoints, _, _) = server_with_push().await;
+    let relay = Wire::to(endpoints.relay).await;
+    let on = |e| Tenant::from_handle(TenantHandle::from_endpoints(&api_key, e, None));
+    let tenant = on(endpoints.clone());
+    let wired = on(Endpoints {
+        relay: relay.at,
+        ..endpoints
+    });
+    let alice = phone(&wired, "alice", 1, None).await;
+    let bob = phone(&tenant, "bob", 2, None).await;
+    check_both(&alice, &bob).await;
+    let mut bob_gets = hear(&bob);
+    alice.send("bob", "hello").await.unwrap();
+    assert_eq!(next_heard(&mut bob_gets).await, "hello");
+
+    for unanswered in [false, true] {
+        relay.network.send_replace(Network::Left { unanswered });
+        let (sender, asker) = (alice.clone(), alice.clone());
+        let sending = tokio::spawn(async move { sender.send("bob", "lost").await });
+        if unanswered {
+            assert_eq!(next_heard(&mut bob_gets).await, "lost");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asking = tokio::spawn(async move {
+            asker.contacts().list().await.unwrap();
+            asker.send("bob", "next").await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!sending.is_finished() && !asking.is_finished());
+
+        // Nineteen seconds later. The rest is real time.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::time::resume();
+        let both = async { (sending.await.unwrap(), asking.await.unwrap()) };
+        let (sent, next) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("held up by a dead connection");
+        sent.unwrap();
+        next.unwrap();
+        if !unanswered {
+            assert_eq!(next_heard(&mut bob_gets).await, "lost");
+        }
+        assert_eq!(next_heard(&mut bob_gets).await, "next");
+    }
+
+    // Alice reads the receipts, and nothing is left to send again.
+    let _reading = keep_reading(&alice);
+    let received = async {
+        while alice.engine().lock().await.unconfirmed_sends() > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), received)
+        .await
+        .expect("every message is confirmed");
+    assert!(bob_gets.try_recv().is_err(), "shown twice");
+}
+
+/// The network is silent and stays so, for every connection: a send ends all
+/// the same, kept, after one wait for the answer and the tries to connect.
+#[tokio::test]
+async fn a_send_on_a_dead_network_ends() {
+    let (tenant, relay, directory, _) = tenant_on_wires().await;
+    let alice = phone(&tenant, "alice", 1, None).await;
+    let bob = phone(&tenant, "bob", 2, None).await;
+    check_both(&alice, &bob).await;
+    alice.send("bob", "hello").await.unwrap();
+    relay.turn(Network::Silent).await;
+    directory.turn(Network::Silent).await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    alice.send("bob", "kept").await.unwrap();
+    let took = start.elapsed().as_secs();
+    assert!((20 + 5 * 10..=93).contains(&took), "{took} seconds");
 }
 
 /// The texts `client` gets, taken by a loop as an app's.
@@ -4233,7 +4351,7 @@ async fn a_first_message_cut_by_a_pause_reaches_both_devices() {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     // The relay does not answer, so the pause ends the send part way.
-    relay.network.send_replace(Network::Silent);
+    relay.turn(Network::Silent).await;
     let (sender, to) = (bob.clone(), alice.address().user.clone());
     let sending = tokio::spawn(async move { sender.send(&to, "first").await });
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4299,6 +4417,55 @@ async fn a_send_after_too_many_lookups_leaves_no_device_out() {
         let _reading = keep_reading(&bob);
         let more = tokio::time::timeout(Duration::from_secs(4), phone_gets.recv()).await;
         assert!(more.is_err(), "{more:?}");
+    }
+}
+
+/// The connection dies and nothing says so, while the app only waits: what
+/// a friend sends then still comes in, with nothing done on this phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_only_waits_notices_a_silent_connection() {
+    let (tenant, relay, _, _) = tenant_on_wires().await;
+    let alice = phone(&tenant, "alice", 1, None).await;
+    let bob = phone(&tenant, "bob", 2, None).await;
+    check_both(&alice, &bob).await;
+    let mut alice_gets = hear(&alice);
+    bob.send(&alice.address().user, "before").await.unwrap();
+    assert_eq!(next_heard(&mut alice_gets).await, "before");
+    let _bob_reads = keep_reading(&bob);
+    // Nothing is on its way any more: no receipt, no answer.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    relay
+        .network
+        .send_replace(Network::Left { unanswered: true });
+    bob.send(&alice.address().user, "after").await.unwrap();
+    let after = tokio::time::timeout(Duration::from_secs(75), alice_gets.recv()).await;
+    assert_eq!(after.expect("it noticed").unwrap(), "after");
+}
+
+/// What was sent while paused goes before a message sent on return. A friend
+/// who gets the newer one first may lose the older ones: a session keeps the
+/// keys of a few steps back only.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_sent_while_paused_goes_before_what_is_sent_on_return() {
+    let (tenant, relay, directory, _) = tenant_on_wires().await;
+    let alice = phone(&tenant, "alice", 1, None).await;
+    let bob = phone(&tenant, "bob", 2, None).await;
+    check_both(&alice, &bob).await;
+    alice.send(&bob.address().user, "hello").await.unwrap();
+    assert_eq!(next_text(&bob).await, "hello");
+    let mut alice_gets = hear(&alice);
+    bob.pause().await;
+    relay.cut();
+    directory.cut();
+    let texts = ["one", "two", "three", "four", "five"];
+    for text in texts {
+        bob.send(&alice.address().user, text).await.unwrap();
+    }
+    bob.resume().await;
+    // Nothing reads at Bob's, so no poll has sent the others before this.
+    bob.send(&alice.address().user, "back").await.unwrap();
+    for text in texts.into_iter().chain(["back"]) {
+        assert_eq!(next_heard(&mut alice_gets).await, text);
     }
 }
 
@@ -4379,7 +4546,7 @@ async fn a_code_whose_first_scan_was_cut_goes_on_when_scanned_again() {
         // The first poll ends, and the loop waits.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let link = new_computer(&tenant).await;
-        relay.network.send_replace(lost);
+        relay.turn(lost).await;
         let (scanning, code) = (alice.clone(), link.code());
         let scan = tokio::spawn(async move { scanning.devices().add(&code).await.map(|_| ()) });
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4431,8 +4598,8 @@ async fn tries_to_connect_do_not_hold_up_the_app() {
     let mut messages = alice.messages();
     let waiting = tokio::spawn(async move { messages.next().await });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    relay.network.send_replace(Network::Refuses);
-    directory.network.send_replace(Network::Refuses);
+    relay.turn(Network::Refuses).await;
+    directory.turn(Network::Refuses).await;
     for _ in 0..30 {
         let list = alice.contacts();
         tokio::time::timeout(Duration::from_millis(500), list.list())
@@ -4461,11 +4628,46 @@ async fn a_push_token_given_after_a_pause_connects() {
     alice.pause().await;
     alice.resume().await;
     alice.set_push(Some(apple_token())).await.unwrap();
-    relay.network.send_replace(Network::Refuses);
-    directory.network.send_replace(Network::Refuses);
+    relay.turn(Network::Refuses).await;
+    directory.turn(Network::Refuses).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let refused = alice.set_push(Some(apple_token())).await.unwrap_err();
     assert_eq!(refused.kind(), tacenta_client::ErrorKind::Network);
+}
+
+/// The app turned alerts off and the answer was lost: connecting again does
+/// not turn them on.
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_turned_off_as_the_connection_dropped_stay_off() {
+    let (api_key, endpoints, push, _) = server_with_push().await;
+    let relay = Wire::to(endpoints.relay).await;
+    let endpoints = Endpoints {
+        relay: relay.at,
+        ..endpoints
+    };
+    let tenant = Tenant::from_handle(TenantHandle::from_endpoints(&api_key, endpoints, None));
+    let alice = phone(&tenant, "alice", 1, None).await;
+    alice.set_push(Some(apple_token())).await.unwrap();
+    assert!(push.holds(alice.address()));
+    relay.turn(Network::Unanswered).await;
+    let refused = {
+        let off = alice.set_push(None);
+        let drop_it = async {
+            for _ in 0..100 {
+                if !push.holds(alice.address()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(!push.holds(alice.address()), "the server took it");
+            relay.turn(Network::Refuses).await;
+        };
+        tokio::join!(off, drop_it).0.unwrap_err()
+    };
+    assert_eq!(refused.kind(), ErrorKind::Network, "{refused}");
+    relay.network.send_replace(Network::Up);
+    alice.engine().lock().await.reconnect().await.unwrap();
+    assert!(!push.holds(alice.address()), "on again by itself");
 }
 
 /// The app went to the background as "moved" was on its way to it: asked
@@ -5068,4 +5270,109 @@ async fn a_state_one_ahead_of_its_store_is_still_the_account() {
         .unwrap();
     assert_eq!(alice.contacts().list().await.unwrap().len(), 1);
     assert!(store.0.load(Ordering::SeqCst) >= raised, "raised again");
+}
+
+/// Two messages come together, and the sender is let go between them: the
+/// second, read already, is not handed to the app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_already_read_is_not_handed_over_after_a_block() {
+    for remove in [false, true] {
+        let tenant = tenant().await;
+        let alice = phone(&tenant, "alice", 1, None).await;
+        let bob = phone(&tenant, "bob", 2, None).await;
+        let carol = phone(&tenant, "carol", 3, None).await;
+        check_both(&alice, &bob).await;
+        check_both(&alice, &carol).await;
+        for text in ["one", "two"] {
+            bob.send(&alice.address().user, text).await.unwrap();
+        }
+        assert_eq!(next_text(&alice).await, "one");
+        match remove {
+            true => alice.contacts().remove("bob").await.unwrap(),
+            false => alice.contacts().block("bob").await.unwrap(),
+        }
+        carol.send(&alice.address().user, "three").await.unwrap();
+        assert_eq!(next_text(&alice).await, "three");
+    }
+}
+
+/// A removal that could not be saved holds, and asked for again it is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_that_did_not_save_can_be_asked_for_again() {
+    let tenant = tenant().await;
+    let (dir, store) = (Dir::new(), MemoryStore::new());
+    let sink = Arc::new(Faltering {
+        file: FileStateSink::new(dir.path().join("state")),
+        allow: AtomicU64::new(1_000),
+    });
+    let kept = KeepState {
+        sink: sink.clone(),
+        store: store.clone(),
+    };
+    let alice = phone(&tenant, "alice", 1, Some(kept)).await;
+    let bob = phone(&tenant, "bob", 2, None).await;
+    check_both(&alice, &bob).await;
+    sink.allow.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        let failed = alice.contacts().remove("bob").await.unwrap_err();
+        assert_eq!(failed.kind(), ErrorKind::State, "{failed}");
+        assert!(alice.contacts().list().await.unwrap().is_empty());
+    }
+    sink.allow.store(1_000, Ordering::SeqCst);
+    alice.contacts().remove("bob").await.unwrap();
+    alice.shutdown().await;
+    let kept = keep(&dir, &store).unwrap();
+    let alice = tenant.sign_in("alice", kept).await.unwrap();
+    assert!(alice.contacts().list().await.unwrap().is_empty());
+}
+
+/// Copies of what the computer wrote, read together: those to a person
+/// deleted meanwhile are not handed over, those to one blocked are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_already_read_is_not_handed_over_after_a_removal() {
+    for remove in [false, true] {
+        let tenant = tenant().await;
+        let alice = phone(&tenant, "alice", 1, None).await;
+        let bob = phone(&tenant, "bob", 2, None).await;
+        check_both(&alice, &bob).await;
+        let reading = keep_reading(&alice);
+        let (computer, _link) = computer_of(&tenant, &alice, "alice", 1).await;
+        learned_friends(&computer).await;
+        reading.abort();
+        let _ = reading.await;
+        // Its copies go while it reads.
+        let reading = keep_reading(&computer);
+        for text in ["one", "two", "three"] {
+            computer.send("bob", text).await.unwrap();
+        }
+        // All three wait at the server, so the phone reads them together.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut messages = alice.messages();
+        let mut sent = async |wait| {
+            loop {
+                let next = tokio::time::timeout(Duration::from_secs(wait), messages.next());
+                match next.await {
+                    Err(_) => return None,
+                    Ok(item) => match item.unwrap().unwrap() {
+                        Incoming::Sent {
+                            content: Content::Text(t),
+                            ..
+                        } => return Some(t),
+                        Incoming::Delivered { .. } => {}
+                        other => panic!("unexpected {other:?}"),
+                    },
+                }
+            }
+        };
+        assert_eq!(sent(20).await.as_deref(), Some("one"));
+        if remove {
+            alice.contacts().remove("bob").await.unwrap();
+            assert_eq!(sent(1).await, None);
+        } else {
+            alice.contacts().block("bob").await.unwrap();
+            assert_eq!(sent(20).await.as_deref(), Some("two"));
+            assert_eq!(sent(20).await.as_deref(), Some("three"));
+        }
+        reading.abort();
+    }
 }

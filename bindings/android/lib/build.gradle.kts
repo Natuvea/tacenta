@@ -9,7 +9,7 @@ plugins {
 // The release this .aar belongs to; tooling/check-versions.sh keeps it in
 // step with the workspace and the tag.
 group = "com.tacenta"
-version = "2.0.1"
+version = "2.1.0"
 
 android {
     namespace = "com.tacenta.sdk"

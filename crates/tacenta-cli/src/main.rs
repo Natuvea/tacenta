@@ -475,5 +475,13 @@ fn init_cmd(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 
 // --- helpers -----------------------------------------------------------------
 fn friendly(e: tacenta_client::Error) -> String {
-    format!("{e}")
+    match e.kind() {
+        // The server's word alone clears nothing here: the person does.
+        tacenta_client::ErrorKind::AccountDeleted => {
+            "your account was deleted, and nobody can use its name again. To clear \
+             what this terminal kept of it, run this again with --fresh"
+                .to_owned()
+        }
+        _ => format!("{e}"),
+    }
 }

@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+pub mod deletion;
 mod journal;
 pub mod link;
 pub mod lists;
@@ -170,14 +171,14 @@ impl Authenticator for IdentityAuth {
     fn verify(&self, device: &DeviceAddr, challenge: &[u8], signature: &[u8]) -> bool {
         // Copy the identity bytes out under the lock, then verify without
         // holding it.
-        let identity = {
-            let dir = self.directory.lock().expect("directory mutex poisoned");
-            match dir.identity(device) {
-                Some(bytes) => bytes.to_vec(),
-                None => return false,
-            }
-        };
-        verify_challenge(&identity, challenge, signature)
+        self.bound_identity(device)
+            .is_some_and(|identity| verify_challenge(&identity, challenge, signature))
+    }
+
+    /// One lookup and a copy of 32 bytes, for each request a device makes.
+    fn bound_identity(&self, device: &DeviceAddr) -> Option<Vec<u8>> {
+        let dir = self.directory.lock().expect("directory mutex poisoned");
+        dir.identity(device).map(<[u8]>::to_vec)
     }
 
     /// A deployment with a directory knows exactly who exists, so it overrides
@@ -294,6 +295,11 @@ pub struct AccountProvisioner {
     directory: Arc<Mutex<Directory>>,
     journal: Option<Arc<FileJournal>>,
     windows: Arc<link::LinkWindows>,
+    /// Answers what a phone asks about its whole account (decision 0177).
+    /// Without it, each such request is refused.
+    deletions: Option<Arc<deletion::Deletions>>,
+    /// Told of an account that moved to a new phone.
+    signs: Arc<deletion::Signs>,
 }
 
 impl AccountProvisioner {
@@ -306,6 +312,8 @@ impl AccountProvisioner {
             directory,
             journal: None,
             windows: Arc::default(),
+            deletions: None,
+            signs: Arc::default(),
         }
     }
 
@@ -324,6 +332,12 @@ impl Provisioner for AccountProvisioner {
     async fn provision(&self, request: &ProvisionRequest, challenge: &[u8]) -> ProvisionOutcome {
         if let Some(p) = &request.set_password {
             return self.set_password(request, p, challenge).await;
+        }
+        if let Some(account) = &request.account {
+            return match &self.deletions {
+                Some(deletions) => deletions.answer(request, account, challenge).await,
+                None => ProvisionOutcome::BadSession,
+            };
         }
         // A new phone with no password (increment 12): the recovery key in
         // the user's stored list is the authority, and the handle is the
@@ -378,7 +392,11 @@ impl Provisioner for AccountProvisioner {
                 Err(outcome) => return outcome,
             }
         };
-        self.bind(&handle, request, challenge).await
+        let outcome = self.bind(&handle, request, challenge).await;
+        if request.by_recovery.is_some() && matches!(outcome, ProvisionOutcome::Assigned { .. }) {
+            self.signs.phone_changed(&handle);
+        }
+        outcome
     }
 }
 
@@ -742,6 +760,29 @@ async fn connect_accounts(_url: &str) -> std::io::Result<Arc<AccountStore>> {
     ))
 }
 
+/// The account store, and the file it is kept in when it is in memory. A
+/// durable store (PostgreSQL) keeps itself, and there is no file.
+struct SavedAccounts {
+    store: Arc<AccountStore>,
+    file: Option<PathBuf>,
+    /// Held from the snapshot to the end of its write, so that an older one
+    /// never replaces a newer one: a deletion saves too, before its answer.
+    saving: Mutex<()>,
+}
+
+impl SavedAccounts {
+    fn save(&self) -> std::io::Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let _saving = self.saving.lock().expect("accounts file mutex poisoned");
+        match self.store.snapshot() {
+            Some(bytes) => write_atomically(file, &bytes),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Both listeners bound over a shared directory, ready to serve. Split from
 /// [`Server::serve`] so the actual listening addresses are readable (e.g.
 /// after binding port 0) before serving.
@@ -752,7 +793,10 @@ pub struct Server {
     windows: Arc<link::LinkWindows>,
     /// Phones' push tokens and the push services (increment 16).
     push: Arc<push::PushWaker>,
-    accounts: Arc<AccountStore>,
+    accounts: Arc<SavedAccounts>,
+    /// Deleting accounts, and the requests that wait (decision 0177).
+    deletions: Arc<deletion::Deletions>,
+    signs: Arc<deletion::Signs>,
     dir_listener: TcpListener,
     relay_listener: TcpListener,
     accounts_listener: TcpListener,
@@ -910,7 +954,11 @@ impl Server {
                 Err(e) => return Err(e),
             }
         }
-        relay.set_waker(push.clone());
+        let signs = Arc::new(deletion::Signs::default());
+        relay.set_waker(Arc::new(deletion::Connections {
+            push: push.clone(),
+            signs: signs.clone(),
+        }));
         // Accounts snapshot alongside the directory and relay (decision record
         // 0022): loaded on bind, saved on shutdown and on the periodic tick, so
         // tenants, users, API keys, and sessions survive a restart. The durable
@@ -931,6 +979,23 @@ impl Server {
         if let Some(cap) = config.user_signups_per_tenant_hour {
             accounts.set_user_signups_per_hour(cap);
         }
+        let accounts = Arc::new(SavedAccounts {
+            store: accounts,
+            file: config.data_dir.as_ref().map(|d| d.join(ACCOUNTS_SNAPSHOT)),
+            saving: Mutex::default(),
+        });
+        let deletions = Arc::new(deletion::Deletions::new(
+            accounts.clone(),
+            directory.clone(),
+            relay.clone(),
+            push.clone(),
+            windows.clone(),
+            signs.clone(),
+        ));
+        // The snapshots and the journal can bring back what belonged to a
+        // deleted account. Removed before anything listens; if it cannot be,
+        // the server does not start.
+        deletions.clean_up().await.map_err(std::io::Error::other)?;
         let dir_listener = TcpListener::bind((config.bind, config.directory_port)).await?;
         let relay_listener = TcpListener::bind((config.bind, config.relay_port)).await?;
         let accounts_listener = TcpListener::bind((config.bind, config.accounts_port)).await?;
@@ -942,6 +1007,8 @@ impl Server {
             windows,
             push,
             accounts,
+            deletions,
+            signs,
             dir_listener,
             relay_listener,
             accounts_listener,
@@ -978,6 +1045,19 @@ impl Server {
     /// token is refused and nothing is woken.
     pub fn push(&self) -> &Arc<push::PushWaker> {
         &self.push
+    }
+
+    /// Deleting accounts: let it here ([`deletion::Deletions::allow`]) before
+    /// serving. Off by default, and then no account is deleted.
+    pub fn deletions(&self) -> &Arc<deletion::Deletions> {
+        &self.deletions
+    }
+
+    /// The account store, to make in tests what another process or an
+    /// earlier one would have. Not an API.
+    #[doc(hidden)]
+    pub fn accounts_for_test(&self) -> Arc<AccountStore> {
+        self.accounts.store.clone()
     }
 
     /// Change the directory directly and wait until the changes are durable,
@@ -1048,6 +1128,12 @@ impl Server {
         if self.close_tenant_lookup {
             dir_hub.close_anonymous_tenant_lookup();
         }
+        let signs = self.signs.clone();
+        dir_hub.on_list_replaced(move |handle, old, new| {
+            if !lists::same_phone(old, new) {
+                signs.phone_changed(handle);
+            }
+        });
 
         // The framed protocol is identical over TCP and TLS; only the accept
         // wrapper differs. Box the two so the branch does not leak into the
@@ -1080,7 +1166,7 @@ impl Server {
         // phone (increment 15).
         let lists = self.directory.clone();
         let accounts_hub = account_server_with_lists(
-            self.accounts.clone(),
+            self.accounts.store.clone(),
             Arc::new(move |handle: &str| {
                 lists
                     .lock()
@@ -1107,7 +1193,9 @@ impl Server {
         };
         let provisioner = Arc::new(AccountProvisioner {
             journal: self.journal.clone(),
-            ..AccountProvisioner::new(self.accounts.clone(), self.directory.clone())
+            deletions: Some(self.deletions.clone()),
+            signs: self.signs.clone(),
+            ..AccountProvisioner::new(self.accounts.store.clone(), self.directory.clone())
                 .with_windows(self.windows.clone())
         });
         let mut provisioning_service: ServiceFuture = match self.tls.clone() {
@@ -1123,6 +1211,10 @@ impl Server {
                 limits,
             )),
         };
+        // Ends with this function, however that ends.
+        let mut background = tokio::task::JoinSet::new();
+        background.spawn(self.deletions.clone().run());
+
         tokio::pin!(shutdown);
         let sig = shutdown_signal();
         tokio::pin!(sig);
@@ -1164,7 +1256,7 @@ impl Server {
                             // sign-up times past the hour. Not fatal to
                             // serving, but logged: times kept past the hour
                             // break decision 0172.
-                            if let Err(e) = self.accounts.sweep_expired_sessions().await {
+                            if let Err(e) = self.accounts.store.sweep_expired_sessions().await {
                                 eprintln!("tacenta-server: the accounts sweep failed: {e}");
                             }
                             // A write error ends serving so the operator
@@ -1197,6 +1289,8 @@ impl Server {
                 _ = &mut journal_failed => stopped(),
             },
         };
+
+        background.shutdown().await;
 
         // Persist on the way out regardless of why we stopped; a snapshot of
         // consistent in-memory state is worth writing even after an accept
@@ -1255,7 +1349,7 @@ fn persist_state(
     journal: &Option<Arc<FileJournal>>,
     directory: &Arc<Mutex<Directory>>,
     relay: &Arc<RelayServer<IdentityAuth>>,
-    accounts: &Arc<AccountStore>,
+    accounts: &SavedAccounts,
     push: &push::PushWaker,
 ) -> std::io::Result<()> {
     let Some(dir) = data_dir else {
@@ -1277,10 +1371,7 @@ fn persist_state(
         for path in old {
             std::fs::remove_file(path)?;
         }
-        if let Some(accounts_bytes) = accounts.snapshot() {
-            write_atomically(&dir.join(ACCOUNTS_SNAPSHOT), &accounts_bytes)?;
-        }
-        return Ok(());
+        return accounts.save();
     }
     let directory_bytes = directory
         .lock()
@@ -1288,11 +1379,7 @@ fn persist_state(
         .snapshot();
     write_atomically(&dir.join(DIRECTORY_SNAPSHOT), &directory_bytes)?;
     write_atomically(&dir.join(RELAY_SNAPSHOT), &relay.snapshot())?;
-    // A durable backend (Postgres) persists itself and returns no snapshot.
-    if let Some(accounts_bytes) = accounts.snapshot() {
-        write_atomically(&dir.join(ACCOUNTS_SNAPSHOT), &accounts_bytes)?;
-    }
-    Ok(())
+    accounts.save()
 }
 
 /// Write the combined snapshot, and the two separate files an older server

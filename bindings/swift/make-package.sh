@@ -21,7 +21,8 @@ case "$address" in https://*) ;; *) echo "make-package: the address must start w
 dist=bindings/swift/dist
 zip=$dist/TacentaFFI.xcframework.zip
 [ -f "$zip" ] || { echo "make-package: run bindings/swift/build-xcframework.sh first" >&2; exit 1; }
-checksum=$(swift package compute-checksum "$zip")
+# In dist, since Swift 6.4 leaves a .build folder where it is asked.
+checksum=$(cd "$dist" && swift package compute-checksum "${zip##*/}")
 
 out=$dist/package
 rm -rf "$out"

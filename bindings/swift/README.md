@@ -77,12 +77,14 @@ showSent(sent)
 ```
 
 The calls are listed in `sdk/SURFACE.md`: on the tenant `signUp`,
-`resumeSignUp`, `signIn`, `signInComputer`, `moveToThisPhone` and
-`recoverOnThisPhone`; on the client `address()`, `send`, `messages()`,
+`resumeSignUp`, `signIn`, `signInComputer`, `moveToThisPhone`,
+`recoverOnThisPhone`, `appOpened` and `deletionNoticeShown`; on the client `address()`, `send`, `messages()`,
 `alerts`, `acknowledgeAlert`, `setPush`, `pause()`, `resume()` and
-`shutdown()`; under `client.contacts()` `check`, `checkByCall` and `list`;
+`shutdown()`; under `client.contacts()` `check`, `checkByCall`, `list`,
+`block`, `unblock` and `remove`;
 under `client.devices()` `profile`, `add`, `moveTo`, `keepSignedIn`, `remove`,
-`signOut`, `backUp`, `changePassword` and `newWords`. A Mac app signs in with
+`signOut`, `backUp`, `changePassword`, `newWords`, `deleteAccount`,
+`appOpened`, `deletionNoticeShown` and `deletionState`. A Mac app signs in with
 `signInComputer`, for the phone to add by scanning its code. The friends the
 phone checked arrive there while `messages()` is read, so start reading before
 you send: until then `send` is refused with `NotChecked`. Delivery, resends,
@@ -150,6 +152,58 @@ yet, sign in without a `KeepState`, and the Mac is added again at each run.
 throws `ClientError.DeviceLockChanged`: the kept state can't be opened again,
 so start with a new `dir`, `service` and state file, and the phone adds the Mac
 again.
+
+## Deleting an account
+
+On the phone, a person can delete their account for good, where the server
+lets them. Where it does not, `deleteAccount` throws `SignInRefused`, as for a
+wrong password. Ask them to confirm first. They prove it is them with a face or
+finger, or with their password or the 13 words if those changed:
+
+```swift
+do {
+    try await client.devices().deleteAccount(with: .accountKey(key: key))
+    // The SDK has wiped what it kept, and the client has stopped.
+    clearChats()
+} catch ClientError.DeviceLockChanged {
+    // Ask for .current(password:) or .words(words:) instead.
+    askForPasswordOrWords()
+} catch {
+    showError(error)
+}
+```
+
+After `Network`, `ServerFailure` or `State` the account may be deleted
+already. The next `signIn` settles it: it signs in, or it wipes what was kept
+and throws `AccountDeleted`. Keep a note in your app before you ask. If the
+note is there when the app starts, `keep.isWiped()` says whether to clear the
+chats.
+
+**`AccountDeleted` on a phone that did not ask, or on a Mac, is only the
+server's word**, and the SDK has changed nothing. Say that the account was
+deleted, and let the person clear it. Do not start the message loop again. A
+message to a friend who deleted their account is `NotFound`.
+
+A server may also let somebody who knows the password ask on a web page. The
+account is then deleted after 30 days, unless the person opens the app. So each
+time they open it (not when a push wakes it), call `appOpened` for every account
+the app keeps. For the account that is not open, `Tenant` has the same call:
+
+```swift
+if try await client.devices().appOpened() {
+    await showNotice("Someone who knows your password asked to delete this account. Opening the app stopped it.")
+    try await client.devices().deletionNoticeShown()
+}
+// The other account on this phone:
+let owed = try await otherTenant.appOpened(username: "alice", keep: otherKeep)
+```
+
+If `owed` is true, show the notice and call `deletionNoticeShown` on that
+`Tenant`.
+
+If a call fails, make it again, at the latest when the app is next opened. An
+app woken in the background asks `deletionState()`, which stops nothing. If it
+is `.waiting(due:)`, show an alert that asks the person to open the app.
 
 ## What a message carries
 
@@ -241,8 +295,9 @@ a client the app lets go of is shut down too.
 On a phone, call `pause()` when the app goes to the background (inside
 `beginBackgroundTask`, so it finishes; it takes about 5 seconds at most on a
 dead network, and give the task an expiration handler that ends it, or iOS may
-close the app) and `resume()` when it comes back or a push wakes it. Paused, the phone counts as gone, so the server wakes it by
-push; the loop waits quietly, a message for which `send` returned is kept until
+close the app) and `resume()` when it comes back or a push wakes it. Paused, the
+phone counts as gone, so a server that sends push wakes it (hosted Tacenta does
+not yet); the loop waits quietly, a message for which `send` returned is kept until
 `resume()`, and a step the person has not finished (a check, a backup, a link)
 goes on afterwards. The first message to a friend after the app starts, or
 to a device they just added, may need the server: that send may fail as
@@ -283,7 +338,7 @@ In Xcode, choose File, then Add Package Dependencies, and paste
 `https://github.com/Natuvea/tacenta-swift`. Or in a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Natuvea/tacenta-swift", from: "2.0.1")
+.package(url: "https://github.com/Natuvea/tacenta-swift", from: "2.1.0")
 ```
 
 It has iPhone, and Apple silicon Mac and simulator: no Intel. `make-package.sh`

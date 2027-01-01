@@ -9,8 +9,8 @@
 use std::sync::Mutex;
 
 use crate::{
-    Accounts, ApiKey, ApiKeyInfo, AuthError, PasswordChangeError, SessionToken, SignupError,
-    Tenant, TenantId, User,
+    Accounts, ApiKey, ApiKeyInfo, AuthError, DeletionRequested, DeletionState, PasswordChangeError,
+    PendingDeletion, SessionToken, SignupError, Tenant, TenantId, User,
 };
 
 /// What can go wrong at the store: a domain refusal (the same the in-memory
@@ -389,6 +389,288 @@ impl AccountStore {
                 .handle(tenant, username)),
             #[cfg(feature = "postgres")]
             AccountStore::Postgres(s) => s.handle(tenant, username).await.map_err(StoreError::from),
+        }
+    }
+
+    /// The tenant with this username, if any.
+    pub async fn tenant_by_username(
+        &self,
+        tenant_username: &str,
+    ) -> Result<Option<TenantId>, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .tenant_by_username(tenant_username)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .tenant_by_username(tenant_username)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Delete a user, their sessions and any web request, and retire the name
+    /// with the hashes of its devices' public keys, all or nothing (decision
+    /// 0177). Returns whether there was a user; if not, nothing is retired.
+    pub async fn delete_user(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+        device_key_hashes: &[[u8; 32]],
+    ) -> Result<bool, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m.lock().expect("accounts mutex poisoned").delete_user(
+                tenant,
+                username,
+                device_key_hashes,
+            )),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .delete_user(tenant, username, device_key_hashes)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// [`delete_user`](Self::delete_user), only if the user's web request is
+    /// due by `today` (days since the Unix epoch) and not stopped. Returns
+    /// whether it deleted.
+    pub async fn delete_user_if_due(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+        today: u64,
+        device_key_hashes: &[[u8; 32]],
+    ) -> Result<bool, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .delete_user_if_due(tenant, username, today, device_key_hashes)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .delete_user_if_due(tenant, username, today, device_key_hashes)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Every retired name, as its handle and the hashes of its devices'
+    /// public keys, by handle.
+    pub async fn retired(&self) -> Result<Vec<(String, Vec<[u8; 32]>)>, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m.lock().expect("accounts mutex poisoned").retired()),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s.retired().await.map_err(StoreError::from),
+        }
+    }
+
+    /// Whether `handle` is retired and a device with this key hash was one of
+    /// its devices.
+    pub async fn retired_device(
+        &self,
+        handle: &str,
+        device_key_hash: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .retired_device(handle, device_key_hash)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .retired_device(handle, device_key_hash)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Add the key hashes of devices found after the deletion to a name that
+    /// is already retired. Returns whether it was; if not, nothing changes.
+    pub async fn add_retired_devices(
+        &self,
+        handle: &str,
+        device_key_hashes: &[[u8; 32]],
+    ) -> Result<bool, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .add_retired_devices(handle, device_key_hashes)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .add_retired_devices(handle, device_key_hashes)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Remove every user, session and web request under a retired name:
+    /// restoring a backup brings them back. Returns how many users were
+    /// removed.
+    pub async fn purge_retired(&self) -> Result<usize, StoreError> {
+        match self {
+            AccountStore::Memory(m) => {
+                Ok(m.lock().expect("accounts mutex poisoned").purge_retired())
+            }
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .purge_retired()
+                .await
+                .map(|n| n as usize)
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Ask on the web page for an account to be deleted (decision 0177),
+    /// `today` in days since the Unix epoch. The password is checked under the
+    /// sign-in throttle. An unknown organisation, an unknown name and a wrong
+    /// password are all `Auth(InvalidCredentials)`, for the same work.
+    pub async fn request_deletion(
+        &self,
+        tenant_username: &str,
+        username: &str,
+        password: &str,
+        today: u64,
+    ) -> Result<DeletionRequested, StoreError> {
+        match self {
+            AccountStore::Memory(m) => m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .request_deletion_at(
+                    crate::current_unix(),
+                    tenant_username,
+                    username,
+                    password,
+                    today,
+                )
+                .map_err(StoreError::Auth),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .request_deletion(tenant_username, username, password, today)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// A person opened the account's app: stop a waiting web request, and
+    /// remember that this app says when it is opened. Returns whether there is
+    /// a stopped request whose notice the app has not shown yet.
+    pub async fn opened(&self, tenant: &TenantId, username: &str) -> Result<bool, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .opened(tenant, username)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s.opened(tenant, username).await.map_err(StoreError::from),
+        }
+    }
+
+    /// The app has shown the notice of a stopped request, so it goes. A
+    /// request that is waiting stays.
+    pub async fn notice_shown(&self, tenant: &TenantId, username: &str) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => {
+                m.lock()
+                    .expect("accounts mutex poisoned")
+                    .notice_shown(tenant, username);
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .notice_shown(tenant, username)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Where the account's web request stands. Asking changes nothing.
+    pub async fn deletion_state(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+    ) -> Result<DeletionState, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .deletion_state(tenant, username)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .deletion_state(tenant, username)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// The account's phone connected: stop a waiting web request, but only
+    /// while its app has never said that it was opened.
+    pub async fn phone_connected(
+        &self,
+        tenant: &TenantId,
+        username: &str,
+    ) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => {
+                m.lock()
+                    .expect("accounts mutex poisoned")
+                    .phone_connected(tenant, username);
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .phone_connected(tenant, username)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// The account moved to a new phone, whose app has yet to say that it was
+    /// opened.
+    pub async fn phone_changed(&self, tenant: &TenantId, username: &str) -> Result<(), StoreError> {
+        match self {
+            AccountStore::Memory(m) => {
+                m.lock()
+                    .expect("accounts mutex poisoned")
+                    .phone_changed(tenant, username);
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .phone_changed(tenant, username)
+                .await
+                .map_err(StoreError::from),
+        }
+    }
+
+    /// Every web request that is waiting and not stopped, due or not.
+    pub async fn pending_deletions(&self) -> Result<Vec<PendingDeletion>, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .pending_deletions()),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s.pending_deletions().await.map_err(StoreError::from),
+        }
+    }
+
+    /// Give every request that is not stopped a new full wait from `today`,
+    /// after a restore. Returns how many there were.
+    pub async fn postpone_all_deletions(&self, today: u64) -> Result<usize, StoreError> {
+        match self {
+            AccountStore::Memory(m) => Ok(m
+                .lock()
+                .expect("accounts mutex poisoned")
+                .postpone_all_deletions(today)),
+            #[cfg(feature = "postgres")]
+            AccountStore::Postgres(s) => s
+                .postpone_all_deletions(today)
+                .await
+                .map(|n| n as usize)
+                .map_err(StoreError::from),
         }
     }
 

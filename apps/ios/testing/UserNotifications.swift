@@ -34,6 +34,7 @@ public final class UNUserNotificationCenter: @unchecked Sendable {
     public func add(_ request: UNNotificationRequest) { shown.append(request.content.body) }
     public func requestAuthorization(options: UNAuthorizationOptions, completionHandler: (Bool, Error?) -> Void) {}
     public func getDeliveredNotifications(completionHandler: ([UNNotification]) -> Void) { completionHandler([]) }
-    public func removeDeliveredNotifications(withIdentifiers: [String]) {}
-    public func removeAllDeliveredNotifications() {}
+    public func removeDeliveredNotifications(withIdentifiers ids: [String]) { removed += ids }
+    public func removeAllDeliveredNotifications() { removedAll += 1 }
+    public private(set) var removed: [String] = [], removedAll = 0
 }

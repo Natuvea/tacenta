@@ -1,7 +1,8 @@
 import SwiftUI
 import Tacenta
 
-/// In a build with no API key, before anything else: the organisation's code.
+/// The organisation's code: from the first screen, for who has one, and before
+/// anything else in a build that carries no code.
 struct JoinView: View {
     @EnvironmentObject var model: AppModel
     @State private var pasted = ""
@@ -16,6 +17,10 @@ struct JoinView: View {
                 if !model.hasCode, let note = model.startNote { StartNote(text: note) }
                 Text("Join your organisation").font(.largeTitle.bold())
                 Text("Scan the code your organisation gave you.").foregroundStyle(.secondary)
+                if model.otherAccount != nil {
+                    Text("You get a new account there, with its own name, friends and chats. The one you have stays on this phone.")
+                        .foregroundStyle(.secondary)
+                }
                 Button("Scan code") { scanning = true }
                     .buttonStyle(.borderedProminent)
                     .disabled(busy)
@@ -28,12 +33,16 @@ struct JoinView: View {
                 Button(busy ? "Joining…" : "Join") { Task { await join(pasted) } }
                     .buttonStyle(.borderedProminent)
                     .disabled(busy || pasted.isEmpty)
+                if model.canLeaveOrganisation {
+                    Button("Go on without an organisation") { Task { await ask { try await model.leaveOrganisation() } } }
+                        .disabled(busy)
+                }
                 if model.hasCode {
                     Button("Back") { model.keepCode() }
                 }
+                BackToOther().disabled(busy)
                 if let problem { Text(problem).foregroundStyle(.red) }
-                Text("This is an early version. Outside experts have not checked it yet.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                EarlyVersion()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding()
@@ -56,16 +65,39 @@ struct JoinView: View {
             problem = notACode(text)
             return
         }
+        await ask { try await model.join(code) }
+    }
+
+    private func ask(_ work: () async throws -> Void) async {
+        guard !busy else { return }
         busy = true
         problem = nil
         defer { busy = false }
         do {
-            try await model.join(code)
+            try await work()
         } catch ClientError.UnknownTenant {
             problem = codeRefused
         } catch {
             problem = AppModel.say(error)
         }
+    }
+}
+
+/// While there is no account here: to the other one on this phone.
+struct BackToOther: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        if let other = model.otherAccount {
+            Button("Back to \(other)") { Task { await model.switchAccount() } }
+                .disabled(!model.canSwitch)
+        }
+    }
+}
+
+private struct EarlyVersion: View {
+    var body: some View {
+        Text("This is an early version. Outside experts have not checked it yet.")
+            .font(.footnote).foregroundStyle(.secondary)
     }
 }
 
@@ -105,9 +137,12 @@ struct StartView: View {
                     Text("Already use Tacenta?").foregroundStyle(.secondary)
                     NavigationLink("I have a new phone") { MoveHereView() }
                     NavigationLink("I lost my phone") { LostPhoneView() }
-                    if model.asksForCode {
-                        Button("Use another code") { model.useAnotherCode() }.disabled(!model.canChangeCode)
+                    if model.inOrganisation || model.otherAccount == nil {
+                        Button(model.inOrganisation ? "Use another code" : "Join your organisation") { model.useAnotherCode() }
+                            .disabled(!model.canChangeCode)
                     }
+                    BackToOther()
+                    EarlyVersion()
                 } else {
                     Text("Pick a password").font(.largeTitle.bold())
                     SecureField("Password", text: $password)
@@ -135,7 +170,7 @@ struct StartView: View {
         } catch ClientError.InvalidUsername {
             problem = AppModel.say(ClientError.InvalidUsername(reason: ""))
             step = 0
-        } catch ClientError.UnknownTenant where model.asksForCode {
+        } catch ClientError.UnknownTenant where model.inOrganisation {
             // Replaced since the person joined.
             problem = codeRefused
             step = 0

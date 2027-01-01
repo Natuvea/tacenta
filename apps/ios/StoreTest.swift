@@ -130,6 +130,24 @@ import ImageIO
         check("the words found are marked", matches(text, " cafe").map { String(text[$0]) } == ["Caf\u{e9}", "CAFE", "Cafe\u{301}"]
             && matches(text, "bye").isEmpty && matches(text, " ").isEmpty)
 
+        let words = (0..<16_000).map { "word\($0)" }.joined(separator: " ")
+        check("a search shows only a little of a very long message", matches(around(words, "w"), "w").count < 40
+            && around(words, "word15999").hasSuffix("word15999") && around(words, "word9000").unicodeScalars.count == 201)
+        check("and all of a short one", around("Pizza\ntonight?", "pizza") == "Pizza tonight?")
+
+        check("an ordinary message is shown whole", beginning(of: "hello\n\nyou") == nil
+            && beginning(of: String(repeating: "a", count: 2_000)) == nil)
+        check("a very long one only from its beginning", beginning(of: String(repeating: "é", count: 100_000))
+            == String(repeating: "é", count: 2_000) + "…")
+        check("also one of many lines", beginning(of: String(repeating: "a\n", count: 500))?.filter(\.isNewline).count == 39)
+        check("or of one endless character", (beginning(of: "a" + String(repeating: "\u{301}", count: 100_000))?
+            .unicodeScalars.count ?? 0) == 2_001)
+
+        let said = [line("1", "a"), ChatLine(id: "2", kind: .mine, text: "b", at: .now), line("3", "c"),
+                    ChatLine(id: "4", kind: .notice, text: "d", at: .now), line("5", "e")]
+        check("only the friend's messages count as new", newAfter(0, in: said) == 3 && newAfter(1, in: said) == 2)
+        check("and none once all were seen", newAfter(5, in: said) == 0 && newAfter(9, in: said) == 0)
+
         let before1 = docs.appendingPathComponent("state-anna")
         try Data("s".utf8).write(to: before1)
         let state = stateFile("anna", in: docs)

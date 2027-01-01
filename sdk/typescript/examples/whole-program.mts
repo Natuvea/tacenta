@@ -2,7 +2,7 @@
 // each line to bob. The tests run it.
 
 import { createInterface } from "node:readline";
-import { Tenant, fileStateSink, touchIdStore, tpmStore, type Client, type ComputerLink } from "@tacenta/sdk";
+import { TacentaError, Tenant, fileStateSink, touchIdStore, tpmStore, type Client, type ComputerLink } from "@tacenta/sdk";
 
 // 1. Connect with your API key, and sign alice in on this computer. The
 // password is the one she chose on her phone for her computer.
@@ -62,6 +62,11 @@ async function showWhatArrives(client: Client) {
       }
     }
   } catch (e) {
+    if (e instanceof TacentaError && e.kind === "accountDeleted") {
+      // Trying again is no use. What is kept here is alice's to clear.
+      console.log("This account was deleted.");
+      return;
+    }
     // The network was away for long, say. Wait a moment, then go on.
     console.log("Messages can't come in now:", (e as Error).message);
     setTimeout(() => void showWhatArrives(client), 5000);

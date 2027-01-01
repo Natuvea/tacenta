@@ -101,6 +101,13 @@ device then goes undetected.
   another server. A check is only as good as the way the code arrived: a
   code photographed from someone's screen gives the real owner's list, and
   that owner must still scan back.
+  A person can also block or forget someone they checked (decision 0176):
+  then the same rule drops what they send, on the phone at once and on its
+  computer when the phone's new list of friends reaches it. A server that
+  keeps that list back can keep the computer talking to them until a later
+  list arrives; it can't undo a block by giving the computer an older one.
+  The server takes no part in a block, so it still sees that they send, and
+  they may guess from the missing receipts.
   In a call check the phone whose name sorts first commits to a random
   number before seeing the other's, so a server in the middle, which must
   pick its own numbers for both sides, matches the six digits with a chance
@@ -303,6 +310,36 @@ device then goes undetected.
   it is checked, so the answer says nothing to someone without it. A
   server made to set a password can do so; nothing a contact checks rests
   on it, since a device joins only by the phone's signed list.
+- **An account can be deleted, by its phone or after 30 quiet days**
+  (decision 0177). It is in 2.1.0, switched off by default on the server and on
+  the gateway. The phone the account's list names deletes
+  it at once, if it also proves the account key (a face or a finger), the
+  recovery key (the 13 words) or the password; the server checks its identity
+  key and the proof over that connection's challenge, and gives every refusal
+  the same answer but too many tries. **A password alone deletes nothing at
+  once.** On the web page it stores a request that is carried out 31 days
+  later, unless a person opens the app on the account's phone before that day;
+  an app that does not say when it is opened stops it by connecting. Guesses
+  there have a limit of their own, the same as sign-in's and beside it (five
+  wrong tries a minute for a name), and each address may ask five times an
+  hour. The page tells someone who has the right password whether an
+  earlier request was stopped, and tells nobody else whether an account
+  exists. An account with no list has no phone to ask: only the web way
+  deletes it, and any of its devices connecting stops it. That does not hold
+  off someone who has its password: they can add their own device, make it the
+  account's phone with a first list, and delete at once. Such an account is
+  already theirs to take.
+  **What is left**: someone who knows the password can delete the account of a
+  person who does not open the app for 30 days and misses the daily alert.
+  Someone who can unlock the lost phone can stop its owner's request each
+  time. Someone who holds the unlocked phone and the password deletes at once.
+  The server and the gateway are trusted to keep to the 30 days, as a server
+  that wants to destroy an account can do so anyway. A deleted name stays
+  taken, so nobody can sign up with it and be mistaken for the person who had
+  it; a dishonest server can give it away, and a friend's check of the new
+  person's key is what shows that. A server can also say that an account is
+  deleted when it is not: a device passes that on and wipes nothing, unless its
+  own person had asked it to delete the account and no answer had come.
 - **Tenant signup is rate-limited too, one layer up.** `tacenta-accounts` has no
   source address to key on, so the throttle sits where the address exists: the
   gateway checks a per-IP sliding window before every `/v1/tenants` signup and
@@ -449,6 +486,19 @@ demand for the server's records, or a breach, gets only what is kept.
   database can place rows in time more finely from PostgreSQL's own
   bookkeeping (transaction numbers, old row versions), and backups taken
   before this change hold exact times for 14 days.
+- **A deleted account: its name, and a hash of each device's key**
+  (decision 0177; in 2.1.0, switched off by default). The name is kept so
+  that nobody can take it, with no time, and the hashes so that those devices
+  alone can be told that the account is gone. The key is random, so its hash
+  names no one who does not hold it. Everything else of the account goes with
+  it: its row, sessions, keys, lists, waiting messages and push tokens.
+  Messages it sent that wait for others stay, and backups made before hold it
+  until they age out (`BACKUP_KEEP_DAYS`, 14: the job deletes them on the
+  15th day). A deletion asked for on
+  the web page is kept with the day it is due and whether it was stopped,
+  until it is carried out or the app has shown the notice; the page itself logs
+  nothing. While accounts can be deleted, a user's row also says whether their
+  app has ever told the server that it was opened, not when.
 - **Not covered:** logs outside these services on the same machine (the
   host, its firewall, the hosting provider), which this repository does
   not configure.
@@ -623,9 +673,10 @@ push. Apple or Google learn that the app is on a device tied to a platform
 account, and when it is woken, which is about when someone wrote to it; a
 party that also sees when people send can match the two and guess who
 talks to whom. At most one wake is outstanding per phone until it connects
-or 15 minutes pass, which blurs that and does not stop it. Turning push off
-stops it. The server keeps each phone's token in clear, as it must to use
-it, so whoever reads its store learns them; with a compelled Apple or
+or 15 minutes pass, which blurs that and does not stop it. One that Apple or
+Google did not take is tried once more after 30 seconds, and if that fails
+too the next message tries again. Turning push off stops it. The server
+keeps each phone's token in clear, as it must to use it, so whoever reads its store learns them; with a compelled Apple or
 Google that ties a Tacenta account to a platform account. A token is taken
 only from the phone the account's list names, and dropped when the phone
 turns push off, when the list no longer names it as the phone, when Apple

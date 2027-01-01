@@ -40,6 +40,9 @@ use std::sync::Arc;
 use tacenta_discovery::{ServiceDocument, Tls, host_of};
 use tacenta_transport::ClientTls;
 
+use tacenta_core::crypto::{CryptoProvider as _, DefaultProvider};
+
+use crate::deletion::Asking;
 use crate::dial::{Connector, Dialer, Net, Route};
 use crate::{AccountConfig, DefaultClient, Error, Result, SecureStore};
 
@@ -482,6 +485,11 @@ impl TenantHandle {
     /// [`sign_in_kept`](Self::sign_in_kept) on `device`; `0` has the server
     /// assign a number on the first sign-in (decision 0162, G1), and a
     /// saved state goes on under the number it is bound to.
+    ///
+    /// If the server refuses the device in `loaded` because the account is
+    /// deleted, this is [`Error::AccountDeleted`]. Then `save` is given the
+    /// signed-out marker, but only if this phone had asked for the deletion
+    /// (decision 0177).
     #[doc(hidden)]
     pub async fn sign_in_kept_device<F, Fut>(
         &self,
@@ -510,26 +518,32 @@ impl TenantHandle {
             ));
         }
         let identity = match loaded {
-            // With no password: the phone the account's list names, coming
+            // With no password, the phone the account's list names, coming
             // back as itself (decision 0162, increment 12).
-            Some(state) if !crate::is_pending_identity(&state) && password.is_empty() => {
+            Some(state) if !crate::is_pending_identity(&state) => {
                 let config = self.account_config(username, password, device);
-                // Boxed, as below: one way of three is taken, and the others
-                // would lie on the stack beside it.
-                return Box::pin(DefaultClient::sign_in_sealed_by(
+                // Boxed: one way of three is taken, and the others would lie
+                // on the stack beside it.
+                let signed_in = Box::pin(DefaultClient::sign_in_sealed_by(
                     &config,
                     &self.dialer(),
                     &state,
-                    store,
-                    true,
+                    store.clone(),
+                    password.is_empty(),
                 ))
                 .await;
-            }
-            Some(state) if !crate::is_pending_identity(&state) => {
-                return Box::pin(
-                    self.sign_in_with_state_sealed(username, password, device, &state, store),
-                )
-                .await;
+                let refused = match signed_in {
+                    Err(refused) => refused,
+                    signed_in => return signed_in,
+                };
+                let Ok((asking, deleting)) = self.asking_kept(username, &state, &*store) else {
+                    return Err(refused);
+                };
+                let why = Box::pin(asking.why_refused(refused, deleting)).await;
+                if deleting && matches!(why, Error::AccountDeleted) {
+                    save(crate::SIGNED_OUT_STATE.to_vec()).await?;
+                }
+                return Err(why);
             }
             Some(state) => {
                 crate::open_pending_identity(&*store, &state, username, u32::from(device))?
@@ -553,6 +567,35 @@ impl TenantHandle {
                 .await?;
         engine.attach_secure_store(store)?;
         Ok(engine)
+    }
+
+    /// What asks about the account of `username` as the device kept in
+    /// `state`, and whether that phone had asked to delete it (decision 0177).
+    /// Reads `state` and the store's key, and changes neither the state nor
+    /// the store's counter.
+    pub(crate) fn asking_kept(
+        &self,
+        username: &str,
+        state: &[u8],
+        store: &dyn SecureStore,
+    ) -> Result<(Asking<DefaultProvider>, bool)> {
+        let opened = crate::open_sealed(&crate::KeyOnly::of(store)?, state)?;
+        let Some(me) = opened.bound.clone() else {
+            return Err(Error::InvalidArgument("this saved state names no device"));
+        };
+        opened.expect_user(username, me.device)?;
+        let device = u8::try_from(me.device)
+            .map_err(|_| Error::Protocol("a saved device number out of range"))?;
+        let identity = crate::split_state(&opened.body)?.identity;
+        let party =
+            DefaultProvider::from_identity(&me.user, device, identity).map_err(crate::crypto)?;
+        let asking = Asking {
+            me,
+            party,
+            provisioning: self.endpoints.provisioning,
+            dialer: self.dialer(),
+        };
+        Ok((asking, opened.contacts.is_some_and(|c| c.deleting)))
     }
 
     /// A new phone moving an account in by its secret words (decision 0162,

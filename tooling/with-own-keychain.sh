@@ -9,6 +9,9 @@
 # folder, and in it a new, unlocked keychain that is its default. Both are
 # deleted after. macOS keeps the choice of keychain in the home folder, so the
 # person's own stays as it was.
+#
+# The file is not called login.keychain-db: on macOS 27.3.1 a new keychain of
+# that name refuses the password it was made with, here in a temporary folder.
 set -euo pipefail
 [ "$(uname)" = Darwin ] || { echo "with-own-keychain: only on a Mac" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: with-own-keychain.sh <program> <arguments...>" >&2; exit 1; }
@@ -17,7 +20,7 @@ set -euo pipefail
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 home=$(mktemp -d)
 export HOME="$home"
-keychain="$home/Library/Keychains/login.keychain-db"
+keychain="$home/Library/Keychains/test.keychain-db"
 trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -rf "$home"' EXIT
 mkdir -p "$home/Library/Keychains" "$home/Library/Preferences"
 security create-keychain -p test "$keychain"

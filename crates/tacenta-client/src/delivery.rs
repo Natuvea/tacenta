@@ -240,6 +240,47 @@ pub(crate) struct Pending {
     /// The poll at or after which it is resent; 0 after a restore, so the
     /// first poll resends everything still waiting.
     pub due: u64,
+    /// The relay said that it has it. Until then it goes ahead of anything
+    /// newer to the same device ([`Delivery::next_unsent`]). Not saved.
+    pub taken: bool,
+}
+
+impl Pending {
+    /// Count a try at poll `now`. One that the relay does not have stays due
+    /// for a few more tries, so that newer messages do not overtake it.
+    fn try_again(&mut self, now: u64) {
+        self.attempts += 1;
+        self.due = now + self.wait();
+    }
+
+    /// How many polls until the next try.
+    fn wait(&self) -> u64 {
+        if self.taken {
+            backoff(self.attempts)
+        } else if self.attempts > self.in_place() {
+            backoff(self.attempts - self.in_place() - 1)
+        } else {
+            0
+        }
+    }
+
+    /// The tries it keeps its place for.
+    fn in_place(&self) -> u32 {
+        if self.taken || self.large() {
+            0
+        } else {
+            TRIES_IN_PLACE
+        }
+    }
+
+    /// Whether it has used up its resends.
+    fn spent(&self) -> bool {
+        self.attempts >= RESENDS_MAX + self.in_place()
+    }
+
+    fn large(&self) -> bool {
+        self.ciphertext.len() > LARGE
+    }
 }
 
 /// Names one run of numbered copies: 8 random bytes.
@@ -319,6 +360,15 @@ pub(crate) type SentTo = Vec<(u32, String)>;
 /// [`Delivery::unconfirmed`] but sent no more until a restore.
 pub(crate) const RESENDS_MAX: u32 = 10;
 
+/// The failed resends after which a message that the relay does not have
+/// waits like any other, and newer ones may go before it. They come on top of
+/// [`RESENDS_MAX`]. A [`LARGE`] one has none, and no send waits for it: a slow
+/// network may never carry it, and each try takes long.
+const TRIES_IN_PLACE: u32 = 3;
+
+/// A ciphertext over this many bytes is large.
+const LARGE: usize = 64 * 1024;
+
 /// How many polls to wait after try number `tries`.
 pub(crate) fn backoff(tries: u32) -> u64 {
     BACKOFF_FIRST_POLLS
@@ -355,8 +405,9 @@ const BACKOFF_MAX_POLLS: u64 = 512;
 pub(crate) struct Delivery {
     pub outbox: Vec<Pending>,
     /// Ciphertext ids (the per-device keyed id of decision 0153) this state
-    /// decrypted or failed to (reported once), oldest first, with the framed message's id when it was
-    /// one, so a resent copy is dropped and its receipt sent again.
+    /// decrypted or failed to (reported once), oldest first, with the framed
+    /// message's id when it was one, so a resent copy is dropped and its
+    /// receipt sent again.
     seen: VecDeque<(String, Option<(DeviceAddr, MsgId)>)>,
     seen_index: HashMap<String, Option<(DeviceAddr, MsgId)>>,
     /// Receipts owed, sent with the next poll (not at once, so their timing
@@ -380,6 +431,9 @@ pub(crate) struct Delivery {
     run: Option<Run>,
     /// The other device, as last heard from.
     heard: Option<Heard>,
+    /// A resend got no answer: polls resend nothing until one has fetched,
+    /// so failing resends do not hold back what arrives. Not saved.
+    pub resend_failed: bool,
     /// Times in a row the first copy could not go, and the poll to try
     /// again at. Not saved.
     pub copies_tries: u32,
@@ -416,7 +470,7 @@ impl Delivery {
     fn exhausted(&self, to: &DeviceAddr, own: bool) -> Option<usize> {
         self.outbox
             .iter()
-            .position(|p| p.attempts >= RESENDS_MAX && (!own || &p.to == to))
+            .position(|p| p.spent() && (!own || &p.to == to))
     }
 
     /// Whether another message to `to` can be kept: there is room, or a
@@ -438,6 +492,10 @@ impl Delivery {
     /// Keep a sent framed message until it is confirmed. Without room, the
     /// oldest message that has used up its resends stops being kept;
     /// [`has_room`](Self::has_room) said there is one.
+    ///
+    /// Due at once until the relay has it ([`answered`](Self::answered)); a
+    /// [`LARGE`] one after a while, so that short ones go before it is tried
+    /// again.
     pub fn keep(&mut self, to: DeviceAddr, id: MsgId, ciphertext: Vec<u8>) {
         if let Some(own) = self.crowded(&to)
             && let Some(at) = self.exhausted(&to, own)
@@ -448,12 +506,15 @@ impl Delivery {
             }
             self.given_up.push_back((gone.to, gone.id));
         }
+        let large = ciphertext.len() > LARGE;
+        let wait = if large { BACKOFF_FIRST_POLLS } else { 0 };
         self.outbox.push(Pending {
             to,
             id,
             ciphertext,
             attempts: 0,
-            due: self.polls + BACKOFF_FIRST_POLLS,
+            due: self.polls + wait,
+            taken: false,
         });
     }
 
@@ -507,18 +568,57 @@ impl Delivery {
         had
     }
 
-    /// The messages to resend at this poll, each marked as sent again.
-    pub fn due(&mut self) -> Vec<(DeviceAddr, Vec<u8>)> {
+    /// The oldest message to resend at this poll, marked as sent again. One
+    /// at a time: if its request fails, those after it have not used up a try
+    /// and are still due at the next poll. Waiting longer, they could be
+    /// overtaken by so many new ones that they no longer decrypt.
+    pub fn next_due(&mut self) -> Option<(DeviceAddr, MsgId, Vec<u8>)> {
         let now = self.polls;
-        let mut out = Vec::new();
-        for p in self.outbox.iter_mut() {
-            if p.attempts < RESENDS_MAX && p.due <= now {
-                p.attempts += 1;
-                p.due = now + backoff(p.attempts);
-                out.push((p.to.clone(), p.ciphertext.clone()));
-            }
+        let mut waiting = self.outbox.iter_mut();
+        let p = waiting.find(|p| !p.spent() && p.due <= now)?;
+        p.try_again(now);
+        Some((p.to.clone(), p.id, p.ciphertext.clone()))
+    }
+
+    /// The oldest message to `to`, before the message `new`, that the relay
+    /// never said it has. It goes first: a device keeps the keys of a few
+    /// steps of the session only, so a message that many newer ones overtake
+    /// can no longer be read. One that failed often, or is [`LARGE`], waits for
+    /// its poll.
+    pub fn next_unsent(&mut self, to: &DeviceAddr, new: &MsgId) -> Option<(MsgId, Vec<u8>)> {
+        let now = self.polls;
+        let p = self
+            .outbox
+            .iter_mut()
+            .take_while(|p| &p.to != to || &p.id != new)
+            .find(|p| &p.to == to && !p.taken && !p.large() && !p.spent() && p.due <= now)?;
+        p.try_again(now);
+        Some((p.id, p.ciphertext.clone()))
+    }
+
+    /// The relay answered for the message `id` to `to`: it has it (`taken`),
+    /// or it has no room now. Either way the next try waits.
+    pub fn answered(&mut self, to: &DeviceAddr, id: &MsgId, taken: bool) {
+        let now = self.polls;
+        if let Some(p) = self.waiting(to, id) {
+            p.taken |= taken;
+            p.due = now + p.wait().max(1);
         }
-        out
+    }
+
+    /// The try of the message `id` to `to` does not count: it was not sent,
+    /// since the client is paused or could not connect, or another has failed
+    /// since the last poll that fetched, so that one outage counts once.
+    pub fn not_tried(&mut self, to: &DeviceAddr, id: &MsgId) {
+        let now = self.polls;
+        if let Some(p) = self.waiting(to, id) {
+            p.attempts = p.attempts.saturating_sub(1);
+            p.due = now;
+        }
+    }
+
+    fn waiting(&mut self, to: &DeviceAddr, id: &MsgId) -> Option<&mut Pending> {
+        self.outbox.iter_mut().find(|p| &p.to == to && &p.id == id)
     }
 
     /// Sent and not confirmed, oldest first.
@@ -827,6 +927,7 @@ impl Delivery {
                 ciphertext: ciphertext.to_vec(),
                 attempts: 0,
                 due: 0,
+                taken: false,
             });
             rest = r;
         }
@@ -1099,10 +1200,11 @@ mod tests {
     fn resends_back_off_and_stop_and_a_restore_starts_them_again() {
         let mut d = Delivery::default();
         d.keep(addr("+bob"), [1; 16], b"c".to_vec());
+        d.answered(&addr("+bob"), &[1; 16], true);
         let mut sent_at = Vec::new();
         for poll in 0..20_000u64 {
             d.polls = poll;
-            if !d.due().is_empty() {
+            if d.next_due().is_some() {
                 sent_at.push(poll);
             }
         }
@@ -1116,11 +1218,81 @@ mod tests {
         let mut saved = Vec::new();
         d.encode(&mut saved, true, &[]);
         let mut restored = decode(&saved).expect("decodes");
-        assert_eq!(
-            restored.due().len(),
-            1,
+        assert!(
+            restored.next_due().is_some(),
             "due at the first poll after a restore"
         );
+        restored.answered(&addr("+bob"), &[1; 16], true);
+        assert!(restored.next_due().is_none(), "once a poll");
+    }
+
+    /// The tries in place come on top: refused each time, a message is tried
+    /// for about as long as one that the relay has.
+    #[test]
+    fn what_the_relay_never_had_is_tried_as_long_as_the_rest() {
+        let bob = addr("+bob");
+        let mut last = [0, 0];
+        for (n, taken) in [(0, true), (1, false)] {
+            let mut d = Delivery::default();
+            d.keep(bob.clone(), [1; 16], vec![1]);
+            d.answered(&bob, &[1; 16], taken);
+            for poll in 0..20_000 {
+                d.polls = poll;
+                if let Some((to, id, _)) = d.next_due() {
+                    d.answered(&to, &id, taken);
+                    last[n] = poll;
+                }
+            }
+        }
+        assert!(last[1] > 1_000 && last[0] > 1_000, "{last:?}");
+    }
+
+    #[test]
+    fn what_the_relay_never_had_goes_before_anything_newer() {
+        let bob = addr("+bob");
+        let mut d = Delivery::default();
+        for n in 1..=3 {
+            d.keep(bob.clone(), [n; 16], vec![n]);
+        }
+        d.keep(addr("+carol"), [9; 16], vec![9]);
+        d.answered(&bob, &[1; 16], true);
+        // Sending the third: the first is at the relay, the second is not.
+        let (id, _) = d.next_unsent(&bob, &[3; 16]).unwrap();
+        assert_eq!(id, [2; 16]);
+        d.not_tried(&bob, &id);
+        // It keeps its place while it fails, a few times.
+        for _ in 0..TRIES_IN_PLACE {
+            assert_eq!(d.next_unsent(&bob, &[3; 16]).unwrap().0, id);
+        }
+        d.next_unsent(&bob, &[3; 16]).unwrap();
+        assert!(d.next_unsent(&bob, &[3; 16]).is_none(), "then waits");
+        d.answered(&bob, &[3; 16], true);
+        // It comes back soon: the tries in place do not count for the wait.
+        for _ in 0..BACKOFF_FIRST_POLLS {
+            assert!(d.next_unsent(&bob, &[4; 16]).is_none());
+            d.polls += 1;
+        }
+        assert_eq!(d.next_unsent(&bob, &[4; 16]).unwrap().0, id);
+        // Refused for now, it is not far behind the newer ones.
+        d.keep(bob.clone(), [7; 16], vec![7]);
+        d.next_unsent(&bob, &[8; 16]).unwrap();
+        d.answered(&bob, &[7; 16], false);
+        d.polls += 1;
+        assert_eq!(d.next_unsent(&bob, &[8; 16]).unwrap().0, [7; 16]);
+        d.forget(&bob, &[7; 16]);
+        // One outage counts once, however many are written in it.
+        d.keep(bob.clone(), [8; 16], vec![8]);
+        for _ in 0..20 {
+            assert_eq!(d.next_unsent(&bob, &[9; 16]).unwrap().0, [8; 16]);
+            d.not_tried(&bob, &[8; 16]);
+        }
+        d.forget(&bob, &[8; 16]);
+        // No send waits for a large one: it goes with a later poll.
+        d.keep(bob.clone(), [5; 16], vec![0; LARGE + 1]);
+        assert!(d.next_unsent(&bob, &[6; 16]).is_none());
+        assert!(std::iter::from_fn(|| d.next_due()).all(|(_, id, _)| id != [5; 16]));
+        d.polls += BACKOFF_FIRST_POLLS;
+        assert!(std::iter::from_fn(|| d.next_due()).any(|(_, id, _)| id == [5; 16]));
     }
 
     #[test]
@@ -1201,6 +1373,7 @@ mod tests {
         for i in 0..OUTBOX_MAX {
             d.keep(addr(peers[i % 4]), nth(i), vec![]);
         }
+        d.outbox[5].taken = true;
         d.outbox[5].attempts = RESENDS_MAX;
         let five = d.outbox[5].id;
         let to_five = d.outbox[5].to.clone();
@@ -1233,6 +1406,7 @@ mod tests {
         assert!(!d.has_room(&addr("+silent")), "its share is used");
         assert!(d.has_room(&addr("+other")), "others are not blocked");
         // One of its own that stopped resending makes way, and only for it.
+        d.outbox[3].taken = true;
         d.outbox[3].attempts = RESENDS_MAX;
         let three = d.outbox[3].id;
         assert!(d.has_room(&addr("+silent")));

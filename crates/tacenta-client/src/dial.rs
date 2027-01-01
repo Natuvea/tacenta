@@ -14,11 +14,28 @@ use tacenta_transport::{
     AccountConnection, ClientTls, Connection, DirConnection, ProvisionConnection,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// How long one connection may take to be made: a network that swallows
 /// packets otherwise holds the client for minutes.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a connection to the relay may carry nothing either way while an
+/// answer is owed: then the network swallows packets, and it could be a
+/// quarter of an hour until the system says so. TCP sends a lost packet
+/// again after about 1, 3, 7 and 15 seconds, which a phone needs that
+/// changes networks or loses its signal for a moment. The relay itself
+/// answers as soon as its journal is written; it hashes no password.
+const SILENCE_LIMIT: Duration = Duration::from_secs(20);
+
+/// The slowest network a request is waited for on, in bytes a second (64
+/// kbit/s). The system may take a whole request at once and send it bit by
+/// bit, which cannot be seen here, so a long one has this much more time: a
+/// message of the greatest size about two minutes, a text nothing. A network
+/// slower than this is still waited for as long as the system takes more.
+/// Once it holds the rest, a message above about 150 KB can be given up each
+/// time and may not arrive.
+const SLOWEST: usize = 8 * 1024;
 
 /// How long a request may take to end once the client is paused
 /// ([`Client::pause`](crate::Client::pause)): well inside the 30 seconds
@@ -136,11 +153,17 @@ impl Dialer {
         addr: SocketAddr,
         device: &tacenta_relay::DeviceAddr,
         sign: impl FnOnce(&[u8]) -> Vec<u8>,
-        signal: Arc<tokio::sync::Notify>,
-    ) -> Result<Connection> {
+        signal: Arc<Notify>,
+    ) -> Result<Relay> {
         self.reach(async {
             let line = self.open("relay", addr).await?;
-            Connection::establish_with_signal(line, device, sign, signal).await
+            let moved = line.moved.clone();
+            let made = Connection::establish_with_signal(line, device, sign, signal);
+            Ok(Relay {
+                connection: Some(made.await?),
+                moved,
+                unanswered: 0,
+            })
         })
         .await
     }
@@ -160,10 +183,7 @@ impl Dialer {
             biased;
             () = left(&self.net, Online::Leaving) => Err(offline()),
             made = connect => made,
-            () = crate::sleep(CONNECT_LIMIT) => Err(Error::new(
-                ErrorKind::TimedOut,
-                "the server did not answer in time",
-            )),
+            () = crate::sleep(CONNECT_LIMIT) => Err(late()),
         }
     }
 
@@ -208,12 +228,69 @@ impl Dialer {
             stream: Some(stream),
             reading: Box::pin(cut(&self.net)),
             writing: Box::pin(cut(&self.net)),
+            moved: Arc::default(),
         })
     }
 }
 
 fn offline() -> Error {
     Error::new(ErrorKind::NotConnected, "the client is paused")
+}
+
+fn late() -> Error {
+    Error::new(ErrorKind::TimedOut, "the server did not answer in time")
+}
+
+/// The connection to the relay. The client is held up while it waits for an
+/// answer, so it does not wait on a network that has gone silent.
+pub(crate) struct Relay {
+    /// `None` once it was given up.
+    connection: Option<Connection>,
+    /// Pinged whenever bytes go in or out.
+    moved: Arc<Notify>,
+    /// The size of the requests whose answers have not come: this one, and
+    /// those before it that their callers dropped.
+    unanswered: usize,
+}
+
+impl Relay {
+    /// [`Connection::request`], or [`ErrorKind::TimedOut`] once nothing has
+    /// moved for [`SILENCE_LIMIT`]. The connection is then gone, as if the
+    /// network had dropped it: the request may have arrived or not, and the
+    /// next one fails until there is a new connection. While the system takes
+    /// or gives bytes, however slowly, it goes on; with no request open
+    /// nothing is timed.
+    pub(crate) async fn request(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        let Some(connection) = &mut self.connection else {
+            return Err(ErrorKind::BrokenPipe.into());
+        };
+        self.unanswered += request.len();
+        let limit = SILENCE_LIMIT + Duration::from_secs((self.unanswered / SLOWEST) as u64);
+        let answer = {
+            let mut asked = std::pin::pin!(connection.request(request));
+            loop {
+                tokio::select! {
+                    biased;
+                    answer = &mut asked => break answer,
+                    () = self.moved.notified() => {}
+                    () = crate::sleep(limit) => break Err(late()),
+                }
+            }
+        };
+        match &answer {
+            Ok(_) => self.unanswered = 0,
+            Err(e) if e.kind() == ErrorKind::TimedOut => self.connection = None,
+            Err(_) => {}
+        }
+        answer
+    }
+
+    /// [`Connection::close`].
+    pub(crate) async fn close(&mut self) {
+        if let Some(connection) = &mut self.connection {
+            connection.close().await;
+        }
+    }
 }
 
 /// Ends once the client is as far off the network as `far`.
@@ -262,6 +339,8 @@ struct Line {
     /// One for each half: they wait in different tasks.
     reading: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
     writing: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    /// See [`Relay::moved`].
+    moved: Arc<Notify>,
 }
 
 impl Line {
@@ -287,13 +366,24 @@ impl AsyncRead for Line {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<()>> {
-        self.get_mut().stream(cx, false)?.poll_read(cx, buf)
+        let line = self.get_mut();
+        let before = buf.filled().len();
+        let read = line.stream(cx, false)?.poll_read(cx, buf);
+        if buf.filled().len() > before {
+            line.moved.notify_one();
+        }
+        read
     }
 }
 
 impl AsyncWrite for Line {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize>> {
-        self.get_mut().stream(cx, true)?.poll_write(cx, buf)
+        let line = self.get_mut();
+        let written = line.stream(cx, true)?.poll_write(cx, buf);
+        if matches!(written, Poll::Ready(Ok(1..))) {
+            line.moved.notify_one();
+        }
+        written
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -302,5 +392,248 @@ impl AsyncWrite for Line {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         self.get_mut().stream(cx, true)?.poll_shutdown(cx)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{AccountConfig, DefaultClient, Error as ClientError};
+    use std::sync::Mutex;
+    use tacenta_accounts::{AccountResponse, encode_account_response};
+    use tacenta_relay::DeviceAddr;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+    use tokio::time::{Instant, timeout};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    /// How the relay marks its frames: an answer, or "there is mail".
+    const ANSWER: u8 = 0;
+    const PUSH: u8 = 1;
+
+    fn nowhere() -> SocketAddr {
+        "127.0.0.1:1".parse().unwrap()
+    }
+
+    /// Gives out one connection.
+    struct Once(Mutex<Option<DuplexStream>>);
+
+    impl Connector for Once {
+        fn open(&self, _: &str) -> Connecting {
+            let near = self.0.lock().unwrap().take().expect("connects once");
+            Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
+        }
+    }
+
+    async fn give(to: &mut DuplexStream, bytes: &[u8]) {
+        to.write_u32(bytes.len() as u32).await.unwrap();
+        to.write_all(bytes).await.unwrap();
+    }
+
+    async fn take(from: &mut DuplexStream) -> Vec<u8> {
+        let len = from.read_u32().await.unwrap();
+        let mut bytes = vec![0; len as usize];
+        from.read_exact(&mut bytes).await.unwrap();
+        bytes
+    }
+
+    /// A connection to a relay, signed in, over a network that holds `room`
+    /// bytes; the relay's end of it; and the signal that there is mail.
+    async fn connected(room: usize) -> (Relay, DuplexStream, Arc<Notify>) {
+        let (near, mut far) = tokio::io::duplex(room);
+        let once = Once(Mutex::new(Some(near)));
+        let dialer = Dialer::from(Route::Custom(Arc::new(once)));
+        let (me, mail) = (DeviceAddr::new("acme/alice", 1), Arc::new(Notify::new()));
+        let dialing = dialer.relay(nowhere(), &me, |_| vec![0; 64], mail.clone());
+        let signs_in = async {
+            give(&mut far, b"challenge").await;
+            take(&mut far).await;
+            give(&mut far, &[1]).await;
+        };
+        let (relay, ()) = tokio::join!(dialing, signs_in);
+        (relay.unwrap(), far, mail)
+    }
+
+    /// The network swallows a request or its answer: the call ends, and the
+    /// connection as if it had been dropped. Whoever waits for mail is told,
+    /// the server sees the end, and the next request does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_network_ends_the_connection() {
+        let (mut relay, mut far, mail) = connected(4096).await;
+        let start = Instant::now();
+        let asked = timeout(HOUR, relay.request(b"one")).await;
+        // Not the end of a stream: that would say an older server.
+        let late = asked.expect("it waits for ever").unwrap_err();
+        assert_eq!(late.kind(), ErrorKind::TimedOut);
+        assert_eq!(start.elapsed().as_secs(), SILENCE_LIMIT.as_secs());
+
+        let told = timeout(Duration::from_secs(1), mail.notified()).await;
+        told.expect("a wait for mail goes on");
+        assert_eq!(take(&mut far).await, b"one");
+        assert_eq!(far.read(&mut [0]).await.unwrap(), 0, "still open");
+        let again = timeout(Duration::from_secs(1), relay.request(b"two")).await;
+        let again = again.expect("at once").unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::BrokenPipe, "it never went out");
+    }
+
+    /// With no request open a connection may be silent for as long as there
+    /// is no mail. A push still comes, and the next request is answered.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_mail_is_not_silence() {
+        let (mut relay, mut far, mail) = connected(4096).await;
+        for _ in 0..2 {
+            assert!(timeout(HOUR, mail.notified()).await.is_err(), "it ended");
+            give(&mut far, &[PUSH]).await;
+            let told = timeout(Duration::from_secs(1), mail.notified()).await;
+            told.expect("told of the mail");
+            let answers = async {
+                assert_eq!(take(&mut far).await, b"poll");
+                give(&mut far, &[ANSWER, 7]).await;
+            };
+            let (answer, ()) = tokio::join!(relay.request(b"poll"), answers);
+            assert_eq!(answer.unwrap(), [7]);
+        }
+    }
+
+    /// Bytes that still move, in either direction, are no silence, however
+    /// long the whole takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_network_is_not_silence() {
+        const PIECE: usize = 16;
+        let (mut relay, mut far, _) = connected(PIECE).await;
+        let start = Instant::now();
+        let request = [5; 10 * PIECE];
+        let slowly = async {
+            let pause = || crate::sleep(SILENCE_LIMIT - Duration::from_secs(5));
+            let mut left = 4 + request.len();
+            while left > 0 {
+                pause().await;
+                let mut piece = [0; PIECE];
+                let part = left.min(PIECE);
+                far.read_exact(&mut piece[..part]).await.unwrap();
+                left -= part;
+            }
+            // At once: that the last piece arrived is not seen at this end.
+            let answer = [ANSWER; 10 * PIECE];
+            far.write_u32(answer.len() as u32).await.unwrap();
+            for piece in answer.chunks(PIECE) {
+                pause().await;
+                far.write_all(piece).await.unwrap();
+            }
+        };
+        let (answer, ()) = tokio::join!(relay.request(&request), slowly);
+        assert_eq!(answer.unwrap().len(), 10 * PIECE - 1);
+        assert!(start.elapsed() > 10 * SILENCE_LIMIT);
+    }
+
+    /// The system takes a long message at once and may still be sending it
+    /// for a minute or two, also for a caller that is gone: the next request
+    /// goes behind it. It has the time for that, and not for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_message_has_the_time_a_slow_network_needs() {
+        let long = vec![5; 1 << 20];
+        let (mut relay, mut far, _) = connected(4 << 20).await;
+        let gone = timeout(Duration::from_secs(1), relay.request(&long)).await;
+        assert!(gone.is_err());
+        let answers = async {
+            take(&mut far).await;
+            crate::sleep(Duration::from_secs(120)).await;
+            give(&mut far, &[ANSWER, 1]).await;
+            take(&mut far).await;
+            give(&mut far, &[ANSWER, 2]).await;
+        };
+        let (answer, ()) = tokio::join!(relay.request(b"short"), answers);
+        assert_eq!(answer.unwrap(), [2]);
+
+        // All of that is answered, so a short one is not waited for so long.
+        let (mut other, _far, _) = connected(4 << 20).await;
+        for (relay, request, most) in [(&mut relay, &b"short"[..], 20), (&mut other, &long, 150)] {
+            let start = Instant::now();
+            let asked = timeout(HOUR, relay.request(request)).await;
+            asked.expect("it waits for ever").unwrap_err();
+            assert!(start.elapsed().as_secs() <= most);
+        }
+    }
+
+    /// A server whose services take every request and answer none, but for
+    /// the sign-in if `signs_in`.
+    struct Mute {
+        signs_in: bool,
+    }
+
+    impl Connector for Mute {
+        fn open(&self, service: &str) -> Connecting {
+            let (near, mut far) = tokio::io::duplex(1 << 16);
+            let answers = self.signs_in && service == "accounts";
+            let greets = service != "accounts";
+            tokio::spawn(async move {
+                if greets {
+                    give(&mut far, b"challenge").await;
+                }
+                take(&mut far).await;
+                if answers {
+                    let signed_in = AccountResponse::SignedIn {
+                        username: "alice".into(),
+                        token: "token".into(),
+                    };
+                    give(&mut far, &encode_account_response(&signed_in)).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            Box::pin(async move { Ok(Box::new(near) as Box<dyn ByteStream>) })
+        }
+    }
+
+    /// An app that was suspended after it asked finds the answer there and
+    /// the time over, both at once: the answer counts.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_there_is_taken() {
+        for _ in 0..50 {
+            let answer = async {
+                crate::sleep(Duration::from_secs(15)).await;
+                Ok(())
+            };
+            let taken = crate::password::within_limit(answer).await;
+            taken.expect("the answer was thrown away");
+        }
+    }
+
+    /// Signing up, in and in again waits no longer than anything else: a
+    /// client that must sign in again does so while it holds up every call.
+    #[tokio::test(start_paused = true)]
+    async fn signing_in_ends_on_a_silent_network() {
+        let config = AccountConfig {
+            directory: nowhere(),
+            relay: nowhere(),
+            accounts: nowhere(),
+            provisioning: nowhere(),
+            api_key: "key".into(),
+            identifier: "alice".into(),
+            password: "password".into(),
+            device: 1,
+        };
+        for step in ["up", "change", "in", "provision"] {
+            let mute = Mute {
+                signs_in: step == "provision",
+            };
+            let dialer = Dialer::from(Route::Custom(Arc::new(mute)));
+            let (at, key) = (nowhere(), "key");
+            let asked = async {
+                match step {
+                    "up" => DefaultClient::sign_up_trusting(at, &dialer, key, "alice", "pw").await,
+                    "change" => {
+                        let (old, new) = ("pw", "new");
+                        DefaultClient::change_password_trusting(at, &dialer, key, "alice", old, new)
+                            .await
+                    }
+                    _ => DefaultClient::sign_in_trusting(&config, &dialer)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            let ended = timeout(Duration::from_secs(16), asked).await;
+            let ended = ended.unwrap_or_else(|_| panic!("{step} waits for ever"));
+            let late = matches!(&ended, Err(ClientError::Io(e)) if e.kind() == ErrorKind::TimedOut);
+            assert!(late, "{step}: {ended:?}");
+        }
     }
 }

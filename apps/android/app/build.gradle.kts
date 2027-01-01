@@ -27,15 +27,37 @@ android {
         buildConfigField("String", "TACENTA_API_KEY", "\"$apiKey\"")
         buildConfigField("String", "TACENTA_SERVER", "\"$server\"")
         // Google's push, from your own Firebase project; without
-        // them the app runs with new-message alerts unavailable:
+        // them the app runs with new-message alerts unavailable. Give the
+        // file Firebase hands out, with a client for the applicationId above:
+        // -Ptacenta.googleServices=/path/to/google-services.json
+        // or the four by themselves, which win over the file:
         // -Ptacenta.fcmProject=... -Ptacenta.fcmAppId=... -Ptacenta.fcmApiKey=... -Ptacenta.fcmSender=...
+        val services = (project.findProperty("tacenta.googleServices") as String?)?.let { path ->
+            val file = rootProject.file(path)
+            if (!file.isFile) throw GradleException("tacenta.googleServices: there is no file $file")
+            fun Any?.at(key: String) = (this as? Map<*, *>)?.get(key)
+            val json = groovy.json.JsonSlurper().parse(file)
+            val client = (json.at("client") as? List<*>)?.firstOrNull {
+                it.at("client_info").at("android_client_info").at("package_name") == applicationId
+            } ?: throw GradleException("tacenta.googleServices: $file has no client for $applicationId")
+            mapOf(
+                "tacenta.fcmProject" to json.at("project_info").at("project_id"),
+                "tacenta.fcmAppId" to client.at("client_info").at("mobilesdk_app_id"),
+                "tacenta.fcmApiKey" to (client.at("api_key") as? List<*>)?.firstOrNull().at("current_key"),
+                "tacenta.fcmSender" to json.at("project_info").at("project_number"),
+            ).onEach { (name, value) ->
+                // Without it the app would build, and alerts never work.
+                if (value?.toString().isNullOrBlank())
+                    throw GradleException("tacenta.googleServices: $file has no value for $name (client $applicationId)")
+            }
+        }
         for ((name, prop) in listOf(
             "FCM_PROJECT" to "tacenta.fcmProject",
             "FCM_APP_ID" to "tacenta.fcmAppId",
             "FCM_API_KEY" to "tacenta.fcmApiKey",
             "FCM_SENDER" to "tacenta.fcmSender",
         )) {
-            buildConfigField("String", name, "\"${project.findProperty(prop) ?: ""}\"")
+            buildConfigField("String", name, "\"${project.findProperty(prop) ?: services?.get(prop) ?: ""}\"")
         }
     }
 
@@ -72,17 +94,24 @@ android {
     }
 }
 
-// The licences ask to be shown to whoever has the app (Licences.kt).
+// The licences ask to be shown to whoever has the app (Licences.kt); and
+// the words every app uses for the terms, blocking and reports (Policy.kt).
 abstract class LicenceTexts : DefaultTask() {
     @get:InputFiles abstract val texts: ConfigurableFileCollection
     @get:OutputDirectory abstract val out: DirectoryProperty
 
-    @TaskAction fun copy() = texts.forEach { it.copyTo(out.file("licences/${it.name}").get().asFile, overwrite = true) }
+    @get:InputFile abstract val policy: RegularFileProperty
+
+    @TaskAction fun copy() {
+        texts.forEach { it.copyTo(out.file("licences/${it.name}").get().asFile, overwrite = true) }
+        policy.get().asFile.let { it.copyTo(out.file(it.name).get().asFile, overwrite = true) }
+    }
 }
 val licenceTexts = tasks.register<LicenceTexts>("licenceTexts") {
     val top = projectDir.resolve("../../..")
     texts.from(listOf("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "tooling/notices/MPL-SOURCE-OFFER.txt",
                       "apps/android/NOTICES").map(top::resolve))
+    policy = top.resolve("apps/policy.json")
 }
 androidComponents.onVariants { it.sources.assets?.addGeneratedSourceDirectory(licenceTexts, LicenceTexts::out) }
 

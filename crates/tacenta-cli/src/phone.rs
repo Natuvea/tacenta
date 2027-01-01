@@ -325,7 +325,11 @@ async fn read_messages(client: Client, say: impl Fn(String)) {
                 }
             }
             Err(e) => {
+                let gone = e.kind() == ErrorKind::AccountDeleted;
                 eprintln!("  ! {}", friendly(e));
+                if gone {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
@@ -425,7 +429,7 @@ mod tests {
 
     use tacenta_accounts::AccountResponse;
     use tacenta_client::{
-        Endpoints, FileStateSink, LinkOutcome, Met, SecureStore, SecureStoreError,
+        DeleteWith, Endpoints, FileStateSink, LinkOutcome, Met, SecureStore, SecureStoreError,
         SoftwareAccountSigner, TenantHandle,
     };
     use tacenta_transport::AccountConnection;
@@ -505,6 +509,7 @@ mod tests {
             accounts: server.accounts_addr().unwrap(),
             provisioning: server.provisioning_addr().unwrap(),
         };
+        server.deletions().allow();
         tokio::spawn(server.serve());
         let mut admin = AccountConnection::connect(endpoints.accounts)
             .await
@@ -809,6 +814,45 @@ mod tests {
             .await
             .expect("the terminal is still waiting");
         assert!(ended.is_err_and(|e| e.contains("numbers didn't match")));
+    }
+
+    /// The phone deletes the account: the open terminal says so once and stops
+    /// reading, and the next run says so and what to do, and clears nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_account_is_said_once_and_nothing_is_cleared() {
+        let tenant = tenant().await;
+        let alice = phone(&tenant, "alice", 1).await;
+        app_open(&alice);
+        let dir = std::env::temp_dir().join(format!("tacenta-cli-deleted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Chip(AtomicU64::new(0)));
+        let keep = || {
+            Some(KeepState {
+                sink: Arc::new(FileStateSink::new(dir.join("state"))),
+                store: store.clone(),
+            })
+        };
+        let computer = sign_in_with_phone(&tenant, &alice, keep()).await;
+        let reader = tokio::spawn(read_messages(computer.clone(), |_| ()));
+        let with = DeleteWith::Current(password("alice"));
+        alice.devices().delete_account(&with).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), reader)
+            .await
+            .expect("still reading")
+            .unwrap();
+        computer.shutdown().await;
+
+        let kept = std::fs::read(dir.join("state")).unwrap();
+        let no_code = |_: &str| panic!("a deleted account shows no code");
+        let password = password("alice");
+        let again = sign_in(&tenant, "alice", &password, keep(), &no_code, &|_| ()).await;
+        let said = again.err().expect("signed in");
+        assert!(
+            said.contains("was deleted") && said.contains("--fresh"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(dir.join("state")).unwrap(), kept);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test(flavor = "multi_thread")]

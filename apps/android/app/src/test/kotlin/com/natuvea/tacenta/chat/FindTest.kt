@@ -54,10 +54,18 @@ class FindTest {
             around("We are going to the lake on Sunday w. José and co", "jose"))
     }
 
+    @Test fun onlyALittleOfAVeryLongMessageIsShown() {
+        val words = (0 until 16_000).joinToString(" ") { "word$it" }
+        assertEquals(200, around(words, "w").length)
+        assertEquals(201, around(words, "word9000").length)
+        assertEquals(true, around(words, "word15999").endsWith("word15999"))
+    }
+
     @Test fun theWordsFoundAreMarked() {
         assertEquals(listOf(0..3, 9..12), matches("Caf\u00e9 and CAFE", " cafe"))
         // An accent written as a letter of its own belongs to the words.
         assertEquals(listOf(0..3), matches("Cafe\u0301!", "cafe").map { it.first..it.last })
+        assertEquals("one after the other", listOf(0..1, 2..3), matches("aaaaa", "aa"))
         assertEquals(emptyList<IntRange>(), matches("hello", "bye"))
         assertEquals(emptyList<IntRange>(), matches("hello", " "))
     }

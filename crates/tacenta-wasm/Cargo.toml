@@ -48,8 +48,11 @@ tokio = { version = "1", features = ["sync", "io-util"] }
 # getrandom 0.3.4; no `--cfg` is needed).
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
+# To sign a phone's request to delete its account, in the harness only.
+tacenta-core = { workspace = true, optional = true }
+rand = { version = "0.9", optional = true }
 
 [features]
 # Tenant creation through the carriage, for the head's own end-to-end test
 # against a local server; not part of the published package.
-harness = ["tacenta-client/test-signer"]
+harness = ["tacenta-client/test-signer", "dep:tacenta-core", "dep:rand"]

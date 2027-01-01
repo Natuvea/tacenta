@@ -9,8 +9,10 @@ import Foundation
     public static let shared = UIApplication()
     public var applicationState = State.active
     public var isProtectedDataAvailable = true
-    public func registerForRemoteNotifications() {}
-    public func unregisterForRemoteNotifications() {}
+    /// Each time the app asked Apple for wakes (true) or for none (false).
+    public private(set) var registrations: [Bool] = []
+    public func registerForRemoteNotifications() { registrations.append(true) }
+    public func unregisterForRemoteNotifications() { registrations.append(false) }
     public func beginBackgroundTask(withName: String?, expirationHandler: (() -> Void)?) -> UIBackgroundTaskIdentifier { .invalid }
     public func endBackgroundTask(_ id: UIBackgroundTaskIdentifier) {}
 }

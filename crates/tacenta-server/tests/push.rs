@@ -3,12 +3,13 @@
 //! for it while it has no connection wakes it once, with the same bytes
 //! every time, until it connects or 15 minutes pass; off, a list that no
 //! longer names it, 60 days without a refresh or the push service saying
-//! the token is gone each drop the token; and tokens outlive a restart.
+//! the token is gone each drop the token; tokens outlive a restart; and a
+//! wake that did not go is tried once more, on paused time and no sockets.
 
 use rand::TryRngCore as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tacenta_accounts::AccountResponse;
 use tacenta_core::crypto::{CryptoProvider, DefaultProvider};
 use tacenta_devicelist::{
@@ -16,11 +17,14 @@ use tacenta_devicelist::{
 };
 use tacenta_relay::{DeviceAddr, Request, Response, decode_response, encode_request};
 use tacenta_server::push::{
-    APNS_BODY, Platform, PushSink, PushToken, Sent, TOKEN_LIFE_SECS, WAKE_AGAIN_SECS,
+    APNS_BODY, Platform, PushSink, PushToken, PushWaker, RETRY_SECS, Sent, TOKEN_LIFE_SECS,
+    WAKE_AGAIN_SECS,
 };
 use tacenta_server::push_http::Recording;
 use tacenta_server::{Config, Server};
-use tacenta_transport::{AccountConnection, Connection, ProvisionConnection, ProvisionOutcome};
+use tacenta_transport::{
+    AccountConnection, Connection, ProvisionConnection, ProvisionOutcome, Waker as _,
+};
 use tacenta_wire::{Envelope, Kind};
 
 const PASSWORD: &str = "hunter2!!";
@@ -434,6 +438,40 @@ async fn the_persons_own_computer_does_not_wake_the_phone() {
     w.stop().await;
 }
 
+/// The phone gave its token as the network went silent, connected again and
+/// turned alerts off. What the first connection still held arrives after
+/// that, or after the second is gone too: it does not turn them on again.
+#[tokio::test]
+async fn a_token_that_arrives_late_does_not_turn_alerts_on_again() {
+    let w = world(None).await;
+    let (phone, phone_p) = (&w.phone.0, &w.phone.1);
+    let connect = || Connection::connect_as(w.relay, phone, sign(phone_p));
+    let on = encode_request(&Request::SetPush {
+        push: Some(apple(1)),
+    });
+    let off = encode_request(&Request::SetPush { push: None });
+    for second_open in [true, false] {
+        let mut first = connect().await.unwrap();
+        first.request(&on).await.unwrap();
+        assert!(w.server_push.holds(phone));
+        let mut second = connect().await.unwrap();
+        second.request(&off).await.unwrap();
+        assert!(!w.server_push.holds(phone));
+        if !second_open {
+            second.close().await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let late = first.request(&on).await;
+        assert!(!w.server_push.holds(phone), "on again by itself");
+        assert_eq!(
+            late.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "the connection ends"
+        );
+    }
+    w.stop().await;
+}
+
 #[tokio::test]
 async fn a_token_is_dropped_when_off_stale_unlisted_or_gone() {
     let w = world(None).await;
@@ -512,4 +550,159 @@ async fn tokens_outlive_a_restart() {
         .unwrap();
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A push service that answers after 2 seconds and fails its first
+/// `failures` wakes; how many it got.
+struct Failing {
+    failures: usize,
+    asked: AtomicUsize,
+}
+
+impl PushSink for Failing {
+    fn send<'a>(
+        &'a self,
+        _token: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Sent> + Send + 'a>> {
+        Box::pin(async move {
+            let failed = self.asked.fetch_add(1, Ordering::SeqCst) < self.failures;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if failed {
+                Sent::Failed
+            } else {
+                Sent::Delivered
+            }
+        })
+    }
+}
+
+impl Failing {
+    /// How many wakes it got, `secs` from now.
+    async fn asked_after(&self, secs: u64) -> usize {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// Alice's phone with its token set, and a push service that fails its first
+/// `failures` wakes.
+fn phone_and_failing(failures: usize) -> (PushWaker, DeviceAddr, Arc<Failing>) {
+    let mut rng = rand::rngs::OsRng.unwrap_err();
+    let p = DefaultProvider::generate("acme/alice", 1, &mut rng).unwrap();
+    let phone = DeviceAddr::new("acme/alice", 1);
+    let mut directory = tacenta_directory::Directory::new();
+    directory.register(&phone, CryptoProvider::identity_key(&p).to_vec(), vec![1]);
+    assert!(directory.set_list("acme/alice", list("acme/alice", 1, 10, &p, None)));
+    let push = PushWaker::new(Arc::new(std::sync::Mutex::new(directory)));
+    let start = tokio::time::Instant::now();
+    push.set_clock(Arc::new(move || 1_000_000 + start.elapsed().as_secs()));
+    let sink = Arc::new(Failing {
+        failures,
+        asked: AtomicUsize::new(0),
+    });
+    push.set_sink(Platform::Apple, Some(sink.clone()));
+    assert!(push.set_push(&phone, Some(apple(1))));
+    (push, phone, sink)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wake_that_failed_is_tried_once_more() {
+    let (push, phone, sink) = phone_and_failing(1);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(RETRY_SECS).await, 1);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(1).await, 1, "the retry is still to come");
+    assert_eq!(sink.asked_after(2).await, 2);
+    // That one went, so the phone counts as woken.
+    assert_eq!(sink.asked_after(5).await, 2);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(100).await, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_wake_that_failed_twice_the_next_message_tries_again() {
+    let (push, phone, sink) = phone_and_failing(2);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(100).await, 2, "tried twice");
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(100).await, 3);
+
+    // The phone connected during the second try, and was woken anew: that
+    // wake still counts when the try fails.
+    let (push, phone, sink) = phone_and_failing(2);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(RETRY_SECS + 3).await, 2);
+    push.connected(&phone);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(10).await, 3);
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(100).await, 3, "woken twice");
+}
+
+/// A phone that connected, gave its token again, turned push off or was
+/// deleted is not woken by a retry, whether the first try had failed by then
+/// (3 seconds) or not (1 second).
+#[tokio::test(start_paused = true)]
+async fn a_phone_that_came_back_is_not_woken_by_a_retry() {
+    let came_back: [fn(&PushWaker, &DeviceAddr); 4] = [
+        |push, phone| push.connected(phone),
+        |push, phone| assert!(push.set_push(phone, Some(apple(1)))),
+        |push, phone| assert!(push.set_push(phone, None)),
+        |push, phone| push.remove_user(&phone.user),
+    ];
+    for back in came_back {
+        for secs in [1, 3] {
+            let (push, phone, sink) = phone_and_failing(1);
+            push.wake(&phone);
+            assert_eq!(sink.asked_after(secs).await, 1);
+            back(&push, &phone);
+            assert_eq!(sink.asked_after(100).await, 1, "{secs}");
+        }
+    }
+
+    // Woken in the same second under a new token: the old one is not tried
+    // again.
+    let (push, phone, sink) = phone_and_failing(1);
+    push.wake(&phone);
+    assert!(push.set_push(&phone, Some(apple(2))));
+    push.wake(&phone);
+    assert_eq!(sink.asked_after(100).await, 2);
+}
+
+/// An answer that the token is gone, arriving after the phone gave another,
+/// does not drop the new one.
+#[tokio::test(start_paused = true)]
+async fn a_late_gone_keeps_the_new_token() {
+    struct SlowGone;
+    impl PushSink for SlowGone {
+        fn send<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Sent> + Send + 'a>> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                Sent::Gone
+            })
+        }
+    }
+    let (push, phone, _) = phone_and_failing(0);
+    push.set_sink(Platform::Apple, Some(Arc::new(SlowGone)));
+    push.wake(&phone);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(push.set_push(&phone, Some(apple(2))));
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(push.holds(&phone));
+}
+
+/// However often a phone connects and then fails to be woken, one retry
+/// waits.
+#[tokio::test(start_paused = true)]
+async fn at_most_one_retry_waits_for_a_phone() {
+    let (push, phone, sink) = phone_and_failing(5);
+    for n in 1..=5 {
+        push.connected(&phone);
+        push.wake(&phone);
+        assert_eq!(sink.asked_after(3).await, n);
+    }
+    assert_eq!(sink.asked_after(100).await, 6);
 }

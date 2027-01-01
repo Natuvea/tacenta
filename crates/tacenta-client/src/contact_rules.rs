@@ -10,7 +10,7 @@
 //!
 //! The records are kept in the sealed state, encrypted like the inbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tacenta_core::crypto::IdentityEc;
 use tacenta_devicelist::{
@@ -107,7 +107,9 @@ pub(crate) struct Contacts {
     /// trusts it. Saved.
     pub(crate) notes: BTreeMap<String, CheckNote>,
     /// On a phone: the device number of the computer it linked, so it can
-    /// send it the records (decision 0162, increment 9). Saved.
+    /// send it the records (decision 0162, increment 9). In the records,
+    /// and on a computer: the number of the records, which only goes up
+    /// (decision 0176). Computers before that skip it. Saved.
     pub(crate) own_computer: Option<u32>,
     /// The handover that moved the account to this device's list, carried
     /// with the list until each friend holds it (decision 0162, increment
@@ -121,6 +123,15 @@ pub(crate) struct Contacts {
     /// person backs it up (increment 14b). Saved, inside the encrypted
     /// state; never copied to the other device.
     pub(crate) kept_card: Option<KeptCard>,
+    /// On a phone: the checked people its person blocked (decision 0176).
+    /// Treated as nobody checked: nothing is sent to them and nothing of
+    /// theirs is opened. Saved; the computer is not told of them at all.
+    blocked: BTreeSet<String>,
+    /// On a phone: its person asked to delete the account, and no answer has
+    /// said yet whether it was (decision 0177). Only then does the server's
+    /// word that the account is deleted wipe this phone. Saved; the computer
+    /// is not told.
+    pub(crate) deleting: bool,
 }
 
 /// The seed of a card not yet backed up. Wiped when dropped; never shown
@@ -307,6 +318,9 @@ impl Contacts {
         if let Some(own) = self.own_contact(user, clk) {
             return Some(own.current(clk));
         }
+        if self.is_blocked(user) {
+            return Some(Vec::new());
+        }
         self.held.get(user).map(|h| h.contact.current(clk))
     }
 
@@ -320,19 +334,59 @@ impl Contacts {
         Contact::of_check(own.clone(), clk).ok()
     }
 
-    /// The records a phone copies to its computer: every checked person,
-    /// the call-check runs and the notes, and the phone's own list. Not the
-    /// computer's number, which only the phone needs.
-    pub(crate) fn records(&self) -> Option<Vec<u8>> {
-        Contacts {
+    /// The records a phone copies to its computer, or hands to a new phone,
+    /// under `number`: every checked person, the call-check runs and the
+    /// notes, and the phone's own list. A blocked person is left out, so a
+    /// computer of any version drops what they send and sends them nothing
+    /// (decision 0176). Their call-check runs stay in, as when forgotten.
+    pub(crate) fn records(&self, number: u32) -> Option<Vec<u8>> {
+        let mut out = Contacts {
             own: self.own.clone(),
             own_stored: self.own_stored,
             held: self.held.clone(),
             call_runs: self.call_runs.clone(),
             notes: self.notes.clone(),
+            own_computer: Some(number),
             ..Contacts::default()
+        };
+        for user in &self.blocked {
+            out.held.remove(user);
+            out.notes.remove(user);
         }
-        .encode()
+        out.encode()
+    }
+
+    /// Block a checked person, and let go of what waits for them. `false`
+    /// if nobody checked them.
+    pub(crate) fn block(&mut self, user: &str) -> bool {
+        if !self.held.contains_key(user) {
+            return false;
+        }
+        self.waiting.remove(user);
+        self.blocked.insert(user.to_owned());
+        true
+    }
+
+    /// Forget a checked person: from now on nobody checked them. Their
+    /// call-check runs stay, or forgetting them would give a server in the
+    /// middle new chances. `false` if nobody checked them.
+    pub(crate) fn forget(&mut self, user: &str) -> bool {
+        self.waiting.remove(user);
+        self.notes.remove(user);
+        self.blocked.remove(user);
+        self.their_view.remove(user);
+        self.claimed.remove(user);
+        self.held.remove(user).is_some()
+    }
+
+    /// Undo [`block`](Self::block): they are checked as they were.
+    pub(crate) fn unblock(&mut self, user: &str) {
+        self.blocked.remove(user);
+    }
+
+    /// Whether this phone's person blocked `user`.
+    pub(crate) fn is_blocked(&self, user: &str) -> bool {
+        self.blocked.contains(user)
     }
 
     /// The handover to attach with the own list: the held one, while the
@@ -347,8 +401,8 @@ impl Contacts {
     /// On a new phone (increment 12): take the records the old phone sent,
     /// once this device's own list is the one the handover published. Its
     /// checked people, runs and notes replace this device's; the old
-    /// phone's list in them is not taken. `false` if they do not read, or
-    /// are for another account or another key than the one handed over.
+    /// phone's list in them is not taken. `false` if they do not read, or are
+    /// for another account or another key than the one handed over.
     pub(crate) fn adopt_moved_records(&mut self, bytes: &[u8], old_key: &[u8; 33]) -> bool {
         let Some(theirs) = Contacts::decode(bytes) else {
             return false;
@@ -375,8 +429,9 @@ impl Contacts {
     /// at a higher version, with the held card, still naming `me` as the
     /// computer; otherwise the held list stays. A new card comes only from
     /// the directory's record, where the old card's signature is checked
-    /// (increment 14). `false` if the records do not read or are for
-    /// another account.
+    /// (increment 14). `false` if the records do not read, are for another
+    /// account, or are older than those taken last: a server that kept some
+    /// back can't bring a blocked person back with them (decision 0176).
     pub(crate) fn adopt_records(&mut self, bytes: &[u8], me: &IdentityEc) -> bool {
         use tacenta_devicelist::Role;
         let Some(theirs) = Contacts::decode(bytes) else {
@@ -392,9 +447,11 @@ impl Contacts {
         let same_account = b.account == held.body.account
             && b.user == held.body.user
             && b.deployment == held.body.deployment;
-        if !same_account {
+        // `None`, from an earlier phone, comes before every number.
+        if !same_account || theirs.own_computer < self.own_computer {
             return false;
         }
+        self.own_computer = theirs.own_computer;
         if b.version > held.body.version
             // Read, the list is signed by the key it names (`decode`):
             // so by the held key.
@@ -409,6 +466,8 @@ impl Contacts {
         self.held = theirs.held;
         self.call_runs = theirs.call_runs;
         self.notes = theirs.notes;
+        let held = &self.held;
+        self.waiting.retain(|user, _| held.contains_key(user));
         true
     }
 
@@ -423,9 +482,11 @@ impl Contacts {
         if let Some(own) = self.own_contact(user, clk) {
             return own.talks_with(clk, key);
         }
-        self.held
-            .get(user)
-            .is_some_and(|h| h.contact.talks_with(clk, key))
+        !self.is_blocked(user)
+            && self
+                .held
+                .get(user)
+                .is_some_and(|h| h.contact.talks_with(clk, key))
     }
 
     /// The other device of this person, by this device's own stored list:
@@ -543,11 +604,23 @@ impl Contacts {
         }
         // Then the linked computer's number: `0`, or `1` and a u32. A
         // record written before this part ends here, and reads as none.
+        // With anyone blocked the tag is 2 more, and a count of them and
+        // each name follow the number (decision 0176). While the account is
+        // being deleted it is 4 more, with nothing after (decision 0177).
+        let blocked = if self.blocked.is_empty() { 0 } else { 2 };
+        let flags = blocked | if self.deleting { 4 } else { 0 };
         match self.own_computer {
-            None => out.push(0),
+            None => out.push(flags),
             Some(d) => {
-                out.push(1);
+                out.push(flags | 1);
                 out.extend_from_slice(&d.to_be_bytes());
+            }
+        }
+        if !self.blocked.is_empty() {
+            out.extend_from_slice(&u32::try_from(self.blocked.len()).ok()?.to_be_bytes());
+            for user in &self.blocked {
+                out.push(u8::try_from(user.len()).ok()?);
+                out.extend_from_slice(user.as_bytes());
             }
         }
         // Only for someone still checked: records taken from the phone may
@@ -675,13 +748,30 @@ impl Contacts {
             }
         }
         let mut own_computer = None;
+        let mut blocked = BTreeSet::new();
+        let mut deleting = false;
         if !b.is_empty() {
-            match take(&mut b, 1)?[0] {
-                0 => {}
-                1 => {
-                    own_computer = Some(u32::from_be_bytes(take(&mut b, 4)?.try_into().ok()?));
+            let tag = take(&mut b, 1)?[0];
+            if tag > 7 {
+                return None;
+            }
+            deleting = tag & 4 != 0;
+            if tag & 1 != 0 {
+                own_computer = Some(u32::from_be_bytes(take(&mut b, 4)?.try_into().ok()?));
+            }
+            if tag & 2 != 0 {
+                let n = u32::from_be_bytes(take(&mut b, 4)?.try_into().ok()?);
+                if n == 0 || n as usize > held.len() {
+                    return None;
                 }
-                _ => return None,
+                for _ in 0..n {
+                    let len = take(&mut b, 1)?[0] as usize;
+                    let user = std::str::from_utf8(take(&mut b, len)?).ok()?.to_owned();
+                    // Only someone checked, once each.
+                    if !held.contains_key(&user) || !blocked.insert(user) {
+                        return None;
+                    }
+                }
             }
         }
         let mut own_handover = None;
@@ -747,6 +837,8 @@ impl Contacts {
             own_handover,
             waiting,
             kept_card,
+            blocked,
+            deleting,
             ..Contacts::default()
         })
     }
@@ -830,6 +922,97 @@ mod tests {
         l.body.account_key = key.public();
         l.sig = key.sign(Label::List, &l.body.encode().unwrap()).unwrap();
         l
+    }
+
+    /// Whom this phone blocked round-trips with and without a computer, is
+    /// not in the records, and reads only as written; with nobody blocked
+    /// the bytes are as before.
+    #[test]
+    fn the_blocked_round_trip_and_stay_on_the_phone() {
+        for own_computer in [None, Some(7)] {
+            let mut c = Contacts {
+                own: Some(own()),
+                own_stored: true,
+                own_computer,
+                ..Contacts::default()
+            };
+            c.check(signed("acme/bob"), 29_000_000).unwrap();
+            c.check(signed("acme/carol"), 29_000_000).unwrap();
+            let before = c.encode().unwrap();
+            assert!(!c.block("acme/dave"));
+            assert!(c.wait("acme/bob", [1; 16], b"hi"));
+            assert!(c.block("acme/bob"));
+            assert!(c.waiting.is_empty());
+            let bytes = c.encode().unwrap();
+            let mut back = Contacts::decode(&bytes).unwrap();
+            assert_eq!(back, c);
+            let bob = own().body.devices[0].ident;
+            assert!(!back.accepts("acme/bob", &bob, 29_000_000));
+            assert!(back.accepts("acme/carol", &bob, 29_000_000));
+            assert_eq!(back.current("acme/bob", 29_000_000), Some(vec![]));
+            back.call_runs.insert("acme/bob".into(), 2);
+            let records = Contacts::decode(&back.records(1).unwrap()).unwrap();
+            assert_eq!(records.call_runs, back.call_runs, "no new guesses");
+            assert!(records.contact("acme/bob").is_none() && records.blocked.is_empty());
+            assert!(records.contact("acme/carol").is_some());
+            for cut in before.len()..bytes.len() {
+                assert!(Contacts::decode(&bytes[..cut]).is_none(), "cut at {cut}");
+            }
+            // The same name twice, a name nobody checked, and a new tag.
+            let at = before.len() - own_computer.map_or(1, |_| 5);
+            assert_eq!(bytes[at], if own_computer.is_some() { 3 } else { 2 });
+            let mut unknown = bytes.clone();
+            *unknown.last_mut().unwrap() = b'x';
+            let mut twice = bytes.clone();
+            let count = before.len() + 3;
+            twice[count] = 2;
+            twice.extend_from_slice(&bytes[before.len() + 4..]);
+            let mut tag = before.clone();
+            tag[at] = 8;
+            for bad in [unknown, twice, tag] {
+                assert!(Contacts::decode(&bad).is_none());
+            }
+            c.unblock("acme/bob");
+            assert_eq!(c.encode().unwrap(), before);
+            // Forgotten, only the call-check runs stay.
+            c.call_runs.insert("acme/bob".into(), 2);
+            assert!(c.block("acme/bob") && c.forget("acme/bob") && !c.forget("acme/bob"));
+            let back = Contacts::decode(&c.encode().unwrap()).unwrap();
+            assert!(back.contact("acme/bob").is_none() && !back.is_blocked("acme/bob"));
+            assert_eq!(back.call_runs.get("acme/bob"), Some(&2));
+        }
+    }
+
+    /// That the account is being deleted round-trips beside a computer and
+    /// people blocked, and is not in the records; without it the bytes are as
+    /// before, which an SDK that does not know of it reads.
+    #[test]
+    fn a_deletion_under_way_round_trips_and_stays_on_the_phone() {
+        for (own_computer, blocks) in [(None, false), (Some(7), false), (Some(7), true)] {
+            let mut c = Contacts {
+                own: Some(own()),
+                own_stored: true,
+                own_computer,
+                ..Contacts::default()
+            };
+            c.check(signed("acme/bob"), 29_000_000).unwrap();
+            assert!(!blocks || c.block("acme/bob"));
+            let before = c.encode().unwrap();
+            assert!(!Contacts::decode(&before).unwrap().deleting);
+            c.deleting = true;
+            let bytes = c.encode().unwrap();
+            assert_eq!(Contacts::decode(&bytes).unwrap(), c);
+            assert_eq!(bytes.len(), before.len());
+            let changed: Vec<_> = (0..bytes.len())
+                .filter(|&i| bytes[i] != before[i])
+                .collect();
+            assert_eq!(changed.len(), 1);
+            assert_eq!(bytes[changed[0]], before[changed[0]] | 4);
+            let records = Contacts::decode(&c.records(1).unwrap()).unwrap();
+            assert!(!records.deleting);
+            c.deleting = false;
+            assert_eq!(c.encode().unwrap(), before);
+        }
     }
 
     /// Test 3 of sent copies: only the device of the other role is this
@@ -947,7 +1130,7 @@ mod tests {
                 ..Contacts::default()
             };
             phone.check(signed("acme/bob"), 29_000_001).unwrap();
-            phone.records().unwrap()
+            phone.records(5).unwrap()
         };
         for (why, list) in [
             ("another key", alice(3, true, 6)),
@@ -958,7 +1141,27 @@ mod tests {
             assert_eq!(computer.own.as_ref(), Some(&held), "{why}");
         }
         assert_eq!(computer.users().collect::<Vec<_>>(), vec!["acme/bob"]);
-        assert_eq!(computer.own_computer, None, "the phone keeps that");
+        // Older records, or ones with no number, are not taken again.
+        let older = |number| {
+            let mut c = computer.clone();
+            c.own_computer = number;
+            c.held.clear();
+            c.encode().unwrap()
+        };
+        for number in [Some(4), None] {
+            assert!(!computer.clone().adopt_records(&older(number), &COMPUTER));
+        }
+        assert!(computer.clone().adopt_records(&older(Some(5)), &COMPUTER));
+        let kept = Contacts::decode(&computer.encode().unwrap()).unwrap();
+        assert!(
+            !kept.clone().adopt_records(&older(Some(4)), &COMPUTER),
+            "after a restart"
+        );
+        // What waits for someone they no longer name goes.
+        let mut waits = computer.clone();
+        assert!(waits.wait("acme/bob", [1; 16], b"hi"));
+        assert!(waits.adopt_records(&older(Some(6)), &COMPUTER));
+        assert!(waits.waiting.is_empty());
         assert!(computer.adopt_records(&records(alice(3, true, 7)), &COMPUTER));
         assert_eq!(computer.own.as_ref().unwrap().body.version, 3);
         // Records for another account, or that do not read, change nothing.
@@ -988,7 +1191,7 @@ mod tests {
         assert_eq!(back.waiting, c.waiting);
         assert_eq!(back.waiting["acme/bob"][1].id, [1; 16]);
         // Not in what a phone copies to its computer.
-        let copied = Contacts::decode(&c.records().unwrap()).unwrap();
+        let copied = Contacts::decode(&c.records(1).unwrap()).unwrap();
         assert!(copied.waiting.is_empty());
         // Kept for someone no longer checked: not saved.
         let mut gone = c.clone();
@@ -1028,7 +1231,7 @@ mod tests {
         let bytes = c.encode().unwrap();
         assert_eq!(Contacts::decode(&bytes).unwrap().kept_card, card);
         assert!(
-            Contacts::decode(&c.records().unwrap())
+            Contacts::decode(&c.records(1).unwrap())
                 .unwrap()
                 .kept_card
                 .is_none()
@@ -1124,7 +1327,7 @@ mod tests {
                 ..Contacts::default()
             };
             c.check(signed("acme/bob"), 0).unwrap();
-            c.records().unwrap()
+            c.records(9).unwrap()
         };
         // Signed again under its own key, since records with a list its key
         // did not sign do not read at all.

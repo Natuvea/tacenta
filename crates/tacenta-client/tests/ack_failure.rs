@@ -6,11 +6,13 @@
 //! has dropped the message), the next poll returns nothing more and the
 //! session continues.
 //!
-//! A proxy between the receiving client and the relay injects the failure.
+//! A resend that fails must not hold back the others that are due.
+//!
+//! A proxy between the client and the relay injects the failure.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 use tacenta_client::{Config as ClientConfig, DefaultClient};
 use tacenta_relay::{Request, decode_request};
@@ -18,9 +20,15 @@ use tacenta_server::{Config, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Where the proxy breaks the connection on the first acknowledgement.
+/// Where the proxy breaks the connection.
 #[derive(Clone, Copy)]
 enum Fault {
+    /// Close before forwarding the first message sent.
+    FirstSend,
+    /// Close before forwarding any message, on every connection.
+    EverySend,
+    /// The same, but the first one is held and never answered.
+    HeldSend,
     /// Close before forwarding the acknowledgement: the relay never sees it.
     BeforeAck,
     /// Forward the acknowledgement, then close before its response reaches the
@@ -58,13 +66,19 @@ fn server_config() -> Config {
     }
 }
 
-/// A frame-aware proxy to `relay` that breaks the first connection carrying an
-/// acknowledgement, at the point `fault` names. Later connections pass through.
-async fn faulty_proxy(relay: SocketAddr, fault: Fault) -> (SocketAddr, Arc<AtomicU8>) {
+/// A frame-aware proxy to `relay` that breaks the first connection carrying
+/// what `fault` names, or every one. Later connections pass through. The last
+/// value counts the messages sent on to the relay.
+async fn faulty_proxy(
+    relay: SocketAddr,
+    fault: Fault,
+) -> (SocketAddr, Arc<AtomicU8>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(AtomicU8::new(ARMED));
     let shared = state.clone();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let counted = sends.clone();
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
@@ -72,6 +86,7 @@ async fn faulty_proxy(relay: SocketAddr, fault: Fault) -> (SocketAddr, Arc<Atomi
             };
             let upstream = TcpStream::connect(relay).await.unwrap();
             let state = shared.clone();
+            let sends = counted.clone();
             tokio::spawn(async move {
                 let (mut cr, mut cw) = client.into_split();
                 let (mut sr, mut sw) = upstream.into_split();
@@ -82,11 +97,22 @@ async fn faulty_proxy(relay: SocketAddr, fault: Fault) -> (SocketAddr, Arc<Atomi
                             let len = cr.read_u32().await?;
                             let mut frame = vec![0; len as usize];
                             cr.read_exact(&mut frame).await?;
-                            let is_ack =
-                                matches!(decode_request(&frame), Some(Request::Ack { .. }));
-                            if is_ack && state.load(Ordering::SeqCst) == ARMED {
+                            let request = decode_request(&frame);
+                            let is_send = matches!(request, Some(Request::Send { .. }));
+                            let broken = match fault {
+                                Fault::FirstSend | Fault::EverySend => is_send,
+                                _ => matches!(request, Some(Request::Ack { .. })),
+                            };
+                            if is_send && matches!(fault, Fault::HeldSend) {
+                                if state.swap(SPENT, Ordering::SeqCst) == ARMED {
+                                    std::future::pending::<()>().await;
+                                }
+                                return Ok(());
+                            }
+                            if broken && state.load(Ordering::SeqCst) == ARMED {
                                 match fault {
-                                    Fault::BeforeAck => {
+                                    Fault::EverySend => return Ok(()),
+                                    Fault::FirstSend | Fault::HeldSend | Fault::BeforeAck => {
                                         state.store(SPENT, Ordering::SeqCst);
                                         return Ok::<(), std::io::Error>(());
                                     }
@@ -97,6 +123,7 @@ async fn faulty_proxy(relay: SocketAddr, fault: Fault) -> (SocketAddr, Arc<Atomi
                             }
                             sw.write_u32(len).await?;
                             sw.write_all(&frame).await?;
+                            sends.fetch_add(is_send as usize, Ordering::SeqCst);
                         }
                     }
                 };
@@ -131,7 +158,7 @@ async fn faulty_proxy(relay: SocketAddr, fault: Fault) -> (SocketAddr, Arc<Atomi
             });
         }
     });
-    (addr, state)
+    (addr, state, sends)
 }
 
 async fn message_survives(fault: Fault, tag: &str) {
@@ -139,7 +166,7 @@ async fn message_survives(fault: Fault, tag: &str) {
     let directory = server.directory_addr().unwrap();
     let relay = server.relay_addr().unwrap();
     let service = tokio::spawn(server.serve());
-    let (proxied, state) = faulty_proxy(relay, fault).await;
+    let (proxied, state, _) = faulty_proxy(relay, fault).await;
 
     let mut alice = DefaultClient::connect(&ClientConfig {
         directory,
@@ -214,4 +241,89 @@ async fn a_lost_acknowledgement_response_does_not_lose_the_message() {
     )
     .await
     .expect("completes");
+}
+
+/// Alice, restored from a state with three messages due again, on a network
+/// with `fault`. Bob has sent her one meanwhile.
+async fn three_due_again(
+    fault: Fault,
+    tag: &str,
+) -> (DefaultClient, Arc<AtomicU8>, Arc<AtomicUsize>) {
+    let server = Server::bind(&server_config()).await.unwrap();
+    let relay = server.relay_addr().unwrap();
+    let directory = server.directory_addr().unwrap();
+    let config = |name: &str, relay| ClientConfig {
+        directory,
+        relay,
+        user: format!("+{tag}-{name}"),
+        device: 1,
+    };
+    tokio::spawn(server.serve());
+    let (proxied, state, sends) = faulty_proxy(relay, fault).await;
+
+    let mut alice = DefaultClient::connect(&config("alice", relay))
+        .await
+        .unwrap();
+    let mut bob = DefaultClient::connect(&config("bob", relay)).await.unwrap();
+    for text in [b"one", b"two", b"six"] {
+        alice.send(bob.address(), text).await.unwrap();
+    }
+    // After a restore every message not confirmed is due at the first poll.
+    let saved = alice.export_state().await.unwrap();
+    bob.send(alice.address(), b"hello").await.unwrap();
+    drop(alice);
+    let alice = DefaultClient::connect_with_state(&config("alice", proxied), &saved)
+        .await
+        .unwrap();
+    (alice, state, sends)
+}
+
+/// The first one's request fails. All three go with the next polls: the
+/// relay has none of them, so none waits longer for the failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_resend_does_not_hold_back_the_others() {
+    let (mut alice, state, sends) = three_due_again(Fault::FirstSend, "first").await;
+    let two_polls = async {
+        for _ in 0..2 {
+            let _ = alice.drain().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), two_polls)
+        .await
+        .expect("completes");
+    assert_eq!(state.load(Ordering::SeqCst), SPENT, "the first one failed");
+    // The three, and the receipt for what Bob sent.
+    assert_eq!(sends.load(Ordering::SeqCst), 4, "all of them went");
+}
+
+/// Every resend fails, as large ones do on a slow network. What waits for
+/// this device arrives with the first poll all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_resends_do_not_hold_back_what_arrives() {
+    let (mut alice, _, sends) = three_due_again(Fault::EverySend, "every").await;
+    let got = tokio::time::timeout(Duration::from_secs(30), alice.drain())
+        .await
+        .expect("completes")
+        .unwrap();
+    assert_eq!(got.len(), 1, "one message waited");
+    assert_eq!(got[0].plaintext, b"hello");
+    assert_eq!(sends.load(Ordering::SeqCst), 0, "no resend got through");
+}
+
+/// The app is left during a resend, and the connection closed. The next poll
+/// starts on a dead connection, so its first try fetches nothing. What waits
+/// arrives with its second.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_cut_by_leaving_does_not_hold_back_what_arrives() {
+    let (mut alice, state, _) = three_due_again(Fault::HeldSend, "held").await;
+    let cut = tokio::time::timeout(Duration::from_millis(300), alice.drain()).await;
+    assert!(cut.is_err(), "it waits for the resend's answer");
+    assert_eq!(state.load(Ordering::SeqCst), SPENT, "a resend was held");
+    alice.close_relay().await;
+    let got = tokio::time::timeout(Duration::from_secs(10), alice.drain())
+        .await
+        .expect("completes")
+        .unwrap();
+    assert_eq!(got.len(), 1, "one message waited");
+    assert_eq!(got[0].plaintext, b"hello");
 }

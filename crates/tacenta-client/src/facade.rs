@@ -13,11 +13,13 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
 
 use crate::content::{self, Content};
+use crate::deletion::{Asking, Proof};
 use crate::dial::{self, Net, Online};
 use crate::tenant::TenantHandle;
 use crate::{
     CallOutcome, DefaultClient, DirResponse, Error, Result, SecureStore, StateSink, sleep,
 };
+use tacenta_core::crypto::DefaultProvider;
 
 /// A device's address: the user's handle (for example `acme/alice`) and
 /// the device number.
@@ -55,6 +57,17 @@ pub struct Tenant {
 pub struct KeepState {
     pub sink: Arc<dyn StateSink>,
     pub store: Arc<dyn SecureStore + Send + Sync>,
+}
+
+impl KeepState {
+    /// Whether the SDK wiped what is kept here: the account was deleted from
+    /// this phone or moved to another, or this computer signed out. For an app
+    /// that stopped just after [`Devices::delete_account`] and must know, when
+    /// it starts again, whether to clear its own chats.
+    pub fn is_wiped(&self) -> Result<bool> {
+        let kept = self.sink.load().map_err(Error::StateSink)?;
+        Ok(kept.is_some_and(|state| crate::is_signed_out_state(&state)))
+    }
 }
 
 impl Tenant {
@@ -320,6 +333,12 @@ impl Tenant {
     /// was not finished, call [`resume_sign_up`](Self::resume_sign_up);
     /// otherwise the 13 words bring the account here
     /// ([`recover_on_this_phone`](Self::recover_on_this_phone)).
+    ///
+    /// `accountDeleted` if the account was deleted. If this phone had asked
+    /// for it and the answer never came, `keep` is wiped first
+    /// ([`KeepState::is_wiped`]); if not, nothing kept here changes. If the
+    /// phone had asked and the server could not say whether the account was
+    /// deleted, this is `network` or `serverFailure`: sign in again later.
     pub async fn sign_in(&self, username: &str, keep: KeepState) -> Result<Client> {
         let client = self.sign_in_on(username, "", Some(keep), 0).await?;
         let mut engine = client.inner.engine.lock().await;
@@ -327,6 +346,35 @@ impl Tenant {
         engine.take_published_list().await?;
         drop(engine);
         Ok(client)
+    }
+
+    /// For the other account an app keeps on this phone, which has no client
+    /// open: as [`Devices::app_opened`], from what `keep` holds. Nothing else
+    /// happens: it connects to nothing but the service that answers, takes no
+    /// messages, and changes neither what is kept nor the store's counter.
+    /// `signInRefused` if `keep` holds no phone the account's list names.
+    pub async fn app_opened(&self, username: &str, keep: &KeepState) -> Result<bool> {
+        self.asking(username, keep)?.opened().await
+    }
+
+    /// For the other account an app keeps on this phone: as
+    /// [`Devices::deletion_notice_shown`], in the way
+    /// [`app_opened`](Self::app_opened) does it.
+    pub async fn deletion_notice_shown(&self, username: &str, keep: &KeepState) -> Result<()> {
+        self.asking(username, keep)?.notice_shown().await
+    }
+
+    fn asking(&self, username: &str, keep: &KeepState) -> Result<Asking<DefaultProvider>> {
+        let state = keep.sink.load().map_err(Error::StateSink)?;
+        let Some(state) =
+            state.filter(|s| !crate::is_pending_identity(s) && !crate::is_signed_out_state(s))
+        else {
+            return Err(Error::Account(
+                tacenta_accounts::AccountResponse::SignInRefused,
+            ));
+        };
+        let (asking, _) = self.handle.asking_kept(username, &state, &*keep.store)?;
+        Ok(asking)
     }
 
     /// A move starts by replacing what is kept, which may be the only copy
@@ -348,6 +396,7 @@ impl Tenant {
             }
             Err(e) => match e.kind() {
                 crate::ErrorKind::Network
+                | crate::ErrorKind::AccountDeleted
                 | crate::ErrorKind::Discovery
                 | crate::ErrorKind::RateLimited
                 | crate::ErrorKind::ServerFailure
@@ -833,6 +882,12 @@ impl Signer {
 /// polls; this only makes sure polls happen.
 pub(crate) const RESEND_TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often a receive that is only waiting asks the server whether anything
+/// is there. A network can forget a connection and say nothing. Without a
+/// question no answer is owed, so nobody would notice, and messages would not
+/// come in until the app is opened again.
+const LISTEN_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The directory found this device's state older than one it had seen,
 /// after sign-in: the engine refuses until signed in again.
 fn rolled_back(e: &Error) -> bool {
@@ -1019,8 +1074,18 @@ impl Client {
     /// Sign in again in place of `engine`, after the directory caught an
     /// older state: the sink now holds the recovered one.
     async fn renew(&self, engine: &mut DefaultClient) -> Result<()> {
+        // The last one may have found the account deleted and saved only half
+        // of the wipe. A sign-in then would put a new key over the mark.
+        if let Some(deleted) = engine.wipe_again().await {
+            return Err(deleted);
+        }
         let push = engine.push().cloned();
-        let renewed = self.inner.signer.sign_in().await?;
+        let renewed = match self.inner.signer.sign_in().await {
+            // This client is wiped with what was kept, or its next save
+            // would bring that back.
+            Err(Error::AccountDeleted) => return Err(engine.told_deleted().await),
+            renewed => renewed?,
+        };
         // A client that writes only to checked people stays one.
         if engine.checks_contacts() && !renewed.checks_contacts() {
             return Err(Error::Account(
@@ -1142,7 +1207,8 @@ impl Client {
     /// device's address (`acme/bob/1`) is refused with `InvalidArgument`,
     /// and so is this user's own name.
     ///
-    /// Someone not checked is refused with `NotChecked`. On a computer, the
+    /// Someone not checked is refused with `NotChecked`, and someone who has
+    /// deleted their account with `NotFound`. On a computer, the
     /// friends the phone checked arrive while messages are read, so start
     /// reading [`messages`](Self::messages) before the first send.
     ///
@@ -1284,6 +1350,13 @@ impl Client {
         Ok((items, engine.mail(), engine.resends_wait()))
     }
 
+    /// The account was deleted and this phone wiped: this client is done.
+    fn stop_if_wiped(&self, engine: &DefaultClient) {
+        if engine.is_wiped() {
+            self.inner.closed.send_replace(true);
+        }
+    }
+
     /// Paused, or stopped.
     fn offline(&self) -> bool {
         *self.inner.net.borrow() != Online::Yes || *self.inner.closed.borrow()
@@ -1303,7 +1376,9 @@ pub struct Messages {
 impl Messages {
     /// The next thing to arrive, waiting for it; `None` once the client is
     /// shut down. An error (the network, say) is given once, and the next
-    /// call tries again.
+    /// call tries again. After `accountDeleted`, `None` follows if this phone
+    /// had asked for it; a device that had not may go on asking, so stop at
+    /// that error.
     pub async fn next(&mut self) -> Option<Result<Incoming>> {
         let inner = &self.client.inner;
         // Held across the wait, so two loops take turns.
@@ -1323,27 +1398,42 @@ impl Messages {
             {
                 return Some(Ok(Incoming::SessionsReset));
             }
-            if let Some(item) = pending.pop_front() {
-                return Some(Ok(item));
+            // Read with others, and the person may have blocked or removed
+            // the sender since. Looked at before it is taken: a call dropped
+            // while it waits for the engine loses nothing.
+            if let Some(item) = pending.front() {
+                let wanted = match item {
+                    Incoming::Message(Message { from, .. }) | Incoming::Unreadable { from } => {
+                        inner.engine.lock().await.hears(from)
+                    }
+                    Incoming::Sent { to, .. } => inner.engine.lock().await.keeps_copies(to),
+                    _ => true,
+                };
+                let item = pending.pop_front();
+                if let Some(item) = item.filter(|_| wanted) {
+                    return Some(Ok(item));
+                }
+                continue;
             }
             // Poll under the engine's lock; wait for mail outside it.
             // Boxed: an app awaits this inside futures of its own, and before
             // Rust 1.100 the compiler refuses a type nested this deep.
             let (mail, awaiting) = match Box::pin(self.client.poll()).await {
-                Err(e) => return Some(Err(e)),
+                Err(e) => {
+                    // The account this phone asked to delete is gone: the
+                    // app is told once, and the stream ends.
+                    if matches!(e, Error::AccountDeleted) {
+                        self.client.stop_if_wiped(&*inner.engine.lock().await);
+                    }
+                    return Some(Err(e));
+                }
                 Ok((items, mail, awaiting)) => {
                     pending.extend(items);
                     (mail, awaiting)
                 }
             };
             if pending.is_empty() {
-                let tick = async {
-                    if awaiting {
-                        sleep(RESEND_TICK).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                };
+                let tick = sleep(if awaiting { RESEND_TICK } else { LISTEN_TICK });
                 tokio::select! {
                     _ = mail.wait() => {}
                     _ = closed.changed() => {}
@@ -1392,6 +1482,46 @@ impl ContactChecks {
     pub async fn list(&self) -> Result<Vec<crate::Checked>> {
         self.client.open()?;
         Ok(self.client.inner.engine.lock().await.checked())
+    }
+
+    /// Block `username` (in this tenant), whom this phone's person checked.
+    /// Nothing they send is opened or handed to the app any more, nothing
+    /// is sent to them, and a message still on its way to them is not tried
+    /// again. They are not told: to them it looks as if this phone were
+    /// off. The phone's computer stops too, once it next hears from the
+    /// phone. [`list`](Self::list) shows them as `blocked`. Only on a phone.
+    pub async fn block(&self, username: &str) -> Result<()> {
+        self.set_blocked(username, true).await
+    }
+
+    /// Undo [`block`](Self::block): they are checked as they were, with no
+    /// new scan. What they sent meanwhile is lost, but for a message their
+    /// phone is still trying to send.
+    pub async fn unblock(&self, username: &str) -> Result<()> {
+        self.set_blocked(username, false).await
+    }
+
+    /// Forget `username` (in this tenant), whom this phone's person checked,
+    /// blocked or not. Nothing they send is opened any more, and to talk
+    /// again both people check each other again. They are not told. The
+    /// phone's computer forgets them too, once it next hears from the
+    /// phone. Someone not checked stays so, and that is no error. If the
+    /// save fails they are forgotten all the same, and a later save keeps it.
+    /// Only on a phone.
+    pub async fn remove(&self, username: &str) -> Result<()> {
+        self.client.open()?;
+        let user = self.client.in_tenant(username);
+        let mut engine = self.client.inner.engine.lock().await;
+        engine.forget_contact(&user)?;
+        engine.save_now().await
+    }
+
+    async fn set_blocked(&self, username: &str, on: bool) -> Result<()> {
+        self.client.open()?;
+        let user = self.client.in_tenant(username);
+        let mut engine = self.client.inner.engine.lock().await;
+        engine.set_blocked(&user, on)?;
+        engine.save_now().await
     }
 
     /// Start checking `username` (in this tenant) on a video call. Both
@@ -1671,6 +1801,97 @@ impl Devices {
         })
     }
 
+    /// On the phone: delete this account, for good and at once: the username,
+    /// which nobody can use again, the devices, the messages waiting. `with`
+    /// says how the person proves it is them. Ask them to confirm first.
+    ///
+    /// Once this returns, what this phone kept is wiped and this client has
+    /// stopped: clear the app's own chats, pictures and settings of the
+    /// account. If there is a computer, it stops working too.
+    ///
+    /// A wrong password is `signInRefused`; so is a phone the account is no
+    /// longer on, and a server that does not let accounts be deleted, for the
+    /// server refuses all of them in the same words (`rateLimited` after too
+    /// many passwords, counted with sign-in). Words that are not 13, have a
+    /// word not on the list, or are not this account's card are
+    /// `invalidArgument`, as is using them before the words are backed up; an
+    /// `account_key` that does not sign says why, as everywhere
+    /// (`storeUnavailable` if the person cancelled, `deviceLockChanged` if
+    /// their faces or fingers changed: ask for the password or the words
+    /// then); on a computer, `needsPhone`. After any of these the account is
+    /// as it was.
+    ///
+    /// After `network`, `serverFailure` or `state` the account may be deleted:
+    /// this does not ask again by itself. The next
+    /// [`Tenant::sign_in`] says: it signs in if the account is there, and is
+    /// `accountDeleted`, with what this phone kept wiped, if it is not. A
+    /// client left running finds out as it connects again, and gives
+    /// `accountDeleted` from [`Messages::next`] once.
+    pub async fn delete_account(&self, with: &DeleteWith) -> Result<()> {
+        self.client.open()?;
+        let card;
+        let proof = match with {
+            DeleteWith::AccountKey(key) => Proof::AccountKey(&**key),
+            DeleteWith::Current(password) => Proof::Password(password),
+            DeleteWith::Words(words) => {
+                card = parse_words(words)?;
+                Proof::Card(&card)
+            }
+        };
+        let mut engine = self.client.inner.engine.lock().await;
+        let deleted = Box::pin(engine.delete_account(proof)).await;
+        self.client.stop_if_wiped(&engine);
+        deleted
+    }
+
+    /// On the phone, each time a person opens the app (not when the app is
+    /// woken in the background): tell the server so. It stops a request to
+    /// delete this account that somebody made on the web page with the
+    /// password. `true` if the person must be told: "Someone who knows your
+    /// password asked to delete this account. Opening the app stopped it."
+    /// Then call [`deletion_notice_shown`](Self::deletion_notice_shown); until
+    /// then it is `true` each time.
+    ///
+    /// Only an answer means that the server has it. After an error, ask again,
+    /// at the latest when the app is next opened. A server from before this is
+    /// `network`; on a computer, `needsPhone`. For another account kept on
+    /// this phone, [`Tenant::app_opened`].
+    pub async fn app_opened(&self) -> Result<bool> {
+        self.asking().await?.opened().await
+    }
+
+    /// On the phone: the person has seen the notice
+    /// [`app_opened`](Self::app_opened) asked for. If this fails, the notice
+    /// is asked for again.
+    pub async fn deletion_notice_shown(&self) -> Result<()> {
+        self.asking().await?.notice_shown().await
+    }
+
+    /// On the phone, for an app woken in the background: whether somebody
+    /// asked, on the web page, to delete this account. It does not count as
+    /// opening the app, so it stops nothing: if one is
+    /// [`Waiting`](DeletionState::Waiting), show an alert that asks the person
+    /// to open the app.
+    pub async fn deletion_state(&self) -> Result<DeletionState> {
+        use tacenta_transport::DeletionState as Told;
+        Ok(match self.asking().await?.state().await? {
+            Told::None => DeletionState::None,
+            Told::Waiting { due } => DeletionState::Waiting {
+                due: u32::try_from(due)
+                    .map(crate::civil_date)
+                    .map_err(|_| Error::Protocol("a due day out of range"))?,
+            },
+            Told::Stopped => DeletionState::Stopped,
+        })
+    }
+
+    /// What asks about this account, apart from the engine: no other call
+    /// waits for the answer.
+    async fn asking(&self) -> Result<Asking<DefaultProvider>> {
+        self.client.open()?;
+        self.client.inner.engine.lock().await.asking_as_phone()
+    }
+
     /// On a computer: sign out here. Nothing of the account stays on it,
     /// and this client shuts down; signing in again makes a new computer
     /// for the phone to add. Friends stop talking with this computer when
@@ -1717,6 +1938,33 @@ pub enum PasswordWith {
     /// The 13 secret words, as typed (each in full or its first four
     /// letters).
     Words(Vec<String>),
+}
+
+/// How a person proves that they want their account deleted, in
+/// [`Devices::delete_account`]. No `Debug`: it holds a password or the words.
+#[derive(Clone)]
+pub enum DeleteWith {
+    /// One face or finger: the account key this phone signed up with.
+    AccountKey(Arc<dyn AccountSigner>),
+    /// The password now.
+    Current(String),
+    /// The 13 secret words, as typed (each in full or its first four
+    /// letters).
+    Words(Vec<String>),
+}
+
+/// Whether somebody asked on the web page to delete the account, from
+/// [`Devices::deletion_state`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeletionState {
+    /// Nobody did.
+    None,
+    /// Somebody did, and unless a person opens the app before `due`
+    /// (`YYYY-MM-DD`, UTC), the account is deleted that day.
+    Waiting { due: String },
+    /// A person opened the app and so stopped it. They have yet to be told
+    /// ([`Devices::app_opened`]).
+    Stopped,
 }
 
 /// A computer being added, from [`Devices::add`].

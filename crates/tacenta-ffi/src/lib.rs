@@ -254,6 +254,13 @@ pub enum ClientError {
     /// detail was wrong, on purpose. With the 13 words or a password
     /// change, it can also mean the API key was revoked.
     SignInRefused { reason: String },
+    /// This account was deleted, and nobody can use its username again.
+    /// If this phone asked for it, the SDK has wiped what it saved here:
+    /// clear the account from your app. If not, the SDK has changed
+    /// nothing: say that the account was deleted, and let the person
+    /// clear it. Never clear it by yourself, as this is only the
+    /// server's word.
+    AccountDeleted { reason: String },
     /// This address belongs to a different device, or the saved state
     /// belongs to another person or device.
     IdentityMismatch { reason: String },
@@ -314,6 +321,7 @@ impl ClientError {
             | ClientError::WeakPassword { reason }
             | ClientError::SignUpRefused { reason }
             | ClientError::SignInRefused { reason }
+            | ClientError::AccountDeleted { reason }
             | ClientError::IdentityMismatch { reason }
             | ClientError::NotFound { reason }
             | ClientError::RateLimited { reason }
@@ -355,6 +363,7 @@ impl From<tacenta_client::Error> for ClientError {
             K::WeakPassword => ClientError::WeakPassword { reason },
             K::SignUpRefused => ClientError::SignUpRefused { reason },
             K::SignInRefused => ClientError::SignInRefused { reason },
+            K::AccountDeleted => ClientError::AccountDeleted { reason },
             K::IdentityMismatch => ClientError::IdentityMismatch { reason },
             K::NotFound => ClientError::NotFound { reason },
             K::RateLimited => ClientError::RateLimited { reason },
@@ -612,6 +621,14 @@ impl KeepState {
             },
         })
     }
+
+    /// Whether the SDK wiped what is kept here: the account was deleted from
+    /// this phone or moved to another, or this computer signed out. For an
+    /// app that stopped just after `Devices.deleteAccount` and must know,
+    /// when it starts again, whether to clear its own chats.
+    pub fn is_wiped(&self) -> Result<bool, ClientError> {
+        self.inner.is_wiped().map_err(ClientError::from)
+    }
 }
 
 /// The runtime the SDK's work runs on: process-wide, two workers. Every
@@ -822,6 +839,12 @@ impl Tenant {
     /// its account's list names. Refused as `signInRefused` if it is not, or if
     /// what it kept is from before its sign-up was finished (`resumeSignUp`
     /// finishes it) or from version 1.
+    ///
+    /// `accountDeleted` if the account was deleted. If this phone had asked
+    /// for it and the answer never came, `keep` is wiped first
+    /// (`KeepState.isWiped`); if not, nothing kept here changes. If the phone
+    /// had asked and the server could not say whether the account was deleted,
+    /// this is `network` or `serverFailure`: sign in again later.
     pub async fn sign_in(
         &self,
         username: String,
@@ -837,6 +860,43 @@ impl Tenant {
         })
         .await?;
         Ok(client_of(client))
+    }
+
+    /// For the other account an app keeps on this phone, which has no client
+    /// open: as `Devices.appOpened`, from what `keep` holds. Nothing else
+    /// happens: it takes no messages, and changes neither what is kept nor the
+    /// store's counter. `signInRefused` if `keep` holds no phone the account's
+    /// list names.
+    pub async fn app_opened(
+        &self,
+        username: String,
+        keep: Arc<KeepState>,
+    ) -> Result<bool, ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner
+                .app_opened(&username, &keep.inner)
+                .await
+                .map_err(ClientError::from)
+        })
+        .await
+    }
+
+    /// For the other account an app keeps on this phone: as
+    /// `Devices.deletionNoticeShown`, in the way `appOpened` does it.
+    pub async fn deletion_notice_shown(
+        &self,
+        username: String,
+        keep: Arc<KeepState>,
+    ) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner
+                .deletion_notice_shown(&username, &keep.inner)
+                .await
+                .map_err(ClientError::from)
+        })
+        .await
     }
 }
 
@@ -1250,6 +1310,84 @@ impl Devices {
             inner: Arc::new(pending),
         }))
     }
+
+    /// On the phone: delete this account, for good and at once: the username,
+    /// which nobody can use again, the devices, the messages waiting. `with`
+    /// says how the person proves it is them. Ask them to confirm first.
+    ///
+    /// Once this returns, what this phone kept is wiped and this client has
+    /// stopped: clear the app's own chats, pictures and settings of the
+    /// account. If there is a computer, it stops working too.
+    ///
+    /// A wrong password is `SignInRefused`; so is a phone the account is no
+    /// longer on, and a server that does not let accounts be deleted, for the
+    /// server refuses all of them in the same words (`RateLimited` after too
+    /// many passwords, counted with sign-in). Words that are not 13, have a
+    /// word not on the list, or are not this account's card are
+    /// `InvalidArgument`, as is using them before the words are backed up; an
+    /// account key that does not sign says why, as everywhere
+    /// (`StoreUnavailable` if the person cancelled, `DeviceLockChanged` if
+    /// their faces or fingers changed: ask for the password or the words
+    /// then); on a computer, `NeedsPhone`. After any of these the account is
+    /// as it was.
+    ///
+    /// After `Network`, `ServerFailure` or `State` the account may be deleted:
+    /// this does not ask again by itself. The next `Tenant.signIn` says: it
+    /// signs in if the account is there, and is `AccountDeleted`, with what
+    /// this phone kept wiped, if it is not. A client left running finds out as
+    /// it connects again, and gives `AccountDeleted` from `Messages.next` once.
+    pub async fn delete_account(&self, with: DeleteWith) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        let with = match with {
+            DeleteWith::AccountKey { key } => {
+                tacenta_client::DeleteWith::AccountKey(Arc::new(FfiAccountSigner(key)))
+            }
+            DeleteWith::Current { password } => tacenta_client::DeleteWith::Current(password),
+            DeleteWith::Words { words } => tacenta_client::DeleteWith::Words(words),
+        };
+        on_runtime(async move { inner.delete_account(&with).await.map_err(ClientError::from) })
+            .await
+    }
+
+    /// On the phone, each time a person opens the app (not when the app is
+    /// woken in the background): tell the server so. It stops a request to
+    /// delete this account that somebody made on the web page with the
+    /// password. `true` if the person must be told: "Someone who knows your
+    /// password asked to delete this account. Opening the app stopped it."
+    /// Then call `deletionNoticeShown`; until then it is `true` each time.
+    ///
+    /// Only an answer means that the server has it. After an error, ask again,
+    /// at the latest when the app is next opened. A server from before this is
+    /// `Network`; on a computer, `NeedsPhone`. For another account kept on
+    /// this phone, `Tenant.appOpened`.
+    pub async fn app_opened(&self) -> Result<bool, ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { inner.app_opened().await.map_err(ClientError::from) }).await
+    }
+
+    /// On the phone: the person has seen the notice `appOpened` asked for. If
+    /// this fails, the notice is asked for again.
+    pub async fn deletion_notice_shown(&self) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move {
+            inner
+                .deletion_notice_shown()
+                .await
+                .map_err(ClientError::from)
+        })
+        .await
+    }
+
+    /// On the phone, for an app woken in the background: whether somebody
+    /// asked, on the web page, to delete this account. It does not count as
+    /// opening the app, so it stops nothing: if one is waiting, show an alert
+    /// that asks the person to open the app.
+    pub async fn deletion_state(&self) -> Result<DeletionState, ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { inner.deletion_state().await.map_err(ClientError::from) })
+            .await
+            .map(DeletionState::from)
+    }
 }
 
 /// A new secret words card, waiting for the person to write the words down
@@ -1421,8 +1559,37 @@ impl ContactChecks {
                 met: c.met.map(Met::from),
                 on: c.on,
                 held: c.held,
+                blocked: c.blocked,
             })
             .collect())
+    }
+
+    /// Block `username`, whom this phone's person checked. Nothing they
+    /// send is opened or shown any more, nothing is sent to them, and a
+    /// message still on its way to them is not tried again. They are not
+    /// told: to them it looks as if this phone were off. The phone's
+    /// computer stops too, once it next hears from the phone. `list` shows
+    /// them as `blocked`.
+    pub async fn block(&self, username: String) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { inner.block(&username).await.map_err(ClientError::from) }).await
+    }
+
+    /// Undo `block`: they are checked as they were, with no new scan. What
+    /// they sent meanwhile is lost, but for a message their phone is still
+    /// trying to send.
+    pub async fn unblock(&self, username: String) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { inner.unblock(&username).await.map_err(ClientError::from) }).await
+    }
+
+    /// Forget `username`, whom this phone's person checked, blocked or not.
+    /// Nothing they send is opened any more, and to talk again both people
+    /// check each other again. They are not told. The phone's computer
+    /// forgets them too, once it next hears from the phone.
+    pub async fn remove(&self, username: String) -> Result<(), ClientError> {
+        let inner = self.inner.clone();
+        on_runtime(async move { inner.remove(&username).await.map_err(ClientError::from) }).await
     }
 
     /// Start checking `username` on a video call: both people start within
@@ -1459,6 +1626,8 @@ pub struct Checked {
     /// goes to them, and what is sent waits, until a person checks them
     /// again ("Sam has a new phone").
     pub held: bool,
+    /// This phone's person blocked them, with `ContactChecks.block`.
+    pub blocked: bool,
 }
 
 /// How a person was checked.
@@ -1496,6 +1665,42 @@ pub enum PasswordWith {
     Current { password: String },
     /// The 13 secret words, as typed.
     Words { words: Vec<String> },
+}
+
+/// How a person proves that they want their account deleted, in
+/// `Devices.delete_account`. No `Debug`: it holds a password or the words.
+#[derive(Clone, uniffi::Enum)]
+pub enum DeleteWith {
+    /// One face or finger: the account key this phone signed up with.
+    AccountKey { key: Arc<dyn AccountSigner> },
+    /// The password now.
+    Current { password: String },
+    /// The 13 secret words, as typed.
+    Words { words: Vec<String> },
+}
+
+/// Whether somebody asked on the web page to delete the account, from
+/// `Devices.deletion_state`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DeletionState {
+    /// Nobody did.
+    None,
+    /// Somebody did, and unless a person opens the app before `due`
+    /// (`YYYY-MM-DD`, UTC), the account is deleted that day.
+    Waiting { due: String },
+    /// A person opened the app and so stopped it. They have yet to be told
+    /// (`Devices.app_opened`).
+    Stopped,
+}
+
+impl From<tacenta_client::DeletionState> for DeletionState {
+    fn from(state: tacenta_client::DeletionState) -> Self {
+        match state {
+            tacenta_client::DeletionState::None => DeletionState::None,
+            tacenta_client::DeletionState::Waiting { due } => DeletionState::Waiting { due },
+            tacenta_client::DeletionState::Stopped => DeletionState::Stopped,
+        }
+    }
 }
 
 /// Whose push service wakes the phone.
@@ -1676,9 +1881,10 @@ impl Client {
     /// (`acme/bob/1`) is refused with `InvalidArgument`, and so is this
     /// user's own name.
     ///
-    /// Someone not checked is refused with `NotChecked`. On a computer, the
-    /// friends the phone checked arrive while messages are read, so start
-    /// reading `messages()` before the first send.
+    /// Someone not checked is refused with `NotChecked`, and someone who has
+    /// deleted their account with `NotFound`. On a computer, the friends the
+    /// phone checked arrive while messages are read, so start reading
+    /// `messages()` before the first send.
     ///
     /// Content that breaks a rule is refused with `InvalidArgument` and
     /// nothing is sent.
@@ -1839,7 +2045,8 @@ pub struct Messages {
 #[uniffi::export]
 impl Messages {
     /// The next thing to arrive, waiting for it; nil once the client is shut
-    /// down.
+    /// down. After `AccountDeleted`, nil follows if this phone had asked for
+    /// it; a device that had not may go on asking, so stop at that error.
     pub async fn next(&self) -> Result<Option<Incoming>, ClientError> {
         loop {
             if let Some(item) = self.take_next().await? {

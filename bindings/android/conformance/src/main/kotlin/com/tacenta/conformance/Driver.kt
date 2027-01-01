@@ -21,6 +21,8 @@ import uniffi.tacenta_ffi.ComputerLink
 import uniffi.tacenta_ffi.ComputerSignIn
 import uniffi.tacenta_ffi.ComputerState
 import uniffi.tacenta_ffi.Content
+import uniffi.tacenta_ffi.DeleteWith
+import uniffi.tacenta_ffi.DeletionState
 import uniffi.tacenta_ffi.Incoming
 import uniffi.tacenta_ffi.KeepState
 import uniffi.tacenta_ffi.LinkOutcome
@@ -246,6 +248,40 @@ private class Driver(private val scope: CoroutineScope) {
                 cmd.getString("new"),
             )
             JSONObject()
+        }
+        "deleteAccount" -> {
+            val with = when {
+                cmd.has("password") -> DeleteWith.Current(cmd.getString("password"))
+                cmd.has("words") -> {
+                    val a = cmd.getJSONArray("words")
+                    DeleteWith.Words(List(a.length()) { a.getString(it) })
+                }
+                else -> DeleteWith.AccountKey(accountKey(unhex(cmd.getString("scalar"))))
+            }
+            client(cmd).devices().deleteAccount(with)
+            JSONObject()
+        }
+        "appOpened" -> {
+            val keep = keepFrom(cmd)
+            val notice =
+                if (keep == null) client(cmd).devices().appOpened()
+                else connected().appOpened(cmd.getString("user"), keep)
+            JSONObject().put("notice", notice)
+        }
+        "deletionNoticeShown" -> {
+            val keep = keepFrom(cmd)
+            if (keep == null) client(cmd).devices().deletionNoticeShown()
+            else connected().deletionNoticeShown(cmd.getString("user"), keep)
+            JSONObject()
+        }
+        "deletionState" -> when (val state = client(cmd).devices().deletionState()) {
+            is DeletionState.None -> JSONObject().put("state", "none")
+            is DeletionState.Waiting -> JSONObject().put("state", "waiting").put("due", state.due)
+            is DeletionState.Stopped -> JSONObject().put("state", "stopped")
+        }
+        "isWiped" -> {
+            val keep = keepFrom(cmd) ?: throw malformed("isWiped takes keep")
+            JSONObject().put("wiped", keep.isWiped())
         }
         "backUp" -> {
             val backup = client(cmd).devices().backUp(accountKey(unhex(cmd.getString("scalar"))))

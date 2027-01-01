@@ -16,7 +16,18 @@ fn scratch_dir() -> PathBuf {
 }
 
 async fn start_server(data: &Path) -> (SocketAddr, SocketAddr) {
-    let server = Server::bind(&ServerConfig {
+    serve(bind_server(data).await)
+}
+
+fn serve(server: Server) -> (SocketAddr, SocketAddr) {
+    let directory = server.directory_addr().unwrap();
+    let relay = server.relay_addr().unwrap();
+    tokio::spawn(server.serve());
+    (directory, relay)
+}
+
+async fn bind_server(data: &Path) -> Server {
+    Server::bind(&ServerConfig {
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         directory_port: 0,
         relay_port: 0,
@@ -35,11 +46,7 @@ async fn start_server(data: &Path) -> (SocketAddr, SocketAddr) {
         open_tenant_signup: false,
     })
     .await
-    .unwrap();
-    let directory = server.directory_addr().unwrap();
-    let relay = server.relay_addr().unwrap();
-    tokio::spawn(server.serve());
-    (directory, relay)
+    .unwrap()
 }
 
 async fn connect(directory: SocketAddr, relay: SocketAddr, user: &str) -> DefaultClient {
@@ -196,4 +203,162 @@ async fn an_app_waiting_on_mail_is_woken_for_the_next_page() {
     }
     assert_eq!(got.len(), 17);
     std::fs::remove_dir_all(&data).ok();
+}
+
+/// How a connection fails, once the client is signed in and this many of its
+/// requests were answered.
+#[derive(Clone, Copy)]
+enum Fails {
+    /// It stays open and carries nothing.
+    Silent(usize),
+    /// It ends at the next request, as with a server from before M1.
+    Closes,
+}
+
+/// A port that carries connections to `to`; the first of them fail as `plan`
+/// says, in turn.
+async fn failing_at_first(to: SocketAddr, plan: &'static [Fails]) -> SocketAddr {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+    async fn frame(from: &mut TcpStream, to: &mut TcpStream) {
+        let len = from.read_u32().await.unwrap();
+        let mut frame = vec![0; len as usize];
+        from.read_exact(&mut frame).await.unwrap();
+        to.write_u32(len).await.unwrap();
+        to.write_all(&frame).await.unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut plan = plan.iter();
+        while let Ok((mut near, _)) = listener.accept().await {
+            let fails = plan.next().copied();
+            let mut far = TcpStream::connect(to).await.unwrap();
+            tokio::spawn(async move {
+                let Some(fails) = fails else {
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                    return;
+                };
+                // The challenge, the client's answer, and that it is right.
+                frame(&mut far, &mut near).await;
+                frame(&mut near, &mut far).await;
+                frame(&mut far, &mut near).await;
+                match fails {
+                    Fails::Silent(answered) => {
+                        for _ in 0..answered {
+                            frame(&mut near, &mut far).await;
+                            frame(&mut far, &mut near).await;
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    Fails::Closes => {
+                        let _ = near.read_u32().await;
+                    }
+                }
+            });
+        }
+    });
+    at
+}
+
+/// Bob's connections fail as `plan` says until he has polled. Whether what
+/// the server then stores for him names Alice, who wrote it. With `alerts`
+/// his is a phone that gave its push token, and gives it again on each
+/// connection, before anything else.
+async fn named_after(plan: &'static [Fails], alerts: bool) -> bool {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tacenta_client::{PushPlatform, PushToken};
+    let data = scratch_dir();
+    let server = bind_server(&data).await;
+    let sink = tacenta_server::push_http::Recording::new(PushPlatform::Apple, None);
+    server
+        .push()
+        .set_sink(PushPlatform::Apple, Some(Arc::new(sink)));
+    let known = server.directory_for_test();
+    let (directory, relay) = serve(server);
+    let mut alice = connect(directory, relay, "+alice").await;
+    let mut bob = connect(directory, failing_at_first(relay, plan).await, "+bob").await;
+    if alerts {
+        name_phone(&mut known.lock().unwrap(), bob.address());
+        let push = PushToken {
+            platform: PushPlatform::Apple,
+            token: "ab".repeat(32),
+        };
+        assert!(bob.set_push(Some(push)).await.unwrap());
+    }
+
+    let polls = async {
+        for _ in 0..plan.len() + 1 {
+            if bob.drain().await.is_ok() {
+                return;
+            }
+        }
+        panic!("no poll went through");
+    };
+    let silent = plan.iter().filter(|f| matches!(f, Fails::Silent(_)));
+    let time_passes = async {
+        for _ in silent {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(19)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let both = async { tokio::join!(polls, time_passes) };
+    tokio::time::timeout(Duration::from_secs(120), both)
+        .await
+        .expect("it waits for a dead connection");
+
+    alice.send(bob.address(), b"stored").await.unwrap();
+    let records = relay_records(&data);
+    assert!(!records.is_empty(), "the message was journaled");
+    assert_eq!(bob.receive().await.unwrap()[0].plaintext, b"stored");
+    std::fs::remove_dir_all(&data).ok();
+    records.iter().any(names_alice)
+}
+
+/// Publish a list that names `device` as its account's phone.
+fn name_phone(directory: &mut tacenta_directory::Directory, device: &tacenta_relay::DeviceAddr) {
+    use tacenta_devicelist::{Device, Label, ListBody, Published, Role, SignedList, Signer as _};
+    let key = |n| tacenta_devicelist::SoftwareAccountKey::from_scalar(&[n; 32]).unwrap();
+    let mut ident = [0x05; tacenta_devicelist::IDENT_LEN];
+    ident[1..].copy_from_slice(directory.identity(device).unwrap());
+    let body = ListBody {
+        deployment: [1; 32],
+        account: [2; 16],
+        // A list's user has a tenant, which these tests go without. Whose
+        // phone it is, the server looks up by the address.
+        user: "acme/bob".into(),
+        version: 1,
+        issued: 1,
+        account_key: key(3).public(),
+        recovery: key(4).public(),
+        devices: vec![Device {
+            ident,
+            role: Role::Phone,
+        }],
+    };
+    let sig = key(3).sign(Label::List, &body.encode().unwrap()).unwrap();
+    let list = Published::first(SignedList { body, sig }).unwrap();
+    assert!(directory.set_list(&device.user, list.encode().unwrap()));
+}
+
+/// A server from before M1 closes the connection when it is given the key,
+/// twice, and is then written to in the old way: the control. A network that
+/// goes silent just then is not taken for such a server, however often, nor
+/// with one connection closed after that, nor when the silence met the push
+/// token given before the key.
+#[tokio::test]
+async fn silence_is_not_taken_for_an_older_server() {
+    use Fails::{Closes, Silent};
+    let older = named_after(&[Closes, Closes], false).await;
+    assert!(older, "the search finds a sender");
+    let silent = named_after(&[Silent(0), Silent(0)], false).await;
+    assert!(!silent, "two silences");
+    let then_closed = named_after(&[Silent(0), Silent(0), Closes], false).await;
+    assert!(!then_closed, "two silences, and one close");
+    let with_alerts = named_after(&[Silent(1), Silent(0), Silent(0)], true).await;
+    assert!(!with_alerts, "three silences, with alerts on");
 }

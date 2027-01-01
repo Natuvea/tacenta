@@ -34,9 +34,19 @@ fn serve_alice() -> Scripted {
     let (push, mut push_rx) = mpsc::unbounded_channel::<()>();
     let relay = server(Relay::new(), NameAuth);
     let alice = DeviceAddr::new("+alice", 1);
+    let push_tx = push.clone();
     let served = tokio::spawn(async move {
         let idle = ServeLimits::default().idle;
-        serve_authenticated(&mut server_end, &relay, &alice, &mut push_rx, idle).await
+        serve_authenticated(
+            &mut server_end,
+            &relay,
+            &alice,
+            None,
+            &push_tx,
+            &mut push_rx,
+            idle,
+        )
+        .await
     });
     Scripted {
         client,

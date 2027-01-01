@@ -13,7 +13,12 @@
 //! on restore, so they cannot drift from the records.
 
 use crate::protocol::{put_str, put_u32, put_u64, take_str, take_u32, take_u64};
-use crate::{Accounts, ApiKeyRecord, TenantId, TenantRecord, UserRecord};
+use crate::{Accounts, ApiKeyRecord, DeletionRow, TenantId, TenantRecord, UserRecord};
+
+/// The first byte of a snapshot that carries account deletion (decision
+/// 0177). A snapshot written before that has no version: it begins with its
+/// count of tenants, whose first byte is zero below sixteen million.
+const SNAPSHOT_VERSION: u8 = 2;
 
 fn put_hash(out: &mut Vec<u8>, hash: &[u8; 32]) {
     out.extend_from_slice(hash);
@@ -28,7 +33,7 @@ impl Accounts {
     /// Serialize the whole store to bytes a caller can persist and later hand
     /// to [`restore`](Accounts::restore).
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = vec![SNAPSHOT_VERSION];
 
         put_u32(&mut out, self.tenants.len() as u32);
         for tenant in self.tenants.values() {
@@ -55,6 +60,38 @@ impl Accounts {
             put_str(&mut out, &user.password_hash);
         }
 
+        // Account deletion (decision 0177). Lost across a restart, a deleted
+        // name could be taken again and a stopped request would be forgotten.
+        put_u32(&mut out, self.retired.len() as u32);
+        for ((tenant, username), hashes) in &self.retired {
+            put_str(&mut out, tenant.as_str());
+            put_str(&mut out, username);
+            put_u32(&mut out, hashes.len() as u32);
+            for hash in hashes {
+                put_hash(&mut out, hash);
+            }
+        }
+
+        let requests: Vec<(&UserRecord, &DeletionRow)> = self
+            .users
+            .values()
+            .filter_map(|user| Some((user, user.deletion.as_ref()?)))
+            .collect();
+        put_u32(&mut out, requests.len() as u32);
+        for (user, request) in requests {
+            put_str(&mut out, user.tenant.as_str());
+            put_str(&mut out, &user.username);
+            put_u64(&mut out, request.due);
+            out.push(u8::from(request.stopped));
+        }
+
+        let opened: Vec<&UserRecord> = self.users.values().filter(|u| u.says_opened).collect();
+        put_u32(&mut out, opened.len() as u32);
+        for user in opened {
+            put_str(&mut out, user.tenant.as_str());
+            put_str(&mut out, &user.username);
+        }
+
         put_u32(&mut out, self.sessions.len() as u32);
         for (hash, (tenant, username, expires_at)) in &self.sessions {
             put_hash(&mut out, hash);
@@ -68,10 +105,14 @@ impl Accounts {
 
     /// Reconstruct a store from [`snapshot`](Accounts::snapshot) bytes; `None`
     /// on any malformation. The tenant username/email indexes are rebuilt from
-    /// the records.
+    /// the records. A snapshot from before account deletion still opens.
     pub fn restore(bytes: &[u8]) -> Option<Accounts> {
         let mut accounts = Accounts::new();
-        let mut rest = bytes;
+        let (has_deletion, mut rest) = match bytes.split_first()? {
+            (&SNAPSHOT_VERSION, rest) => (true, rest),
+            (0, _) => (false, bytes),
+            _ => return None,
+        };
 
         let (tenants, r) = take_u32(rest)?;
         rest = r;
@@ -131,8 +172,14 @@ impl Accounts {
                     tenant,
                     username,
                     password_hash,
+                    says_opened: false,
+                    deletion: None,
                 },
             );
+        }
+
+        if has_deletion {
+            rest = accounts.restore_deletion(rest)?;
         }
 
         let (sessions, r) = take_u32(rest)?;
@@ -149,6 +196,56 @@ impl Accounts {
         }
 
         rest.is_empty().then_some(accounts)
+    }
+
+    /// Read the account-deletion sections of a snapshot into a store that
+    /// already has its users. Returns the bytes after them.
+    fn restore_deletion<'a>(&mut self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let (retired, mut rest) = take_u32(bytes)?;
+        for _ in 0..retired {
+            let (tenant, r) = take_str(rest)?;
+            let (username, r) = take_str(r)?;
+            let (hashes, r) = take_u32(r)?;
+            rest = r;
+            let kept = self
+                .retired
+                .entry((TenantId(tenant), username))
+                .or_default();
+            for _ in 0..hashes {
+                let (hash, r) = take_hash(rest)?;
+                rest = r;
+                kept.insert(hash);
+            }
+        }
+
+        let (requests, r) = take_u32(rest)?;
+        rest = r;
+        for _ in 0..requests {
+            let (tenant, r) = take_str(rest)?;
+            let (username, r) = take_str(r)?;
+            let (due, r) = take_u64(r)?;
+            let (&stopped, r) = r.split_first()?;
+            rest = r;
+            let stopped = match stopped {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            self.users.get_mut(&(TenantId(tenant), username))?.deletion =
+                Some(DeletionRow { due, stopped });
+        }
+
+        let (opened, r) = take_u32(rest)?;
+        rest = r;
+        for _ in 0..opened {
+            let (tenant, r) = take_str(rest)?;
+            let (username, r) = take_str(r)?;
+            rest = r;
+            self.users
+                .get_mut(&(TenantId(tenant), username))?
+                .says_opened = true;
+        }
+        Some(rest)
     }
 }
 
@@ -189,6 +286,89 @@ mod tests {
         );
         // A bogus API key still resolves to nothing after restore.
         assert!(restored.tenant_by_api_key("tct_nope").is_none());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_retired_names_and_web_requests() {
+        const TODAY: u64 = 20_000;
+        let mut a = Accounts::new();
+        let (tenant, _) = a
+            .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+            .unwrap();
+        for name in ["alice", "bob", "carol", "dan"] {
+            a.sign_up_user(&tenant.id, name, "hunter2!!").unwrap();
+        }
+        // Alice is deleted, Bob waits, Carol stopped hers, Dan did nothing.
+        a.delete_user(&tenant.id, "alice", &[[2; 32], [1; 32]]);
+        for name in ["bob", "carol"] {
+            a.request_deletion_at(0, "acme", name, "hunter2!!", TODAY)
+                .unwrap();
+        }
+        a.opened(&tenant.id, "carol");
+
+        let mut restored = Accounts::restore(&a.snapshot()).expect("snapshot restores");
+        assert_eq!(
+            restored.retired(),
+            [("acme/alice".to_string(), vec![[1; 32], [2; 32]])]
+        );
+        assert_eq!(restored.pending_deletions(), a.pending_deletions());
+        assert_eq!(restored.pending_deletions()[0].due, TODAY + 31);
+        let says_opened =
+            |name: &str| restored.users[&(tenant.id.clone(), name.to_string())].says_opened;
+        assert_eq!(
+            ["bob", "carol", "dan"].map(says_opened),
+            [false, true, false]
+        );
+        assert!(restored.opened(&tenant.id, "carol"), "the notice is owed");
+
+        // Cut short anywhere, it is refused rather than read as less.
+        let whole = a.snapshot();
+        for end in 0..whole.len() {
+            assert!(Accounts::restore(&whole[..end]).is_none(), "{end}");
+        }
+    }
+
+    /// A server that is upgraded opens the snapshot the version before wrote:
+    /// no version byte, and nothing between the users and the sessions.
+    #[test]
+    fn a_snapshot_from_before_account_deletion_still_opens() {
+        use crate::protocol::{put_str, put_u32, put_u64};
+        let mut old = Vec::new();
+        put_u32(&mut old, 1);
+        for part in ["ten_1", "acme", "admin@acme.example", "hash"] {
+            put_str(&mut old, part);
+        }
+        put_u32(&mut old, 1);
+        old.extend_from_slice(&[7; 32]);
+        for part in ["ten_1", "tct_12345678", ""] {
+            put_str(&mut old, part);
+        }
+        put_u64(&mut old, 5);
+        put_u32(&mut old, 1);
+        for part in ["ten_1", "alice", &crate::hash_password("hunter2!!")] {
+            put_str(&mut old, part);
+        }
+        put_u32(&mut old, 1);
+        old.extend_from_slice(&crate::sha256(b"ses_token"));
+        for part in ["ten_1", "alice"] {
+            put_str(&mut old, part);
+        }
+        put_u64(&mut old, 100);
+
+        let mut restored = Accounts::restore(&old).expect("an older snapshot opens");
+        let tenant = crate::TenantId::from_string("ten_1");
+        assert_eq!(
+            restored.validate_session_at(99, "ses_token"),
+            Some((tenant.clone(), "alice".to_string()))
+        );
+        assert!(restored.retired().is_empty());
+        assert!(restored.pending_deletions().is_empty());
+        assert!(
+            restored
+                .request_deletion_at(0, "acme", "alice", "hunter2!!", 0)
+                .is_ok()
+        );
+        assert!(Accounts::restore(&restored.snapshot()).is_some());
     }
 
     #[test]

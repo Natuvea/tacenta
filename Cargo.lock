@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-accounts"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "argon2",
  "rand 0.9.5",
@@ -2881,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "tacenta-boundary"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "aes",
  "cbc",
@@ -2900,7 +2900,7 @@ dependencies = [
 [[package]]
 name = "tacenta-braid"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "rand_core 0.6.4",
  "tacenta-erasure",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-cli"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "qrcode",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-client"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -2948,7 +2948,7 @@ dependencies = [
  "tacenta-boundary",
  "tacenta-client",
  "tacenta-core 0.0.0",
- "tacenta-core 2.0.1",
+ "tacenta-core 2.1.0",
  "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
@@ -2957,7 +2957,7 @@ dependencies = [
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
  "tokio",
  "zeroize",
 ]
@@ -2965,7 +2965,7 @@ dependencies = [
 [[package]]
 name = "tacenta-core"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "aes",
  "cbc",
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-core"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "hmac 0.12.1",
@@ -3011,29 +3011,29 @@ dependencies = [
  "tacenta-relay",
  "tacenta-state",
  "tacenta-transport",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "tacenta-demo"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "rand 0.9.5",
- "tacenta-core 2.0.1",
+ "tacenta-core 2.1.0",
  "tacenta-directory",
  "tacenta-relay",
  "tacenta-server",
  "tacenta-transport",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
  "tokio",
 ]
 
 [[package]]
 name = "tacenta-devicelist"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "crypto-bigint",
  "hkdf 0.13.0",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "tacenta-directory-core",
  "tacenta-relay",
@@ -3054,11 +3054,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-directory-core"
-version = "2.0.1"
+version = "2.1.0"
 
 [[package]]
 name = "tacenta-discovery"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3067,11 +3067,11 @@ dependencies = [
 [[package]]
 name = "tacenta-erasure"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 
 [[package]]
 name = "tacenta-ffi"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "tacenta-gateway"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3110,12 +3110,12 @@ dependencies = [
 [[package]]
 name = "tacenta-kdf"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 
 [[package]]
 name = "tacenta-kem"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "libcrux-ml-kem",
  "rand_core 0.6.4",
@@ -3125,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "tacenta-lifecycle"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "rand_core 0.6.4",
  "tacenta-boundary",
@@ -3143,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "tacenta-ratchet"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -3151,15 +3151,15 @@ dependencies = [
 
 [[package]]
 name = "tacenta-relay"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "tacenta-state",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
 ]
 
 [[package]]
 name = "tacenta-server"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "axum",
  "base64",
@@ -3170,13 +3170,13 @@ dependencies = [
  "ring",
  "serde_json",
  "tacenta-accounts",
- "tacenta-core 2.0.1",
+ "tacenta-core 2.1.0",
  "tacenta-devicelist",
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
  "tacenta-transport",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
  "tokio",
  "zeroize",
 ]
@@ -3184,7 +3184,7 @@ dependencies = [
 [[package]]
 name = "tacenta-session"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -3193,7 +3193,7 @@ dependencies = [
 [[package]]
 name = "tacenta-spqr"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "tacenta-kdf",
  "zeroize",
@@ -3201,11 +3201,11 @@ dependencies = [
 
 [[package]]
 name = "tacenta-state"
-version = "2.0.1"
+version = "2.1.0"
 
 [[package]]
 name = "tacenta-transport"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -3217,7 +3217,7 @@ dependencies = [
  "tacenta-directory",
  "tacenta-discovery",
  "tacenta-relay",
- "tacenta-wire 2.0.1",
+ "tacenta-wire 2.1.0",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3228,7 +3228,7 @@ dependencies = [
 [[package]]
 name = "tacenta-triple"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 dependencies = [
  "tacenta-kdf",
  "tacenta-ratchet",
@@ -3238,23 +3238,25 @@ dependencies = [
 
 [[package]]
 name = "tacenta-uniffi-bindgen"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "tacenta-wasm"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "gloo-timers",
  "js-sys",
+ "rand 0.9.5",
  "serde_json",
  "tacenta-accounts",
  "tacenta-client",
+ "tacenta-core 2.1.0",
  "tacenta-discovery",
  "tacenta-transport",
  "tokio",
@@ -3266,11 +3268,11 @@ dependencies = [
 [[package]]
 name = "tacenta-wire"
 version = "0.0.0"
-source = "git+https://github.com/Natuvea/tacenta-core?rev=2e8a1c0fe14ab879c09f1192be35cf4a333c341b#2e8a1c0fe14ab879c09f1192be35cf4a333c341b"
+source = "git+https://github.com/Natuvea/tacenta-core?rev=3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97#3cf1cea9f054bd0f8573da92c2d1f9f3dd4fda97"
 
 [[package]]
 name = "tacenta-wire"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "serde_json",
 ]

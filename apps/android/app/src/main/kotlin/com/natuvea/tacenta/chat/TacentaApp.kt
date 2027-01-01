@@ -3,8 +3,10 @@ package com.natuvea.tacenta.chat
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.google.android.gms.tasks.Tasks
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 
 /**
@@ -62,6 +64,16 @@ class TacentaApp : Application() {
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { model.gotPushToken(it) }
                 .addOnFailureListener { AppModel.log("no push token", it) }
+        }
+
+        /**
+         * Asks Google to delete this app's token, and then the Firebase
+         * installation ID. Waits for the network, so not on the main thread;
+         * throws if either was not done.
+         */
+        fun forgetToken() {
+            Tasks.await(FirebaseMessaging.getInstance().deleteToken())
+            Tasks.await(FirebaseInstallations.getInstance().delete())
         }
     }
 }

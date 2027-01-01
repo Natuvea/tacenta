@@ -187,6 +187,7 @@ type WasmDevices = {
   newWords(old: string[]): Promise<WasmNewWords>;
   backUp(scalar: Uint8Array): Promise<WasmBackup>;
   changePassword(scalar: Uint8Array, current: string | undefined, words: string[] | undefined, newPassword: string): Promise<boolean>;
+  deleteAccount(password: string): Promise<void>;
 };
 
 type WasmBackup = { words(): string[]; confirm(typed: string[]): Promise<void> };
@@ -230,6 +231,15 @@ export async function changePasswordByPhone(
   const current = "current" in withWhat ? withWhat.current : undefined;
   const words = "words" in withWhat ? withWhat.words : undefined;
   return wrapped(() => devices(client).changePassword(scalar, current, words, newPassword));
+}
+
+/**
+ * On the phone `client`: have the server delete the account, with its
+ * password (decision 0177), to test what its computer is told. This phone
+ * only asks: unlike a real one it keeps no note, and is not wiped.
+ */
+export async function deleteAccount(client: Client, password: string): Promise<void> {
+  await wrapped(() => devices(client).deleteAccount(password));
 }
 
 type WasmNewWords = { words(): string[]; confirm(typed: string[], scalar: Uint8Array): Promise<void> };

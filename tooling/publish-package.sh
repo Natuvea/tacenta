@@ -10,8 +10,7 @@
 # v<version>, because an uploaded version can never be replaced.
 #
 # What an upload needs:
-#   npm      `npm login` as a member of @tacenta, and "private": true taken out
-#            of sdk/typescript/package.json in the tagged commit
+#   npm      `npm login` as a member of @tacenta
 #   android  TACENTA_SIGNING_KEY and TACENTA_SIGNING_PASSPHRASE (the GPG key),
 #            MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_TOKEN (a user token). It
 #            uploads for checking; the last button is on central.sonatype.com

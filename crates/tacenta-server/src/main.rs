@@ -16,6 +16,10 @@
 //!   shutdown (needs `TACENTA_DATA_DIR`; default: shutdown-only)
 //! - `TACENTA_TENANT_SIGNUP` — `open` lets the account service create tenants,
 //!   for local development only (default: refused, decision 0175)
+//! - `TACENTA_ACCOUNT_DELETION` — `on` lets accounts be deleted, by their
+//!   phone and by a web request that is due (decision 0177; default: off).
+//!   Turn it on only when the server to go back to is one that has this
+//!   setting too: an older one does not know which accounts are gone
 //! - `TACENTA_TLS_CERT` / `TACENTA_TLS_KEY` — PEM certificate and PKCS#8 key;
 //!   set both to serve TLS (default: none, plaintext TCP)
 //! - Wake push for phones (decision 0162, increment 16; default: none, and
@@ -24,7 +28,7 @@
 //!   `TACENTA_APNS_TOPIC` (the app's bundle id), and `TACENTA_APNS_SANDBOX=1`
 //!   for development builds. Google: `TACENTA_FCM_SERVICE_ACCOUNT` (the
 //!   service account's JSON key file). A set service that does not load
-//!   stops startup. `TACENTA_PUSH_LOG` instead records each wake as a JSON
+//!   stops startup; an empty setting is not set. `TACENTA_PUSH_LOG` instead records each wake as a JSON
 //!   line in that file and sends nothing: for the harness, never with users.
 //!
 //! A client points its directory connection at the directory address and
@@ -39,6 +43,11 @@ async fn main() -> std::io::Result<()> {
     let config = config_from_env();
     let server = Server::bind(&config).await?;
     let push = push_from_env(&server)?;
+    let deletion = std::env::var("TACENTA_ACCOUNT_DELETION")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"));
+    if deletion {
+        server.deletions().allow();
+    }
     let scheme = if server.is_tls() {
         "TLS"
     } else {
@@ -62,6 +71,10 @@ async fn main() -> std::io::Result<()> {
         (None, _) => println!("  state is in memory only (set TACENTA_DATA_DIR to persist)"),
     }
     println!("  wake push          {push}");
+    println!(
+        "  account deletion   {}",
+        if deletion { "on" } else { "off" }
+    );
     server.serve().await
 }
 
@@ -71,7 +84,19 @@ fn push_from_env(server: &Server) -> std::io::Result<String> {
     use tacenta_server::push::{APNS_PRODUCTION, APNS_SANDBOX, FCM, Platform, PushSink};
     use tacenta_server::push_http::{Apns, Fcm, Recording};
     let bad = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_owned());
-    if let Some(log) = std::env::var_os("TACENTA_PUSH_LOG") {
+    // An empty one is not set: Compose passes a setting its `.env` lacks so.
+    let given = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    // The error names the setting and not its value, which may be a key
+    // pasted there by mistake.
+    let read = |name: &str, path: std::ffi::OsString| {
+        std::fs::read_to_string(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("the file {name} names cannot be read: {e}"),
+            )
+        })
+    };
+    if let Some(log) = given("TACENTA_PUSH_LOG") {
         for platform in [Platform::Apple, Platform::Google] {
             let sink: Arc<dyn PushSink> =
                 Arc::new(Recording::new(platform, Some(log.clone().into())));
@@ -83,8 +108,12 @@ fn push_from_env(server: &Server) -> std::io::Result<String> {
         ));
     }
     let mut set = Vec::new();
-    if let Some(key) = std::env::var_os("TACENTA_APNS_KEY") {
-        let var = |name: &str| std::env::var(name).map_err(|_| bad(&format!("{name} is not set")));
+    if let Some(key) = given("TACENTA_APNS_KEY") {
+        let var = |name: &str| {
+            given(name)
+                .and_then(|value| value.into_string().ok())
+                .ok_or_else(|| bad(&format!("{name} is not set")))
+        };
         let sandbox = std::env::var("TACENTA_APNS_SANDBOX").is_ok_and(|v| v == "1");
         let apns = Apns::new(
             if sandbox {
@@ -95,7 +124,7 @@ fn push_from_env(server: &Server) -> std::io::Result<String> {
             &var("TACENTA_APNS_TOPIC")?,
             &var("TACENTA_APNS_KEY_ID")?,
             &var("TACENTA_APNS_TEAM_ID")?,
-            &std::fs::read_to_string(key)?,
+            &read("TACENTA_APNS_KEY", key)?,
         )
         .ok_or_else(|| bad("TACENTA_APNS_KEY is not a P-256 PKCS#8 key"))?;
         server
@@ -103,8 +132,8 @@ fn push_from_env(server: &Server) -> std::io::Result<String> {
             .set_sink(Platform::Apple, Some(Arc::new(apns)));
         set.push(if sandbox { "Apple (sandbox)" } else { "Apple" });
     }
-    if let Some(account) = std::env::var_os("TACENTA_FCM_SERVICE_ACCOUNT") {
-        let fcm = Fcm::new(FCM, &std::fs::read_to_string(account)?)
+    if let Some(account) = given("TACENTA_FCM_SERVICE_ACCOUNT") {
+        let fcm = Fcm::new(FCM, &read("TACENTA_FCM_SERVICE_ACCOUNT", account)?)
             .ok_or_else(|| bad("TACENTA_FCM_SERVICE_ACCOUNT is not a service account key file"))?;
         server
             .push()

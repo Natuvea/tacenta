@@ -16,6 +16,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.tacenta_ffi.Alert
 import uniffi.tacenta_ffi.AccountSigner
 import uniffi.tacenta_ffi.Client
 import uniffi.tacenta_ffi.ClientException
@@ -32,7 +33,7 @@ class OrganisationTest {
     private val kept get() = folder.root.resolve("no-backup/organisation-code")
 
     private fun app(buildKey: String = "") = AppModel(phone, buildKey, server::connect)
-        .apply { keep = { KeepState(NoPointer) } }
+        .apply { keep = { _, _ -> KeepState(NoPointer) } }
 
     private suspend fun <T> main(block: suspend () -> T): T = withContext(Dispatchers.Main) { block() }
 
@@ -68,15 +69,40 @@ class OrganisationTest {
 
     // Joining
 
-    @Test fun aBuildWithAKeyNeverAsks() = runBlocking {
-        folder.root.resolve("no-backup").mkdirs()
-        CodeFile(folder.root.resolve("no-backup")).save(TWO)
-        val model = started(ONE)
+    @Test fun aBuildWithAKeyDoesNotAskButOneCanJoinAnother() = runBlocking {
+        var model = started(ONE)
         assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
-        assertEquals("only what it did before", listOf("connect $ONE"), server.log.toList())
+        assertEquals(listOf("connect $ONE"), server.log.toList())
+        assertFalse(main { model.inOrganisation || model.canLeaveOrganisation })
         main { model.useAnotherCode() }
-        assertFalse(main { model.asksForCode })
+        assertEquals(AppModel.Phase.NEEDS_CODE, main { model.phase })
+        main { model.keepCode() }
         assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
+
+        main { model.useAnotherCode() }
+        prefs.edit().putString("signingUp", "anna").commit()
+        assertTrue(refusal { model.join(NONE) } is ClientException.UnknownTenant)
+        assertFalse(kept.exists() || main { model.inOrganisation })
+        assertEquals("anna", prefs.getString("signingUp", null))
+        main { model.join(TWO) }
+        assertEquals(TWO, kept.readText())
+        assertTrue(main { model.inOrganisation })
+        assertEquals("what was begun is forgotten", null, prefs.getString("signingUp", null))
+
+        // Also after a restart, and in an app that had no key before.
+        server.log.clear()
+        model = started(ONE)
+        assertEquals(listOf("connect $TWO"), server.log.toList())
+        main { model.useAnotherCode() }
+        prefs.edit().putString("signingUp", "anna").commit()
+        main { model.leaveOrganisation() }
+        assertFalse(kept.exists() || main { model.inOrganisation })
+        assertEquals(null, prefs.getString("signingUp", null))
+        assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
+
+        // The build's own code, given by hand, is no other organisation.
+        main { model.useAnotherCode(); model.join(ONE) }
+        assertFalse(kept.exists() || main { model.inOrganisation })
     }
 
     @Test fun aBuildWithNoKeyAsksFirstAndTellsNobody() = runBlocking {
@@ -236,6 +262,146 @@ class OrganisationTest {
         assertEquals(ONE, kept.readText())
     }
 
+    // One account with Tacenta and one in an organisation, under one name
+
+    private fun chats(folder: java.io.File) = ChatStore(folder, "anna").load().keys.sorted()
+
+    @Test fun theOtherAccountIsKeptAndOneCanSwitch() = runBlocking {
+        val second = folder.root.resolve("second")
+        val firstChats = listOf("tacenta/sam")
+        prefs.edit().putString("username", "anna").putInt("agreed", 1).commit()
+        server.phoneOf = FakeClient("tacenta/anna")
+        var model = started(ONE)
+        main { model.openChat("tacenta/sam") }
+        assertEquals("Join your organisation", main { model.switchRow })
+        assertEquals(null, main { model.otherAccount })
+
+        // From Me: the code is asked for, and the account stays.
+        main { model.switchAccount() }
+        assertEquals(AppModel.Phase.NEEDS_CODE, main { model.phase })
+        assertEquals("Tacenta", main { model.otherAccount })
+        assertFalse(main { model.hasCode || model.canLeaveOrganisation })
+        assertEquals("agreed once", 1, phone.getSharedPreferences("second", 0).getInt("agreed", 0))
+        assertTrue(main { model.chats.isEmpty() && model.client == null })
+        assertEquals(firstChats, chats(folder.root))
+        main { model.switchAccount() }
+        assertEquals("tacenta", main { model.organisation })
+        assertEquals(firstChats, main { model.chats.keys.toList() })
+
+        // Tacenta's own code goes back too.
+        main { model.switchAccount(); model.join(ONE) }
+        assertEquals("tacenta", main { model.organisation })
+
+        // The same name there is another account.
+        main { model.switchAccount(); model.join(TWO) }
+        assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
+        assertFalse(kept.exists())
+        main { model.movedHere("anna", "other", FakeClient("acme/anna")); model.openChat("acme/kim") }
+        assertEquals("Switch to Tacenta", main { model.switchRow })
+        assertEquals(listOf("acme/kim"), chats(second))
+
+        server.log.clear()
+        main { model.switchAccount() }
+        assertEquals(listOf("connect $ONE", "signIn $ONE"), server.log.toList())
+        assertEquals(firstChats, main { model.chats.keys.toList() })
+        assertEquals("Switch to acme", main { model.switchRow })
+        assertEquals(listOf("acme/kim"), chats(second))
+
+        // A restart opens the one used last.
+        val acme = FakeClient("acme/anna")
+        server.phoneOf = acme
+        main { model.switchAccount() }
+        server.log.clear()
+        model = started(ONE)
+        assertEquals("acme", main { model.organisation })
+        assertEquals(listOf("connect $TWO", "signIn $TWO"), server.log.toList())
+
+        // One that leaves takes nothing of the other.
+        acme.profile = profile(moved = true)
+        main { model.refresh() }
+        assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
+        assertEquals(emptyList<String>(), chats(second))
+        assertEquals(firstChats, chats(folder.root))
+        server.phoneOf = FakeClient("tacenta/anna")
+        main { model.switchAccount() }
+        assertEquals("tacenta", main { model.organisation })
+    }
+
+    /** The SDK keeps a notice only while it is open, and what was typed must go. */
+    @Test fun switchingLosesNoNoticeAndNoMessage() = runBlocking {
+        prefs.edit().putString("username", "anna").commit()
+        val anna = FakeClient("tacenta/anna")
+        server.phoneOf = anna
+        val model = started(ONE)
+        main { model.cameToForeground() }
+        withTimeout(5_000) { while (anna.looks == 0) delay(5) }
+        anna.slowSend = CompletableDeferred()
+        main { model.send("one", "tacenta/sam"); model.send("two", "tacenta/sam") }
+        anna.alerts.add(Alert("1", "computerAdded", "tacenta/sam"))
+        val switching = launch(Dispatchers.Main) { model.switchAccount() }
+        delay(50)
+        anna.slowSend!!.complete(Unit)
+        switching.join()
+        assertEquals(listOf("tacenta/sam", "tacenta/sam"), anna.sentTo.toList())
+        val lines = ChatStore(folder.root, "anna").load().getValue("tacenta/sam").lines
+        assertEquals(3, lines.size)
+        assertEquals("pause, then shutdown", listOf("pause", "shutdown"), anna.log.takeLast(2))
+    }
+
+    /** An earlier move is taken up in the place it was begun in, or not at all. */
+    @Test fun noSwitchingWhileAnEarlierMoveIsTakenUp() = runBlocking {
+        prefs.edit().putString("username", "anna").commit()
+        server.phoneOf = FakeClient("tacenta/anna")
+        val model = started(ONE)
+        main { model.switchAccount(); model.join(TWO) }
+        val second = phone.getSharedPreferences("second", 0)
+        second.edit().putString("moving", "bob").putString("movingKey", "key").commit()
+        main { model.useAnotherCode() }
+        server.phoneOf = FakeClient("acme/bob")
+        server.slow = CompletableDeferred()
+        val before = server.log.size
+        val joining = launch(Dispatchers.Main) { model.join(TWO) }
+        withTimeout(5_000) { while (server.log.size == before) delay(5) }
+        val tried = launch(Dispatchers.Main) { model.keepCode(); model.switchAccount() }
+        delay(50)
+        val phase = main { model.phase }
+        server.slow!!.complete(Unit)
+        tried.join()
+        assertEquals(AppModel.Phase.SIGNED_OUT, phase)
+        joining.join()
+        assertEquals("anna", prefs.getString("username", null))
+        assertEquals("bob", second.getString("username", null))
+        assertEquals("acme", main { model.organisation })
+    }
+
+    /** Joined in a build that carried no code: now Tacenta is the other one. */
+    @Test fun anAccountInAnOrganisationCanGetOneWithTacenta() = runBlocking {
+        folder.root.resolve("no-backup").mkdirs()
+        CodeFile(folder.root.resolve("no-backup")).save(TWO)
+        prefs.edit().putString("username", "anna").commit()
+        server.phoneOf = FakeClient("acme/anna")
+        val model = started(ONE)
+        assertEquals("Switch to Tacenta", main { model.switchRow })
+        server.log.clear()
+        main { model.switchAccount() }
+        assertEquals(AppModel.Phase.SIGNED_OUT, main { model.phase })
+        assertFalse(main { model.inOrganisation })
+        assertEquals("acme", main { model.otherAccount })
+        assertEquals(listOf("connect $ONE"), server.log.toList())
+        assertEquals(TWO, kept.readText())
+        main { model.switchAccount() }
+        assertEquals("acme", main { model.organisation })
+        assertEquals("a build with no code of its own has one account", null, main { app().switchRow })
+        // An account with Tacenta is there now, and the organisation's leaves.
+        phone.getSharedPreferences("second", 0).edit().putString("username", "anna").commit()
+        (server.phoneOf as FakeClient).profile = profile(moved = true)
+        main { model.refresh(); model.useAnotherCode() }
+        server.phoneOf = FakeClient("tacenta/anna")
+        main { model.join(ONE) }
+        assertEquals("tacenta", main { model.organisation })
+        assertEquals("no second account with Tacenta", TWO, kept.readText())
+    }
+
     /** The phone's own key signs in, so a code that is gone locks nobody out. */
     @Test fun anAccountOpensWithoutItsCode() = runBlocking {
         prefs.edit().putString("username", "anna")
@@ -370,7 +536,7 @@ class OrganisationTest {
 
     @Test fun aBuildWithAKeySaysWhatItDidBefore() = runBlocking {
         val model = started(NONE)
-        assertEquals(WORDS, main { model.sayNotOpened(REFUSED) })
+        assertEquals("$WORDS If your organisation gave you a code, join it first.", main { model.sayNotOpened(REFUSED) })
         assertEquals("That isn't your password now.", main { model.sayPasswordRefused(REFUSED, forgot = false) })
         assertEquals(listOf("connect $NONE"), server.log.toList())
     }
@@ -408,6 +574,8 @@ class OrganisationTest {
                     if (username.isEmpty()) throw ClientException.InvalidUsername("no name")
                     throw ClientException.UsernameTaken("taken")
                 }
+
+                override suspend fun appOpened(username: String, keep: KeepState) = false
 
                 override suspend fun signIn(username: String, keep: KeepState): Client {
                     log.add("signIn $key")

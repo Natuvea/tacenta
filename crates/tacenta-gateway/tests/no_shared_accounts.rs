@@ -37,6 +37,7 @@ fn a_gateway_without_the_servers_accounts_makes_no_tenant() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tacenta-gateway"))
         .env_remove("DATABASE_URL")
         .env("GATEWAY_BIND", &addr)
+        .env("GATEWAY_ACCOUNT_DELETION", "on")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -61,6 +62,10 @@ fn a_gateway_without_the_servers_accounts_makes_no_tenant() {
         assert!(answer.contains("no_shared_accounts"), "{path}: {answer}");
         assert!(!answer.contains("api_key"), "{path}: {answer}");
     }
+    // Nor does it take a request to delete an account it does not have.
+    let who = r#"{"organisation":"acme","username":"alice","password":"correct horse"}"#;
+    let answer = ask(&addr, "POST", "/v1/account/delete", who);
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
 
     // What a development server needs of it still works.
     let answer = ask(&addr, "GET", "/.well-known/tacenta", "");

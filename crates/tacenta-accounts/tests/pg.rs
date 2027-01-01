@@ -12,7 +12,10 @@
 #![allow(clippy::await_holding_lock)]
 
 use tacenta_accounts::pg::{PgAccounts, PgError};
-use tacenta_accounts::{AuthError, SignupError};
+use tacenta_accounts::{AccountStore, AuthError, SignupError};
+
+#[path = "common/deletion.rs"]
+mod deletion;
 
 /// Serialize the Postgres tests: they share one database and each starts by
 /// truncating it, so they must not run concurrently. Held for the whole test.
@@ -832,4 +835,302 @@ async fn account_records_keep_times_to_the_hour_on_postgres() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(left, 1, "only the sign-up of the last hour is kept");
+}
+
+macro_rules! deletion_on_postgres {
+    ($($scenario:ident,)*) => {
+        /// Account deletion (decision 0177): the scenarios `tests/deletion.rs`
+        /// runs on the in-memory store.
+        mod deletion_on_postgres {
+            use super::*;
+            $(
+                #[tokio::test]
+                async fn $scenario() {
+                    let _serial = db_serial();
+                    let Some(store) = store().await else {
+                        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+                        return;
+                    };
+                    deletion::$scenario(&AccountStore::postgres(store)).await;
+                }
+            )*
+        }
+    };
+}
+
+deletion_on_postgres! {
+    a_deleted_user_is_gone_and_the_name_is_retired,
+    only_a_due_request_that_nobody_stopped_deletes,
+    asking_again_keeps_the_first_day_until_it_is_stopped,
+    opening_the_app_stops_a_request_until_the_notice_is_shown,
+    a_connection_counts_until_the_app_says_it_is_opened,
+    postponing_gives_every_waiting_request_its_full_wait,
+    a_refused_request_says_nothing_about_what_was_wrong,
+    a_tenant_is_found_by_its_username,
+    hashes_are_added_only_to_a_retired_name,
+    asking_where_a_request_stands_changes_nothing,
+}
+
+/// A store with `acme/alice`, shared so that calls on it can overlap, and a
+/// pool of the test's own to hold locks with.
+async fn acme_alice() -> Option<(
+    std::sync::Arc<PgAccounts>,
+    sqlx::PgPool,
+    tacenta_accounts::TenantId,
+)> {
+    let store = store().await?;
+    let (acme, _) = store
+        .sign_up_tenant("acme", "admin@acme.example", "correct horse")
+        .await
+        .unwrap();
+    store
+        .sign_up_user(&acme.id, "alice", "correct horse")
+        .await
+        .unwrap();
+    let url = std::env::var("TACENTA_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    Some((std::sync::Arc::new(store), pool, acme.id))
+}
+
+/// Wait until `n` of the database's sessions are waiting for a lock.
+async fn wait_for_blocked(pool: &sqlx::PgPool, n: i64) {
+    for _ in 0..200 {
+        let blocked: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity \
+             where datname = current_database() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("{n} calls never waited for each other");
+}
+
+/// A sign-up at the moment a name is deleted loses (decision 0177). The
+/// deletion is held after it removed the user and before it retired the
+/// name; the sign-up then starts, and must not take the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_wins_over_a_sign_up_in_flight_on_postgres() {
+    let _serial = db_serial();
+    let Some((store, pool, t)) = acme_alice().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    // Lets the names be read, and holds back whoever writes one.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("lock table retired_names in share mode")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let deletion = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move { store.delete_user(&t, "alice", &[[1; 32]]).await })
+    };
+    wait_for_blocked(&pool, 1).await;
+    let sign_up = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move { store.sign_up_user(&t, "alice", "another horse").await })
+    };
+    wait_for_blocked(&pool, 2).await;
+    hold.commit().await.unwrap();
+
+    assert!(deletion.await.unwrap().unwrap());
+    assert!(
+        matches!(
+            sign_up.await.unwrap(),
+            Err(PgError::Signup(SignupError::UsernameTaken))
+        ),
+        "a sign-up took the name of an account being deleted"
+    );
+    let users: i64 = sqlx::query_scalar("select count(*) from users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 0);
+}
+
+/// Opening the app at the moment the request is carried out: whichever
+/// reaches the request first wins, whole. Here it is the person, whose
+/// `opened` is held after it stopped the request and before it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_the_app_wins_over_a_due_deletion_in_flight_on_postgres() {
+    let _serial = db_serial();
+    let Some((store, pool, t)) = acme_alice().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    store
+        .request_deletion("acme", "alice", "correct horse", 0)
+        .await
+        .unwrap();
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("select 1 from users for update")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let opened = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move { store.opened(&t, "alice").await })
+    };
+    wait_for_blocked(&pool, 1).await;
+    let deletion = {
+        let (store, t) = (store.clone(), t.clone());
+        tokio::spawn(async move { store.delete_user_if_due(&t, "alice", 31, &[]).await })
+    };
+    wait_for_blocked(&pool, 2).await;
+    hold.commit().await.unwrap();
+
+    assert!(opened.await.unwrap().unwrap(), "the notice is owed");
+    assert!(
+        !deletion.await.unwrap().unwrap(),
+        "a stopped request deleted"
+    );
+    store
+        .sign_in(&t, "alice", "correct horse")
+        .await
+        .expect("the account is still there");
+}
+
+/// Opening the app while the account is deleted or purged: each takes the web
+/// request before the user, so one waits for the other and none is broken off
+/// as a deadlock. The deletion is held on the user's session, which goes with
+/// the user, while the app says it was opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_the_app_and_a_deletion_never_deadlock_on_postgres() {
+    for purge in [false, true] {
+        let _serial = db_serial();
+        let Some((store, pool, t)) = acme_alice().await else {
+            eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+            return;
+        };
+        store.sign_in(&t, "alice", "correct horse").await.unwrap();
+        store
+            .request_deletion("acme", "alice", "correct horse", 0)
+            .await
+            .unwrap();
+        if purge {
+            sqlx::query("insert into retired_names values ($1, 'alice')")
+                .bind(t.as_str())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("select 1 from sessions for update")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let deletion = {
+            let (store, t) = (store.clone(), t.clone());
+            tokio::spawn(async move {
+                match purge {
+                    false => store.delete_user(&t, "alice", &[]).await,
+                    true => store.purge_retired().await.map(|users| users == 1),
+                }
+            })
+        };
+        wait_for_blocked(&pool, 1).await;
+        let opened = {
+            let (store, t) = (store.clone(), t.clone());
+            tokio::spawn(async move { store.opened(&t, "alice").await })
+        };
+        wait_for_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+
+        assert!(deletion.await.unwrap().unwrap(), "purge: {purge}");
+        assert!(!opened.await.unwrap().unwrap(), "purge: {purge}");
+    }
+}
+
+/// A web request made with a password that is changed, or for an account that
+/// is deleted, while it is being checked leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_loses_to_a_password_change_or_a_deletion_in_flight_on_postgres() {
+    for change in [
+        "update users set password_hash = 'changed elsewhere'",
+        "delete from users",
+    ] {
+        let _serial = db_serial();
+        let Some((store, pool, _)) = acme_alice().await else {
+            eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+            return;
+        };
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query(change).execute(&mut *hold).await.unwrap();
+        let request = tokio::spawn(async move {
+            store
+                .request_deletion("acme", "alice", "correct horse", 0)
+                .await
+        });
+        // It has read the old password hash, and waits to use the user's row.
+        wait_for_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        assert!(
+            matches!(
+                request.await.unwrap(),
+                Err(PgError::Auth(AuthError::InvalidCredentials))
+            ),
+            "{change}"
+        );
+        let left: i64 = sqlx::query_scalar("select count(*) from deletion_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{change}");
+    }
+}
+
+/// Restoring a backup brings a deleted user back; the purge removes them
+/// again, with their session and request, and leaves everyone else. A
+/// deletion of the restored user adds to the hashes already kept.
+#[tokio::test]
+async fn a_restored_user_under_a_retired_name_is_purged_on_postgres() {
+    let _serial = db_serial();
+    let Some((store, pool, t)) = acme_alice().await else {
+        eprintln!("skipping: set TACENTA_TEST_DATABASE_URL to run the Postgres tests");
+        return;
+    };
+    store
+        .sign_up_user(&t, "bob", "correct horse")
+        .await
+        .unwrap();
+    for user in ["alice", "bob"] {
+        store.sign_in(&t, user, "correct horse").await.unwrap();
+        store
+            .request_deletion("acme", user, "correct horse", 0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.purge_retired().await.unwrap(), 0);
+
+    // The names come from the live database, the users from the backup.
+    sqlx::query("insert into retired_names values ($1, 'alice', array[$2])")
+        .bind(t.as_str())
+        .bind(&[1u8; 32][..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(store.purge_retired().await.unwrap(), 1);
+    for table in ["users", "sessions", "deletion_requests"] {
+        let left: Vec<String> = sqlx::query_scalar(&format!("select username from {table}"))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["bob"], "{table}");
+    }
+
+    sqlx::query("insert into users values ($1, 'alice', 'hash')")
+        .bind(t.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store.delete_user(&t, "alice", &[[2; 32]]).await.unwrap());
+    assert_eq!(
+        store.retired().await.unwrap(),
+        [("acme/alice".to_string(), vec![[1; 32], [2; 32]])]
+    );
 }

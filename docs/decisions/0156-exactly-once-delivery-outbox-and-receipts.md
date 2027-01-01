@@ -47,7 +47,13 @@ and a resend still waiting is stored once. Three gaps remain:
      later polls: first after 4, doubling to every 512, 10 times, and again
      from the start after a restore. The poll is the clock, since there is
      no clock here that every head (Rust, Swift, Kotlin, the Node module)
-     shares.
+     shares. (Since 2.1.0 this is how a message waits that the relay has.
+     One the relay never answered for goes first, before anything newer to
+     that device: the recipient keeps the keys of a few steps back only.
+     After 3 failed resends it waits as above and lets newer ones pass. An
+     outage counts as one failure at most, and none if no connection could be
+     made. One over 64 KiB waits for the poll, and no send waits for it: a
+     slow network may never carry it.)
    - Saved after the inbox, in the same section (encrypted in a sealed
      state). State v7 and v8 are unreleased, so their version is unchanged.
 4. **The recipient's record.** The recipient records each ciphertext it

@@ -738,7 +738,7 @@ impl<P: CryptoProvider> Engine<P> {
         let approval = Approval {
             acc_sig,
             computer: contacts.and_then(|c| c.own_computer),
-            records: contacts.and_then(|c| c.records()).unwrap_or_default(),
+            records: contacts.and_then(|c| c.records(0)).unwrap_or_default(),
         };
         let sealed = crate::encrypt_under(&seal, APPROVAL_AD, &approval.encode());
         self.send_sealed(&to, sealed).await?;
@@ -1013,6 +1013,9 @@ impl<P: CryptoProvider> Engine<P> {
         if let Some(c) = self.contacts.as_mut() {
             c.own = Some(list);
             c.own_handover = Some(h.clone());
+            // The new phone numbers its records afresh, or not at all if its
+            // SDK is an earlier one. From the old phone none are taken now.
+            c.own_computer = None;
         }
         self.state_generation = self.state_generation.saturating_add(1);
         self.save_due = true;

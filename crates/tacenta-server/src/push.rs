@@ -10,11 +10,13 @@
 //! in the headers). No sender, no count, no content.
 //!
 //! At most one wake is outstanding per phone: after one, the next waits
-//! until the phone connects or 15 minutes pass. A token is taken only from
-//! a device its account's list names as the phone, and dropped when the
-//! phone turns push off, when the list no longer names it, when the push
-//! service says it is no longer valid, or when it has not been refreshed
-//! for 60 days. Computers keep 0017's in-band wake only.
+//! until the phone connects or 15 minutes pass. One that did not go is tried
+//! once more after 30 seconds, and if that fails too the next message tries
+//! again. A token is taken only from a device its account's list names as
+//! the phone, and dropped when the phone turns push off, when the list no
+//! longer names it, when the push service says it is no longer valid, or
+//! when it has not been refreshed for 60 days. Computers keep 0017's in-band
+//! wake only.
 //!
 //! Apple or Google learn that the app is on a device tied to a platform
 //! account, and when it is woken; matching wakes to sends can suggest who
@@ -26,13 +28,18 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tacenta_directory::Directory;
 use tacenta_relay::DeviceAddr;
 pub use tacenta_relay::{Platform, PushToken};
+use tokio::sync::oneshot;
 
 /// How long after a wake the next one may be sent, if the phone has not
 /// connected meanwhile.
 pub const WAKE_AGAIN_SECS: u64 = 15 * 60;
+
+/// How long after a wake that did not go it is tried once more.
+pub const RETRY_SECS: u64 = 30;
 
 /// How long a token lives without being set again.
 pub const TOKEN_LIFE_SECS: u64 = 60 * 24 * 60 * 60;
@@ -60,7 +67,7 @@ pub enum Sent {
     Delivered,
     /// The push service says the token is no longer valid: it is dropped.
     Gone,
-    /// It did not go (a network or service failure); the next wake may.
+    /// It did not go (a network or service failure); it is tried once more.
     Failed,
 }
 
@@ -127,6 +134,10 @@ struct Entry {
     refreshed: u64,
     /// When it was last woken, until it connects.
     woken: Option<u64>,
+    /// Held while a wake that failed waits to be tried once more. Dropping
+    /// it ends the wait: so does the phone connecting, another token or none,
+    /// and a later wake that fails, which leaves at most one waiting.
+    retry: Option<oneshot::Sender<()>>,
 }
 
 /// The server's push tokens and push services: the transport's
@@ -204,6 +215,24 @@ impl PushWaker {
         }
     }
 
+    /// Drop every token of `handle`, a deleted account (decision 0177).
+    pub fn remove_user(&self, handle: &str) {
+        self.tokens
+            .lock()
+            .expect("push mutex poisoned")
+            .retain(|device, _| device.user != handle);
+    }
+
+    /// Drop every token not set again for [`TOKEN_LIFE_SECS`], though nobody
+    /// writes to its phone.
+    pub(crate) fn drop_expired(&self) {
+        let now = self.now();
+        self.tokens
+            .lock()
+            .expect("push mutex poisoned")
+            .retain(|_, entry| now.saturating_sub(entry.refreshed) <= TOKEN_LIFE_SECS);
+    }
+
     /// Whether `device` holds a token now. For tests.
     #[doc(hidden)]
     pub fn holds(&self, device: &DeviceAddr) -> bool {
@@ -256,6 +285,22 @@ fn drop_if(tokens: &Mutex<HashMap<DeviceAddr, Entry>>, device: &DeviceAddr, toke
     }
 }
 
+/// Change `device`'s entry if it still holds `token` and was last woken at
+/// `woken`; whether it does.
+fn change_if(
+    tokens: &Mutex<HashMap<DeviceAddr, Entry>>,
+    device: &DeviceAddr,
+    token: &PushToken,
+    woken: u64,
+    change: impl FnOnce(&mut Entry),
+) -> bool {
+    let mut tokens = tokens.lock().expect("push mutex poisoned");
+    let entry = tokens
+        .get_mut(device)
+        .filter(|e| e.push == *token && e.woken == Some(woken));
+    entry.map(change).is_some()
+}
+
 fn read_snapshot(bytes: &[u8]) -> Option<HashMap<DeviceAddr, Entry>> {
     let (&1, rest) = bytes.split_first()? else {
         return None;
@@ -287,6 +332,7 @@ fn read_snapshot(bytes: &[u8]) -> Option<HashMap<DeviceAddr, Entry>> {
                 push,
                 refreshed: u64::from_be_bytes(refreshed.try_into().ok()?),
                 woken: None,
+                retry: None,
             },
         );
     }
@@ -336,6 +382,7 @@ impl tacenta_transport::Waker for PushWaker {
                 push,
                 refreshed: now,
                 woken: None,
+                retry: None,
             },
         );
         true
@@ -349,6 +396,7 @@ impl tacenta_transport::Waker for PushWaker {
             .get_mut(device)
         {
             entry.woken = None;
+            entry.retry = None;
         }
     }
 
@@ -384,8 +432,24 @@ impl tacenta_transport::Waker for PushWaker {
         let device = device.clone();
         let tokens = self.tokens.clone();
         tokio::spawn(async move {
-            if sink.send(&push.token).await == Sent::Gone {
-                drop_if(&tokens, &device, &push);
+            let mut sent = sink.send(&push.token).await;
+            if sent == Sent::Failed {
+                let (retry, ended) = oneshot::channel();
+                if !change_if(&tokens, &device, &push, now, |e| e.retry = Some(retry)) {
+                    return;
+                }
+                let wait = Duration::from_secs(RETRY_SECS);
+                if tokio::time::timeout(wait, ended).await.is_ok() {
+                    return;
+                }
+                sent = sink.send(&push.token).await;
+            }
+            match sent {
+                Sent::Delivered => {}
+                Sent::Gone => drop_if(&tokens, &device, &push),
+                Sent::Failed => {
+                    change_if(&tokens, &device, &push, now, |e| e.woken = None);
+                }
             }
         });
     }
@@ -407,6 +471,7 @@ mod tests {
             },
             refreshed,
             woken: Some(7),
+            retry: None,
         }
     }
 

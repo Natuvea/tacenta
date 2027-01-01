@@ -15,6 +15,8 @@ targets:
     platform: iOS
     sources:
       - TacentaChat
+      # The terms, blocking and reports, in the words every app uses.
+      - {path: ../policy.json, buildPhase: resources}
       # The licences ask to be shown to whoever has the app.
       - {path: ../../LICENSE, buildPhase: resources}
       - {path: ../../NOTICE, buildPhase: resources}

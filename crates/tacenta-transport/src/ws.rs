@@ -6,8 +6,9 @@
 //! [`WsStream`] presents a WebSocket as an `AsyncRead + AsyncWrite` byte
 //! stream, so the existing `establish` paths speak the unchanged framing over
 //! it, and [`connect`] opens one over this crate's own TCP and TLS. Every
-//! write becomes one binary message; reads concatenate binary messages, so
-//! message boundaries carry no meaning and the framing is the only framing.
+//! write becomes one binary message, of 16 KiB at most, taken once the one
+//! before has left; reads concatenate binary messages, so message boundaries
+//! carry no meaning and the framing is the only framing.
 //!
 //! Text messages are a protocol error, and a close frame is end of stream.
 
@@ -21,9 +22,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::url::Target;
 use crate::{AccountConnection, ClientTls, Connection, DirConnection, ProvisionConnection};
+
+/// The most that one write takes. A client ends a connection on which
+/// nothing moves while an answer is owed, and what it sees move is what is
+/// taken here: a long frame taken whole would look like silence.
+const PIECE: usize = 16 * 1024;
 
 /// The stream under a client WebSocket: TCP, or TLS over TCP.
 pub enum MaybeTls {
@@ -145,6 +152,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let buf = &buf[..buf.len().min(PIECE)];
         ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(io_err)?;
         Pin::new(&mut self.inner)
             .start_send(Message::Binary(Bytes::copy_from_slice(buf)))
@@ -178,18 +186,23 @@ pub async fn connect(url: &str, tls: &ClientTls) -> io::Result<WsStream<MaybeTls
     } else {
         MaybeTls::Plain(tcp)
     };
-    let (stream, _response) =
-        tokio_tungstenite::client_async(url, io)
-            .await
-            .map_err(|e| match e {
-                // An older gateway refuses with the HTTP status.
-                tokio_tungstenite::tungstenite::Error::Http(ref r)
-                    if r.status().as_u16() == 429 =>
-                {
-                    crate::rate_limited()
-                }
-                e => io_err(e),
-            })?;
+    over(url, io).await
+}
+
+/// The handshake of [`connect`], over a stream already open.
+async fn over<S: AsyncRead + AsyncWrite + Unpin>(url: &str, io: S) -> io::Result<WsStream<S>> {
+    // Every message goes straight to `io`. The library would gather 128 KiB
+    // first, which would count as sent.
+    let config = WebSocketConfig::default().write_buffer_size(0);
+    let (stream, _response) = tokio_tungstenite::client_async_with_config(url, io, Some(config))
+        .await
+        .map_err(|e| match e {
+            // An older gateway refuses with the HTTP status.
+            tokio_tungstenite::tungstenite::Error::Http(ref r) if r.status().as_u16() == 429 => {
+                crate::rate_limited()
+            }
+            e => io_err(e),
+        })?;
     Ok(WsStream::new(stream))
 }
 
@@ -276,6 +289,40 @@ mod tests {
         write_frame(&mut ws, b"two").await.unwrap();
         assert_eq!(read_frame(&mut ws).await.unwrap().unwrap(), b"one");
         assert_eq!(read_frame(&mut ws).await.unwrap().unwrap(), b"two");
+    }
+
+    /// A long write is taken only as fast as it leaves, so that whoever
+    /// counts what is taken sees a slow network move.
+    #[tokio::test]
+    async fn a_long_write_is_taken_as_it_leaves() {
+        use std::cell::Cell;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (near, far) = tokio::io::duplex(1024);
+        let (near, far) = tokio::join!(
+            over("ws://peer/", near),
+            tokio_tungstenite::accept_async(far)
+        );
+        let (mut near, mut far) = (near.unwrap(), WsStream::new(far.unwrap()));
+        let long: Vec<u8> = (0..1u32 << 18).flat_map(u32::to_be_bytes).collect();
+        let taken = Cell::new(0);
+        let writes = async {
+            while taken.get() < long.len() {
+                let n = near.write(&long[taken.get()..]).await.unwrap();
+                taken.set(taken.get() + n);
+            }
+            near.flush().await.unwrap();
+        };
+        let reads = async {
+            let mut came = Vec::new();
+            while came.len() < long.len() {
+                assert!(far.read_buf(&mut came).await.unwrap() > 0);
+                let ahead = taken.get() - came.len();
+                assert!(ahead <= 4 * PIECE, "{ahead} bytes taken and not sent");
+            }
+            came
+        };
+        let ((), came) = tokio::join!(writes, reads);
+        assert!(came == long);
     }
 
     #[tokio::test]

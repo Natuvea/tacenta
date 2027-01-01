@@ -5,6 +5,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tacenta_accounts::{AccountResponse, AccountStore, Accounts};
 use tacenta_client::{ClientTls, ServiceDocument, TenantHandle, Tls};
@@ -100,4 +101,67 @@ async fn two_users_message_through_the_carriage() {
         alice.receive().await.unwrap()[0].plaintext,
         b"after reconnect"
     );
+}
+
+/// A port that carries connections to `port` until the signal, and then
+/// nothing more on those there are, without closing them.
+async fn goes_silent(port: u16) -> (u16, Arc<tokio::sync::Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap().port();
+    let silence = Arc::new(tokio::sync::Notify::new());
+    let signal = silence.clone();
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = listener.accept().await {
+            let signal = signal.clone();
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    () = signal.notified() => std::future::pending().await,
+                }
+            });
+        }
+    });
+    (at, silence)
+}
+
+/// The network goes silent behind the gateway, whose WebSocket stays open: a
+/// send does not wait for it, and arrives over a new one, once.
+#[tokio::test]
+async fn a_send_into_silence_arrives_through_the_carriage() {
+    let (mut ports, api_key) = server().await;
+    let (relay, silence) = goes_silent(ports[1]).await;
+    ports[1] = relay;
+    let doc = gateway(ports).await;
+    let tenant = TenantHandle::from_document(&api_key, &doc, &ClientTls::web_pki())
+        .await
+        .unwrap()
+        .websocket()
+        .unwrap();
+    tenant.sign_up("alice", "hunter2!!").await.unwrap();
+    tenant.sign_up("bob", "hunter2!!").await.unwrap();
+    let mut alice = tenant.sign_in("alice", "hunter2!!").await.unwrap();
+    let mut bob = tenant.sign_in("bob", "hunter2!!").await.unwrap();
+
+    silence.notify_waiters();
+    let sent = async {
+        let sent = alice.send(bob.address(), b"into silence");
+        tokio::time::timeout(Duration::from_secs(29), sent).await
+    };
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::time::resume();
+    };
+    let (sent, ()) = tokio::join!(sent, later);
+    sent.expect("it waits for a dead connection").unwrap();
+
+    bob.reconnect().await.unwrap();
+    let inbox = bob.receive().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].plaintext, b"into silence");
+    assert!(bob.drain().await.unwrap().is_empty());
 }

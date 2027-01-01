@@ -300,6 +300,38 @@ func keepFrom(_ cmd: [String: Any]) throws -> KeepState? {
         guard let words = cmd["words"] as? [String] else { throw malformed("words is a list of strings") }
         _ = try await client(cmd).devices().changePassword(accountKey: key, with: .words(words: words), new: try str(cmd, "new"))
         return [:]
+    case "deleteAccount":
+        let with: DeleteWith
+        if let password = cmd["password"] as? String {
+            with = .current(password: password)
+        } else if let words = cmd["words"] as? [String] {
+            with = .words(words: words)
+        } else {
+            with = .accountKey(key: try softwareAccountSigner(scalar: try unhex(try str(cmd, "scalar"))))
+        }
+        try await client(cmd).devices().deleteAccount(with: with)
+        return [:]
+    case "appOpened":
+        guard let keep = try keepFrom(cmd) else {
+            return ["notice": try await client(cmd).devices().appOpened()]
+        }
+        return ["notice": try await connected().appOpened(username: try str(cmd, "user"), keep: keep)]
+    case "deletionNoticeShown":
+        guard let keep = try keepFrom(cmd) else {
+            try await client(cmd).devices().deletionNoticeShown()
+            return [:]
+        }
+        try await connected().deletionNoticeShown(username: try str(cmd, "user"), keep: keep)
+        return [:]
+    case "deletionState":
+        switch try await client(cmd).devices().deletionState() {
+        case .none: return ["state": "none"]
+        case let .waiting(due): return ["state": "waiting", "due": due]
+        case .stopped: return ["state": "stopped"]
+        }
+    case "isWiped":
+        guard let keep = try keepFrom(cmd) else { throw malformed("isWiped takes keep") }
+        return ["wiped": try keep.isWiped()]
     case "verifyCode":
         let user = try str(cmd, "user")
         let check = try await client(cmd).contacts().check(username: user)
@@ -474,7 +506,8 @@ func keepFrom(_ cmd: [String: Any]) throws -> KeepState? {
          "checkByCall", "callNumbers", "confirmCall", "checked", "signInComputer", "newLinkCode", "linkNumbers",
          "finishLink", "addComputer", "linkedComputer", "linkReady", "confirmLink", "computerState", "advanceClock",
          "renewalDue", "keepSignedIn", "removeComputer", "signOutComputer", "moveToThisPhone", "moveToPhone",
-         "movedAway", "signInPhone", "recoverOnThisPhone", "newWords", "confirmNewWords":
+         "movedAway", "signInPhone", "recoverOnThisPhone", "newWords", "confirmNewWords", "deleteAccount",
+         "appOpened", "deletionNoticeShown", "deletionState", "isWiped":
         #if TACENTA_HARNESS
         return try await phone(cmd)
         #else

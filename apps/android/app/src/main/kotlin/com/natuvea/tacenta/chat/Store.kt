@@ -21,6 +21,53 @@ enum class Sending {
     UNKNOWN,
 }
 
+/**
+ * The beginning of a text too long to draw whole in a chat, or null for any
+ * other: at most 2,000 characters and 40 lines. Counted in the parts a
+ * character can be made of, since one can have thousands.
+ */
+fun beginning(text: String): String? = endOf(text, 0).takeIf { it < text.length }?.let { text.substring(0, it) + "…" }
+
+/** Where the 2,000 characters or 40 lines from [from] end. */
+private fun endOf(text: String, from: Int): Int {
+    var at = from
+    var lines = 40
+    repeat(2_000) {
+        if (at == text.length) return at
+        if (text[at] in "\n\u000B\u000C\r\u0085\u2028\u2029" && --lines == 0) return at
+        at = text.offsetByCodePoints(at, 1)
+    }
+    return at
+}
+
+/**
+ * All of [text], to draw one piece under another. A piece ends where a line
+ * does, or one could see the cut: [lastLine] says where the last line of a
+ * piece starts, and the next piece goes on from there.
+ */
+fun pieces(text: String, lastLine: (String) -> Int): List<String> = buildList {
+    var from = 0
+    while (true) {
+        val end = endOf(text, from)
+        val piece = text.substring(from, end)
+        if (end == text.length) { add(piece); return@buildList }
+        if (text[end] == '\n') { add(piece); from = end + 1; continue }
+        val cut = lastLine(piece).takeIf { it > 0 } ?: piece.length
+        add(piece.take(cut).removeSuffix("\n"))
+        from += cut
+    }
+}
+
+/** Whether more than two screens are left: what is [below] the edge of this one, and the [rows] after it. */
+fun isFar(below: Int, rows: Sequence<Int>, screen: Int): Boolean {
+    var left = below
+    // Stops as soon as it knows: a chat can have thousands of rows.
+    return left > 2 * screen || rows.any { left += it; left > 2 * screen }
+}
+
+/** How many messages from the friend come after the first [seen] of [lines]. */
+fun newAfter(seen: Int, lines: List<ChatLine>) = lines.drop(seen).count { it.kind == Kind.THEIRS }
+
 /** One line in a chat: a message, or a grey notice in the middle. */
 class ChatLine(
     /** The SDK's id; a message of ours has one of the app's until it is sent. */
@@ -44,11 +91,13 @@ class ChatLine(
         return why?.let { "$said\n$it" } ?: said
     }
 
-    /** The line in the list of chats, where only the text shows. */
-    val preview: String get() = when (sending) {
-        Sending.FAILED -> "Not sent: $text"
-        Sending.UNKNOWN -> "Maybe not sent: $text"
-        else -> text
+    /** The line in the list of chats, where only the text shows: no more than the line can hold. */
+    val preview: String get() = text.take(200).let {
+        when (sending) {
+            Sending.FAILED -> "Not sent: $it"
+            Sending.UNKNOWN -> "Maybe not sent: $it"
+            else -> it
+        }
     }
 
     /**
@@ -148,7 +197,7 @@ fun displayName(user: String) = user.substringAfterLast('/')
 class ChatStore(private val file: File) {
     private val tmp = File(file.path + ".tmp")
 
-    constructor(context: Context, username: String) : this(File(context.filesDir, "chats-$username.json"))
+    constructor(files: File, username: String) : this(File(files, "chats-$username.json"))
 
     /** Chat backgrounds, beside the chats. */
     private val photos get() = file.absoluteFile.parentFile?.listFiles { f -> f.name.startsWith(PHOTO) } ?: emptyArray()

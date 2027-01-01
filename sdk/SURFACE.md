@@ -15,6 +15,8 @@ One tenant: connected with its API key (and the server's name, hosted Tacenta by
 | signUp | `Tenant::sign_up` | - | `Tenant.signUp` | `Tenant.signUp` |
 | resumeSignUp | `Tenant::resume_sign_up` | - | `Tenant.resumeSignUp` | `Tenant.resumeSignUp` |
 | signIn | `Tenant::sign_in` | - | `Tenant.signIn` | `Tenant.signIn` |
+| appOpened | `Tenant::app_opened` | - | `Tenant.appOpened` | `Tenant.appOpened` |
+| deletionNoticeShown | `Tenant::deletion_notice_shown` | - | `Tenant.deletionNoticeShown` | `Tenant.deletionNoticeShown` |
 | signInComputer | `Tenant::sign_in_computer` | `Tenant.signInComputer` | `Tenant.signInComputer` | `Tenant.signInComputer` |
 | moveToThisPhone | `Tenant::move_to_this_phone` | - | `Tenant.moveToThisPhone` | `Tenant.moveToThisPhone` |
 | recoverOnThisPhone | `Tenant::recover_on_this_phone` | - | `Tenant.recoverOnThisPhone` | `Tenant.recoverOnThisPhone` |
@@ -22,6 +24,8 @@ One tenant: connected with its API key (and the server's name, hosted Tacenta by
 - **signUp**: Phone only.
 - **resumeSignUp**: Phone only.
 - **signIn**: Phone only.
+- **appOpened**: Phone only.
+- **deletionNoticeShown**: Phone only.
 - **moveToThisPhone**: Phone only.
 - **recoverOnThisPhone**: Phone only.
 
@@ -54,9 +58,15 @@ The people this user has checked (`client.contacts()`). A message goes only to s
 | check | `ContactChecks::check` | - | `ContactChecks.check` | `ContactChecks.check` |
 | checkByCall | `ContactChecks::check_by_call` | - | `ContactChecks.checkByCall` | `ContactChecks.checkByCall` |
 | list | `ContactChecks::list` | `Contacts.list` | `ContactChecks.list` | `ContactChecks.list` |
+| block | `ContactChecks::block` | - | `ContactChecks.block` | `ContactChecks.block` |
+| unblock | `ContactChecks::unblock` | - | `ContactChecks.unblock` | `ContactChecks.unblock` |
+| remove | `ContactChecks::remove` | - | `ContactChecks.remove` | `ContactChecks.remove` |
 
 - **check**: Phone only.
 - **checkByCall**: Phone only.
+- **block**: Phone only. The computer's list leaves out whom the phone blocked.
+- **unblock**: Phone only. The computer's list leaves out whom the phone blocked.
+- **remove**: Phone only. The computer's list leaves out whom the phone removed.
 
 ## Devices
 
@@ -73,6 +83,10 @@ This account's devices (`client.devices()`): the phone and at most one computer.
 | backUp | `Devices::back_up` | - | `Devices.backUp` | `Devices.backUp` |
 | changePassword | `Devices::change_password` | - | `Devices.changePassword` | `Devices.changePassword` |
 | newWords | `Devices::new_words` | - | `Devices.newWords` | `Devices.newWords` |
+| deleteAccount | `Devices::delete_account` | - | `Devices.deleteAccount` | `Devices.deleteAccount` |
+| appOpened | `Devices::app_opened` | - | `Devices.appOpened` | `Devices.appOpened` |
+| deletionNoticeShown | `Devices::deletion_notice_shown` | - | `Devices.deletionNoticeShown` | `Devices.deletionNoticeShown` |
+| deletionState | `Devices::deletion_state` | - | `Devices.deletionState` | `Devices.deletionState` |
 
 - **add**: Phone only.
 - **moveTo**: Phone only.
@@ -81,6 +95,10 @@ This account's devices (`client.devices()`): the phone and at most one computer.
 - **backUp**: Phone only.
 - **changePassword**: Phone only.
 - **newWords**: Phone only.
+- **deleteAccount**: Phone only.
+- **appOpened**: Phone only.
+- **deletionNoticeShown**: Phone only.
+- **deletionState**: Phone only.
 
 ## Messages
 
@@ -106,6 +124,7 @@ Every SDK has one error type, and your app looks at its kind. Rust: `Error::kind
 | WeakPassword | `ErrorKind::WeakPassword` | `"weakPassword"` | `ClientError.WeakPassword` | `ClientException.WeakPassword` |
 | SignUpRefused | `ErrorKind::SignUpRefused` | `"signUpRefused"` | `ClientError.SignUpRefused` | `ClientException.SignUpRefused` |
 | SignInRefused | `ErrorKind::SignInRefused` | `"signInRefused"` | `ClientError.SignInRefused` | `ClientException.SignInRefused` |
+| AccountDeleted | `ErrorKind::AccountDeleted` | `"accountDeleted"` | `ClientError.AccountDeleted` | `ClientException.AccountDeleted` |
 | IdentityMismatch | `ErrorKind::IdentityMismatch` | `"identityMismatch"` | `ClientError.IdentityMismatch` | `ClientException.IdentityMismatch` |
 | NotFound | `ErrorKind::NotFound` | `"notFound"` | `ClientError.NotFound` | `ClientException.NotFound` |
 | RateLimited | `ErrorKind::RateLimited` | `"rateLimited"` | `ClientError.RateLimited` | `ClientException.RateLimited` |
@@ -128,6 +147,7 @@ Every SDK has one error type, and your app looks at its kind. Rust: `Error::kind
 - **WeakPassword**: The password is too weak. Ask for a stronger one.
 - **SignUpRefused**: Sign-up was refused: it is closed, or the username is reserved.
 - **SignInRefused**: Sign-in was refused, or the session ended. On a phone, the account may be on a new phone now. The error does not say which detail was wrong, on purpose. With the 13 words or a password change, it can also mean the API key was revoked.
+- **AccountDeleted**: This account was deleted, and nobody can use its username again. If this phone asked for it, the SDK has wiped what it saved here: clear the account from your app. If not, the SDK has changed nothing: say that the account was deleted, and let the person clear it. Never clear it by yourself, as this is only the server's word.
 - **IdentityMismatch**: This address belongs to a different device, or the saved state belongs to another person or device.
 - **NotFound**: Nobody is registered at this address.
 - **RateLimited**: Too many requests, or too many messages are still on their way. If `send` gave this, the message was not sent. Wait, then try again.
