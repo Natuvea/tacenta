@@ -6,6 +6,13 @@ sits at the top under its version before the tag exists, and
 the order of a release). Dates are the day the tag was pushed. Earlier tags
 (v1.0.0 to v1.1.2) predate this file; the commits carry their story.
 
+## v2.1.1 (2027-01-01)
+
+- **The server wakes Android phones.** Google refused each wake, because the
+  server wrote `bearer` where Google reads only `Bearer`. Messages still came
+  when the app was opened. iPhones were woken. Do: if you run your own server
+  with Firebase, update it. The SDK is the same as 2.1.0.
+
 ## v2.1.0 (2027-01-01)
 
 - **Block or delete someone checked.** `ContactChecks` has `block`, `unblock`
@@ -42,7 +49,7 @@ the order of a release). Dates are the day the tag was pushed. Earlier tags
   no longer takes a reader who scrolled back to the end: a button there shows
   how many are new, or a down arrow from more than two screens back.
 - **The Android example app** now shows alerts on Android 11 and 12 too, from a
-  server that sends them. Hosted Tacenta does not yet.
+  server that sends them. Hosted Tacenta sends them only to our own Tacenta app.
 - **The server is ready to delete an account, and it is switched off**
   (decision 0177). On hosted Tacenta nobody can delete one yet. Once it is on, a
   person's phone deletes their account at once, and a web request with the
@@ -89,7 +96,10 @@ the order of a release). Dates are the day the tag was pushed. Earlier tags
   Apple or Google did not take is tried once more after 30 seconds, and if that
   fails too the next message tries again. The server's log says why, the same
   line at most once an hour.
-- **Updates the pinned core.**
+- **Updates the pinned core**, which fixes GHSA-6f9j-rf77-5qww: in a very
+  one-sided conversation, the renewal of a session's post-quantum keys could
+  stop for good. Messages kept arriving, and no key or message was exposed.
+  Do: update the apps on both sides of a conversation.
 
 ## v2.0.1 (2026-12-29)
 

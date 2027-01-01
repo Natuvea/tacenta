@@ -175,7 +175,7 @@ same time, or these words change first.
   for 60 days, an iPhone's app was swiped away, or the account is the one on
   the phone that is not in use. An older app stops a request but shows no
   notice.
-- Someone who has the lost phone and can unlock it can stop the owner's web
+- Someone who has the lost phone and can open it can stop the owner's web
   request. With an older app, a lost phone that is still on stops it when a
   friend writes.
   The page says to erase the phone first.

@@ -331,7 +331,7 @@ device then goes undetected.
   already theirs to take.
   **What is left**: someone who knows the password can delete the account of a
   person who does not open the app for 30 days and misses the daily alert.
-  Someone who can unlock the lost phone can stop its owner's request each
+  Someone who can open the lost phone can stop its owner's request each
   time. Someone who holds the unlocked phone and the password deletes at once.
   The server and the gateway are trusted to keep to the 30 days, as a server
   that wants to destroy an account can do so anyway. A deleted name stays

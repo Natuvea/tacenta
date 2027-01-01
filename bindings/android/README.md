@@ -326,7 +326,8 @@ calls.
 
 On a phone, call `pause()` when the app goes to the background and `resume()`
 when it comes back or a push wakes it. Paused, the phone counts as gone, so
-a server that sends push wakes it (hosted Tacenta does not yet); the flow waits quietly, a message for which
+a server that sends push wakes it (hosted Tacenta wakes only our own app); the
+flow waits quietly, a message for which
 `send` returned is kept until `resume()`, and a step the person has not finished
 (a check, a backup, a link) goes on afterwards. The first message to a friend
 after the app starts, or to a device they just added, may need the server: that
